@@ -1,5 +1,6 @@
 """The tests of the Antigravity provider (kind antigravity: its settings, the fences it shares with Codex, and what a run
 of it gets), with the adapter (contrib/antigravity) replaced by a stub."""
+import asyncio
 import copy
 import json
 import os
@@ -183,6 +184,9 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
             line = self.compaction_line()
         for words in ("Antigravity", "next start", "idle at 180,000", "working at 390,000"):
             self.assertIn(words, line)
+        self.coordinator_status_record("busy")
+        self.assertIn("at work since", self.hansa("status"))
+        self.assertEqual(self.compaction_line(), line)  # the recorded live session is still Claude Code
 
     def compaction_line(self):
         return next((line for line in self.hansa("status").splitlines() if "coordinator's compaction" in line), "")
@@ -209,6 +213,21 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
                 self.assertNotIn("285,000", line)
         status.unlink()
         self.assertIn("limits are not known", self.compaction_line())
+
+    def test_status_rejects_invalid_live_limit_fields(self):
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        session = {"pid": os.getpid(), "start": up.proc_start(os.getpid())}
+        path = self.desk.state_dir / up.COORDINATOR_STATUS
+        limits = {"idle_compact_tokens": 180_000, "working_compact_tokens": 285_000, "hard_rotate_tokens": 400_000}
+        for invalid in (None, [], {}, {**limits, "idle_compact_tokens": -1},
+                        {**limits, "working_compact_tokens": True}, {**limits, "hard_rotate_tokens": "400000"}):
+            with self.subTest(limits=invalid):
+                write_json(path, {**session, "updated_at": time.time(), "context_limits": invalid})
+                line = self.compaction_line()
+                for words in ("limits are not known", "next start", "working at 380,000"):
+                    self.assertIn(words, line)
 
     def test_status_falls_back_to_the_live_snapshot_without_the_restart_record(self):
         s = self.ag_settings()
@@ -242,8 +261,9 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         session = follower["session"]
         socket = f"coord-acp-{session['pid']}.sock"
         path = self.desk.state_dir / up.COORDINATOR_STATUS
-        for name in (socket, AntigravityCoordinatorHost._compact_socket_name(self.desk.state_dir, socket)):
-            notify._write_record(self.desk, follower["key"], {**follower, "socket": str(self.tmp / name)})
+        for name in (socket, AntigravityCoordinatorHost._compact_socket_name(self.desk.state_dir, socket), None):
+            record = {**follower, "socket": str(self.tmp / name)} if name else follower
+            notify._write_record(self.desk, follower["key"], record)
             for snapshot in ({"start": "previous-host"}, None):
                 with self.subTest(socket=name, snapshot=snapshot):
                     if snapshot is None:
@@ -258,6 +278,94 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
                     for words in ("running Antigravity", "limits are not known", "next start", "working at 390,000"):
                         self.assertIn(words, line)
                     self.assertNotIn("285,000", line)
+
+        # A recent heartbeat without a fresh session observation is insufficient when the socket is absent.
+        notify._write_record(self.desk, follower["key"], {**follower, "coordinator_session": None})
+        line = self.compaction_line()
+        self.assertIn("next start", line)
+        self.assertNotIn("limits are not known", line)
+
+    def test_status_uses_selected_antigravity_provider_even_without_start_records(self):
+        from hansa import coord_antigravity
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        write_json(coord_antigravity.policy_path(self.desk), {"context": {"working_compact_tokens": 390_000}})
+        line = self.compaction_line()
+        for words in ("Antigravity", "next start", "working at 390,000"):
+            self.assertIn(words, line)
+        self.assertNotIn("running", line)
+
+    def test_status_uses_running_antigravity_start_record_after_switch_to_claude(self):
+        from hansa import coord_antigravity
+
+        session = {"pid": os.getpid(), "start": up.proc_start(os.getpid())}
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {
+            "kind": "coordinator", "coordinator_kind": "antigravity", "session": session,
+        })
+        self.assertEqual(up.restart_plan(self.desk, up.read_coordinator(self.desk))["coordinator_kind"], "claude")
+        policy = coord_antigravity.policy_path(self.desk)
+        for broken in (b"{", b"\xff"):
+            with self.subTest(policy=broken):
+                policy.write_bytes(broken)
+                unknown = self.compaction_line()
+                for words in ("running Antigravity", "limits are not known"):
+                    self.assertIn(words, unknown)
+                for words in ("next start", "refused", policy.name, "380,000"):
+                    self.assertNotIn(words, unknown)
+
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {**session, "updated_at": time.time(), "context_limits": {
+            "idle_compact_tokens": 0, "working_compact_tokens": 320_000, "hard_rotate_tokens": 410_000,
+        }})
+        live = self.compaction_line()
+        self.assertIn("working at 320,000", live)
+        self.assertNotIn("refused", live)
+
+    def test_status_reports_refused_antigravity_start_with_unknown_running_limits(self):
+        from hansa import coord_antigravity
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        _, follower = self.coordinator_status_record("busy")
+        notify._write_record(self.desk, follower["key"], {**follower, "socket": str(self.tmp / "coord-acp-live.sock")})
+        policy = coord_antigravity.policy_path(self.desk)
+        policy.write_text("{", encoding="utf-8")
+        unknown = self.compaction_line()
+        for words in ("running Antigravity", "limits are not known", "next start will be refused", policy.name):
+            self.assertIn(words, unknown)
+        self.assertNotIn("380,000", unknown)
+
+    def test_follower_on_compact_antigravity_socket_observes_the_host_at_start(self):
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        session = {"pid": os.getpid(), "start": up.proc_start(os.getpid())}
+        key = notify.key_of(session)
+        socket = AntigravityCoordinatorHost._compact_socket_name(self.desk.state_dir, f"coord-acp-{session['pid']}.sock")
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {
+            **session, "updated_at": time.time(), "busy": True, "provider": "ag", "model": "gemini-live",
+        })
+        seen = {}
+        server = {"state": "idle", "quiet": 0}
+
+        def ask(req):
+            if req["op"] == "feed" and req["me"].get("coordinator_session"):
+                seen.update(req["me"])
+            return {"pos": 0, "items": [], "server": server, "server_up": True}
+
+        deadline = time.monotonic() + 8
+        with unittest.mock.patch.object(notify, "source", return_value=ask), \
+             unittest.mock.patch.object(notify, "gone", side_effect=lambda _: bool(seen) or time.monotonic() >= deadline), \
+             unittest.mock.patch.object(notify, "session_row", return_value=None) as claude_lookup, \
+             unittest.mock.patch.object(notify, "remove_inbox"), \
+             unittest.mock.patch.object(notify, "_say"), \
+             unittest.mock.patch.object(notify.signal, "signal"), \
+             unittest.mock.patch.dict(os.environ, {"HANSA_NOTIFY_POLL": "0.01"}):
+            self.assertEqual(notify.follow(self.desk, key, session, str(self.tmp / socket), "test"), 0)
+        claude_lookup.assert_not_called()
+        self.assertEqual(seen.get("coordinator_session", {}).get("status"), "busy")
+        self.assertEqual(seen.get("name"), "ag:gemini-live")
 
     def test_status_reports_the_policy_problem_that_refuses_the_next_start(self):
         from hansa import coord_antigravity
@@ -294,6 +402,122 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
 
     def test_explain_says_when_a_manual_antigravity_effort_stays(self):
         self.assert_antigravity_effort_guidance("explain")
+
+    def assert_web_settings_sync(self, *, initial, edit, current, calls, provider_effort="", manual=None,
+                                 model_effort="high"):
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        settings = self.ag_settings(model="gemini-first", effort=provider_effort)
+        other = settings["coordinator"]["provider"]
+        settings["coordinator"] = {"provider": "ag", **initial}
+        self.assertEqual(self.desk.save_settings(settings), [])
+
+        class Driver:
+            session_id = "coordinator-session"
+
+            def __init__(self, model, effort):
+                self.current_model = model
+                self.current_thought_level = effort
+                self.requests = []
+
+            async def set_config_if_supported(self, key, value):
+                self.requests.append((key, value))
+                if key == "model":
+                    self.current_model = value
+                    self.current_thought_level = model_effort  # agy's response to a model switch
+                elif key == "thought_level":
+                    self.current_thought_level = value
+                else:
+                    raise AssertionError(key)
+                return True
+
+            async def close(self):
+                pass
+
+        async def run():
+            host = AntigravityCoordinatorHost(self.desk, write_status_file=False, settings_sync_interval_sec=None)
+            driver = host.driver = Driver(host.model, host.thought_level)
+            try:
+                if manual:
+                    self.assertTrue(await host.switch_model(manual[0]))
+                    self.assertTrue(await host.switch_effort(manual[1]))
+                    self.assertEqual(driver.requests, [("model", manual[0]), ("thought_level", manual[1])])
+                    self.assertEqual((host.model, host.thought_level), manual)
+                    driver.requests.clear()
+                before = host.model, host.thought_level
+                async with host._turn_lock:
+                    edit(settings, other)
+                    self.assertEqual(self.desk.save_settings(settings, by="page"), [])
+                    self.assertTrue((await host.sync_desk_settings())["ok"])
+                    self.assertEqual((host.model, host.thought_level), before)
+                    self.assertEqual(driver.requests, [])
+                if host._pending_web_task is not None:
+                    await asyncio.wait_for(host._pending_web_task, timeout=10)
+                self.assertEqual(driver.requests, calls)
+                self.assertEqual((host.model, host.thought_level), current)
+                self.assertEqual(driver.current_model, current[0])
+                if driver.current_thought_level:
+                    self.assertEqual(driver.current_thought_level, current[1])
+                self.assertEqual(host.provider_name, "ag")
+            finally:
+                await host.close()
+
+        asyncio.run(run())
+
+    def test_host_sync_applies_a_web_model_change_between_turns(self):
+        self.assert_web_settings_sync(initial={"effort": "max"},
+                                      edit=lambda s, _: s["coordinator"].update(model="gemini-next"),
+                                      current=("gemini-next", "xhigh"),
+                                      calls=[("model", "gemini-next"), ("thought_level", "xhigh")])
+
+    def test_host_sync_applies_a_web_effort_change_between_turns(self):
+        self.assert_web_settings_sync(initial={"effort": "high"},
+                                      edit=lambda s, _: s["coordinator"].update(effort="max"),
+                                      current=("gemini-first", "xhigh"), calls=[("thought_level", "xhigh")])
+
+    def test_host_sync_clears_effort_to_the_provider_default(self):
+        self.assert_web_settings_sync(initial={"effort": "max"}, provider_effort="medium",
+                                      edit=lambda s, _: s["coordinator"].pop("effort"),
+                                      current=("gemini-first", "medium"), calls=[("thought_level", "medium")])
+
+    def test_host_sync_clears_effort_to_the_legacy_model_suffix(self):
+        self.assert_web_settings_sync(initial={"model": "gemini-first-high", "effort": "max"},
+                                      edit=lambda s, _: s["coordinator"].pop("effort"),
+                                      current=("gemini-first", "high"), calls=[("thought_level", "high")])
+
+    def test_host_sync_leaves_effort_when_cleared_without_a_default_or_model_change(self):
+        self.assert_web_settings_sync(initial={"effort": "max"},
+                                      edit=lambda s, _: s["coordinator"].pop("effort"),
+                                      current=("gemini-first", "xhigh"), calls=[])
+
+    def test_host_sync_reads_agy_effort_when_the_model_changes_and_effort_is_cleared(self):
+        for reported, expected in (("high", "high"), ("", "xhigh")):
+            with self.subTest(reported=reported):
+                self.assert_web_settings_sync(initial={"effort": "max"}, model_effort=reported,
+                                              edit=lambda s, _: s["coordinator"].update(model="gemini-next", effort=""),
+                                              current=("gemini-next", expected), calls=[("model", "gemini-next")])
+
+    def test_host_sync_preserves_terminal_choices_when_the_resolved_settings_are_unchanged(self):
+        self.assert_web_settings_sync(initial={"effort": "high"}, provider_effort="high",
+                                      edit=lambda s, _: s["coordinator"].pop("effort"),
+                                      manual=("gemini-manual", "low"), current=("gemini-manual", "low"), calls=[])
+
+    def test_host_sync_applies_a_provider_effort_change_when_inherited(self):
+        self.assert_web_settings_sync(initial={}, provider_effort="high",
+                                      edit=lambda s, _: s["providers"]["ag"].update(effort="medium"),
+                                      current=("gemini-first", "medium"), calls=[("thought_level", "medium")])
+
+    def test_host_sync_applies_a_provider_model_change_when_inherited(self):
+        self.assert_web_settings_sync(initial={}, provider_effort="high",
+                                      edit=lambda s, _: s["providers"]["ag"].update(model="gemini-next"),
+                                      current=("gemini-next", "high"), calls=[("model", "gemini-next")])
+
+    def test_host_sync_leaves_a_provider_switch_for_the_next_start(self):
+        self.assert_web_settings_sync(initial={"effort": "high"},
+                                      edit=lambda s, other: s["coordinator"].update(provider=other, model="claude-next",
+                                                                                   effort="low"),
+                                      current=("gemini-first", "high"), calls=[])
+        self.assertEqual(up.desk_coordinator_kind(self.desk), "claude")
 
     def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status(self):
         if not shutil.which("node"):

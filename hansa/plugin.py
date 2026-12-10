@@ -435,17 +435,19 @@ def _antigravity_live(desk: Desk, session: dict) -> dict:
     return live
 
 
-def _antigravity_compaction_status(desk: Desk, session) -> dict:
+def _antigravity_compaction_status(desk: Desk, rec: dict, session=None) -> dict:
     """Verified live limits, or the checked policy for the next Antigravity start."""
     from . import notify
 
-    pid = _running_session_pid(session)
-    if pid is None:
-        for follower in notify.live_records(desk):
-            if notify.antigravity_socket(follower.get("socket")):
-                pid = _running_session_pid(follower.get("session"))
-                if pid is not None:
-                    break
+    recorded = rec.get("session")
+    recorded_antigravity = rec.get("coordinator_kind") == "antigravity"
+    pid = _running_session_pid(recorded if session is None and recorded_antigravity else session)
+    followers = notify.live_records(desk) if pid is None else []
+    for follower in followers:
+        if notify.antigravity_socket(follower.get("socket")):
+            pid = _running_session_pid(follower.get("session"))
+            if pid is not None:
+                break
     if pid is None:
         # Even an out-of-date snapshot can identify a process that still runs.
         saved = _read(desk.state_dir / up.COORDINATOR_STATUS, {})
@@ -459,12 +461,23 @@ def _antigravity_compaction_status(desk: Desk, session) -> dict:
             if isinstance(context, dict) and all(type(context.get(key)) is int and context[key] >= 0
                                                  for _, key in ANTIGRAVITY_LIMITS):
                 return {"context_live": True, "context": context}
-    elif up.desk_coordinator_kind(desk) != "antigravity":
-        return {}
+    next_antigravity = up.desk_coordinator_kind(desk) == "antigravity"
+    if pid is None and next_antigravity:
+        # Older follower records can lack a socket. Use the same fresh observation as the activity line.
+        for follower in followers:
+            observed = follower.get("session")
+            if follower.get("socket") or (not recorded_antigravity and notify.same(recorded, observed)):
+                continue
+            if up.coordinator_session(desk, follower):
+                pid = _running_session_pid(observed)
+                if pid is not None:
+                    break
+    next_start = {"context_live": False, "context_unknown": pid is not None}
+    if not next_antigravity:
+        return next_start if pid is not None else {}
     from .acp_host.runtime import checked_coordinator_policy
     from .coord_antigravity import DEFAULT_POLICY
 
-    next_start = {"context_live": False, "context_unknown": pid is not None}
     try:
         context = checked_coordinator_policy(desk)["context"]
     except SystemExit as error:
@@ -518,7 +531,7 @@ def status(desk: Desk) -> dict | None:
             "context": {},
             **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)},
             **_antigravity_live(desk, session),
-            **_antigravity_compaction_status(desk, session),
+            **_antigravity_compaction_status(desk, rec, session),
         }
     loaded = r.get("loaded") if isinstance(r.get("loaded"), bool) else None
     why = r.get("why") if loaded is False and isinstance(r.get("why"), str) else ""
@@ -618,9 +631,7 @@ def settings_line(s: dict, st: dict | None, *, desk: Desk | None = None) -> str:
     a recorded command). For Antigravity, use the effective live limits or the policy limits for its next start."""
     ag = st if st and st.get("kind") == "antigravity" else {}
     if not ag and desk is not None:
-        rec = up.read_coordinator(desk)
-        session = rec.get("session") if rec.get("coordinator_kind") == "antigravity" else None
-        ag = _antigravity_compaction_status(desk, session)
+        ag = _antigravity_compaction_status(desk, up.read_coordinator(desk))
     if "context_live" in ag:
         unknown = ag.get("context_unknown")
         running = "coordinator's compaction (running Antigravity ACP host): "
@@ -629,6 +640,8 @@ def settings_line(s: dict, st: dict | None, *, desk: Desk | None = None) -> str:
             if unknown:
                 return f"{notice}The next start will be refused. {problem}"
             return f"coordinator's compaction (Antigravity): the next start will be refused. {problem}"
+        if not ag.get("context"):
+            return notice.rstrip()
         live = ag["context_live"]
         policy = "Antigravity ACP policy for the next start"
         heading = running if live else (f"{notice}{policy}: " if unknown else f"coordinator's compaction ({policy}): ")

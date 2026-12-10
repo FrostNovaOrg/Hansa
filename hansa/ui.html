@@ -742,7 +742,7 @@ const T = ZH ? {
   savedRest:"休息分钟数用于下次开始的休息，已有休息的结束时间不变。",
   savedSecurity:"禁读规则立即对正在运行的 Antigravity 协调员生效。工作智能体、核验者和 Claude Code 协调员在下次启动时应用新规则。",
   savedCoordinator:"协调员的设置在协调员下次启动时生效；如果会话是用 hansa coordinator 或 hansa up 启动的，有的从下一轮或下一个助手起就生效：hansa status 会说明是哪些。",
-  savedAntigravityModelEffort:"服务商相同时，运行中的 Antigravity 协调员会在两轮之间应用网页上的模型和思考强度更改。清空思考强度后，会使用服务商或模型的默认强度。若没有默认值，则保持当前强度直到下次启动。如果解析出的模型和思考强度都未变，协调员会保留当前强度，包括通过 /effort 手动选择的强度。切换服务商会在下次启动时生效。",
+  savedAntigravityModelEffort:"运行中的 Antigravity 协调员会在两轮之间应用主机解析出的模型和思考强度设置。在协调员的终端中使用 /model 或 /effort 可立即切换。切换服务商会在下次启动时生效。",
   savedAntigravityCompact:"Antigravity 协调员在下次判断是否压缩时读取阈值，并遵循其策略中的上限和停用设置。",
   keepalivePauseReasons:{idle:"空闲", idle_expired:"空闲超时", idle_ceiling:"达到 8 小时空闲上限", cache_misses:"连续未命中缓存", errors:"连续出错", rate_limited:"达到每小时上限", unknown:"原因未知"},
   savedCoordLaunchedNoPage:"协调员的会话是 hansa up 的启动器按记录的命令带着 Hansa 的 mod 启动的，但启动器没有把网页上协调员的任何设置交给 mod（旧版 hansa 的启动器，或者当时网页上协调员的模型或思考强度是 hansa 不接受的值）：协调员的模型、服务商和思考强度对正在运行的它不起作用。等网页上是 hansa 接受的值时 hansa up 再次启动它（Claude Code 2.1.306 或更新），或用 hansa coordinator 启动它后才生效。",
@@ -998,7 +998,7 @@ const T = ZH ? {
   savedRest:"Rest minutes apply when the next rest begins; existing rest end times stay the same.",
   savedSecurity:"Not-read rules take effect immediately for a running Antigravity coordinator and at the next start for workers, verifiers and Claude Code coordinators.",
   savedCoordinator:"Coordinator settings apply at the coordinator's next start, and some sooner (from its next turn or next helper) in a session hansa coordinator or hansa up started: hansa status says which.",
-  savedAntigravityModelEffort:"With the same provider, a running Antigravity coordinator applies the page's model and effort changes between turns. Clearing effort falls back to the provider or model default. With no default, the session keeps its current effort until the next start. If the resolved model and effort stay the same, the session keeps its current effort, including a manual /effort choice. Switching providers takes effect at the next start.",
+  savedAntigravityModelEffort:"A running Antigravity coordinator applies model and effort settings between turns as its host resolves them. Use /model or /effort in its terminal to switch immediately. Switching providers takes effect at the next start.",
   savedAntigravityCompact:"The Antigravity coordinator reads the thresholds at its next compaction decision and follows the limits and disabled settings in its policy.",
   keepalivePauseReasons:{idle:"idle", idle_expired:"idle timeout", idle_ceiling:"8-hour idle ceiling reached", cache_misses:"consecutive cache misses", errors:"consecutive errors", rate_limited:"hourly limit reached", unknown:"unknown reason"},
   savedCoordLaunchedNoPage:"The coordinator's session was started by hansa up's launcher from a recorded command, with hansa's mod, but the launcher handed the mod none of the page's coordinator values (an older hansa's launcher, or the page then held a coordinator model or effort hansa does not accept): the coordinator's model, provider and effort do not reach it while it runs. They reach it once hansa up starts it again while the page holds values hansa accepts (Claude Code 2.1.306 or later), or you start it with hansa coordinator.",
@@ -3223,13 +3223,14 @@ const settingText = value => JSON.stringify(settingValue(value));
 function coordinatorSavedNotes(c, r) {
   if (!r) return [c.model || c.effort ? T.savedCoordinator : null, c.working ? T.savedWorking : null,
     c.helpers ? T.savedHelpersAbsent : null, c.idle ? T.savedIdle : null];
-  const model = c.model || (c.providers && r.moved), out = [];
+  const out = [];
   if (r.session === "antigravity") {
-    if (model || c.effort) out.push(T.savedAntigravityModelEffort);
+    if (c.model || c.effort || r.provider_model_effort_changed) out.push(T.savedAntigravityModelEffort);
     if (c.working || c.idle) out.push(T.savedAntigravityCompact);
     if (c.helpers) out.push(T.savedHelpersCurrent);
     return out;
   }
+  const model = c.model || (c.providers && r.moved);
   // a session hansa up's launcher started from a recorded command with hansa's mod: its model, effort and helpers as a
   // session hansa coordinator started; its working threshold as any session from a recorded command
   // launched_no_page: the launcher gave it the mod but none of the page's values, so the mod sends nothing

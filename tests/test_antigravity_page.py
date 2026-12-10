@@ -30,13 +30,10 @@ PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
 # visibleText, given, posted and settingsPostReply), before its last "unknown scenario" branch.
 SCENARIOS = r'''
     } else if (ask === "settings-fix-antigravity-other-saves") {
-      const zh = process.argv[4] === "zh", start = zh ? "下次启动" : "next start";
       const cases = [
         ['S.coordinator_compact.idle_at = 200000; S.coordinator_compact.working_at = 300000; S.helpers_effort = "low"',
           {session:"antigravity"}, [run("T.savedAntigravityCompact"), run("T.savedHelpersCurrent")]],
-        ['S.workers_may_not_read = ["/private/example"]', undefined,
-          zh ? ["正在运行的 Antigravity", "立即", "Claude Code", "工作智能体", start]
-             : ["running Antigravity", "immediately", "Claude Code", "workers", start]],
+        ['S.workers_may_not_read = ["/private/example"]', undefined, [run("T.savedSecurity")]],
       ];
       for (const [edit, reach, present] of cases) {
         // Each save starts from the same draft baseline.
@@ -46,30 +43,42 @@ SCENARIOS = r'''
         await run("saveSettings()");
         const message = run("settingsSaveState.textContent");
         check(run("settingsFailure") === "", "the save looks failed: " + message);
-        for (const part of present) check(message.includes(part), "missing " + part + ": " + message);
-        check(!message.includes(run("T.savedAntigravityModelEffort")), "unrelated model and effort notice: " + message);
+        check(message === [run("T.saved"), ...present].join(" "), "unexpected save notice: " + message);
       }
       console.log(JSON.stringify({ok:true}));
       return;
     } else if (ask === "settings-fix-antigravity-model-effort") {
       const zh = process.argv[4] === "zh";
       const expected = zh
-        ? ["服务商相同", "模型和思考强度", "两轮之间", "清空", "默认强度", "未变", "保留", "/effort", "切换服务商", "下次启动"]
-        : ["same provider", "model and effort", "between turns", "Clearing effort", "default", "stay the same",
-           "keeps", "/effort", "Switching providers", "next start"];
-      let fixedMessage;
-      for (const {settings, draft, reply} of given.coordinator_saves) {
+        ? ["运行中的 Antigravity", "模型和思考强度", "主机解析", "两轮之间", "/model", "/effort", "立即", "切换服务商", "下次启动"]
+        : ["running Antigravity", "model and effort", "host resolves", "between turns", "/model", "/effort",
+           "immediately", "Switching providers", "next start"];
+      const excluded = zh ? ["清空", "默认", "保留", "保持"] : ["clear", "default", "keep", "retain"];
+      let fixedNote;
+      for (const {settings, draft, reply, providers, notice} of given.coordinator_saves) {
         given["/api/settings"].settings = settings;
         await run("loadSettings()");
-        run("S.coordinator = " + JSON.stringify(draft));
+        run(`showSettingsGroup(${JSON.stringify(providers ? "providers" : "coordinator")}); Object.assign(S, ${JSON.stringify(draft)})`);
         settingsPostReply = reply;
         await run("saveSettings()");
         const message = run("settingsSaveState.textContent");
         check(run("settingsFailure") === "", "the save looks failed: " + message);
-        for (const part of expected)
-          check(message.includes(part), "missing " + part + ": " + message);
-        fixedMessage ??= message;
-        check(message === fixedMessage, "coordinator edits gave different notices: " + message);
+        const prefix = [run("T.saved"), ...(providers ? [run("T.savedProviders")] : [])].join(" ");
+        check(message.startsWith(prefix), "missing save confirmation: " + message);
+        if (!notice) {
+          check(message === prefix, "unrelated coordinator note: " + message);
+          continue;
+        }
+        const note = message.slice(prefix.length).trim();
+        check(note === run("T.savedAntigravityModelEffort"), "missing fixed coordinator notice: " + message);
+        if (!providers) {
+          for (const part of expected)
+            check(note.includes(part), "missing " + part + ": " + message);
+          for (const part of excluded)
+            check(!note.toLowerCase().includes(part), "unexpected " + part + ": " + message);
+        }
+        fixedNote ??= note;
+        check(note === fixedNote, "edits gave different coordinator notices: " + message);
       }
       console.log(JSON.stringify({ok:true}));
       return;
@@ -486,14 +495,54 @@ class AntigravityPageTest(DeskCase):
         settings["providers"]["ag"] = self.ag_entry(model="gemini-first", effort="low")
         settings["coordinator"] = {"provider": "ag", "effort": "max"}
         self.assertEqual(self.desk.save_settings(settings), [])
-        for draft in ({"provider": "ag", "model": "gemini-next", "effort": "high"},
-                      {"provider": "ag", "model": "gemini-next", "effort": ""},
-                      {"provider": previous_provider}):
-            reply = web._save_settings(self.desk, {"settings": {**settings, "coordinator": draft}})
+        for coordinator in ({"provider": "ag", "model": "gemini-next", "effort": "max"},
+                            {"provider": "ag", "model": "gemini-next", "effort": "high"},
+                            {"provider": "ag", "model": "gemini-next", "effort": ""},
+                            {"provider": previous_provider}):
+            draft = {"coordinator": coordinator}
+            reply = web._save_settings(self.desk, {"settings": {**settings, **draft}})
             self.assertTrue(reply["ok"], reply)
-            saves.append({"settings": settings, "draft": draft, "reply": reply})
+            saves.append({"settings": settings, "draft": draft, "reply": reply, "notice": True})
             settings = self.desk.settings()
         self.page_scenario("antigravity-model-effort", coordinator_saves=saves)
+        for save in saves:
+            self.assertEqual(save["reply"]["coordinator_reach"], {"session": "antigravity"})
+
+    def test_provider_saves_show_the_fixed_notice_for_the_running_antigravity_provider(self):
+        saves = []
+        settings = self.desk.settings()
+        previous_provider = settings["coordinator"]["provider"]
+        settings["providers"]["ag"] = self.ag_entry(model="gemini-first", effort="low")
+        settings["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(settings), [])
+
+        def save_provider(name, notice, **fields):
+            before = self.desk.settings()
+            draft = {"providers": {**before["providers"], name: {**before["providers"][name], **fields}}}
+            reply = web._save_settings(self.desk, {"settings": {**before, **draft}})
+            self.assertTrue(reply["ok"], reply)
+            saves.append({"settings": before, "draft": draft, "reply": reply, "providers": True, "notice": notice})
+
+        save_provider("ag", False, effort="medium")  # no host running
+        session = self.record_antigravity_start()
+        save_provider("ag", True, effort="high")
+        save_provider("ag", True, model="gemini-next")
+        save_provider("ag", False, note="same model and effort")
+        save_provider(previous_provider, False, model="claude-next")
+
+        settings = self.desk.settings()
+        settings["coordinator"] = {"provider": previous_provider}
+        self.assertEqual(self.desk.save_settings(settings), [])
+        save_provider("ag", True, effort="low")  # the live host still uses ag
+        save_provider(previous_provider, False, effort="high")
+        (self.desk.state_dir / "coordinator.json").unlink()
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {**session, "updated_at": time.time(), "provider": "ag"})
+        save_provider("ag", True, model="gemini-live")
+        self.page_scenario("antigravity-model-effort", coordinator_saves=saves)
+        for save in saves:
+            reach = save["reply"].get("coordinator_reach", {})
+            self.assertEqual(reach.get("provider_model_effort_changed", False), save["notice"])
+            self.assertFalse({"model", "effort", "model_why", "moved"} & reach.keys(), reach)
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
         path = self.desk.state_dir / "coordinator-status.json"
