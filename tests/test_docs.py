@@ -432,6 +432,16 @@ class DocsTest(unittest.TestCase):
             with self.subTest(term=term):
                 self.assertIn(term, mapped)
 
+    def test_coordinator_guide_describes_the_daily_review_budget(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        budget = next((line for line in guide.splitlines() if line.startswith("- **Daily review budget")), "")
+        for term in ("`auto_approve.max_usd_per_day`", "`0` means no limit", "`auto_approve.enabled` to `false`", "`agy_acp`",
+                     "not in Hansa's cost totals", "estimated stop threshold", "may cross it", "survives a restart",
+                     "`.hansa/auto-review-spend.json`", "`0600`", "local date", "new local day starts from 0",
+                     "cautious estimate", "without a verdict", "malformed", "names the file"):
+            with self.subTest(term=term):
+                self.assertIn(term, budget)
+
     def test_workers_sandbox_help_explains_the_session_checklist_on_2_1_329(self):
         from hansa.cli import topic_text
         topic = topic_text("workers-sandbox")

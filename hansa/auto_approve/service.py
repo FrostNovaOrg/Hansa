@@ -13,8 +13,16 @@ Guarantees:
   a fail-closed `deny`, so the hook shim (55s socket timeout) always gets an answer first.
 - Classifier disabled / no backend / daily USD budget exceeded -> Tier-0-only fallback: calls
   that need review are denied with guidance; one alert per kind per day is tracked.
-- The daily USD budget counts only the `HTTPClassifierBackend` (the warm `agy acp` backend
-  reports $0).
+- The daily USD budget (`max_usd_per_day`; 0 is no limit) counts only the `HTTPClassifierBackend` (the warm
+  `agy acp` backend reports $0). Every request it sends counts toward the day's spend whatever its outcome: an
+  answer with a verdict, one without (empty or unparseable), a stage asked again after a failure, by the usage
+  the provider reported or, when it reported none (a timeout before any answer, or the review's deadline), by the
+  backend's cautious estimate. The limit is an estimated stop threshold: no new review starts once the day's spend
+  reaches it, and one already running may cross it. The day's spend is written atomically to
+  `.hansa/auto-review-spend.json` (0600; the local date and the USD spent) and read when the service starts, so a
+  restart keeps it; a new local day starts from 0. A file that is there but cannot be read or is malformed counts
+  as today's limit reached (fail-closed: Tier 0 only until the next local day, with a warning naming the file);
+  with no limit set it changes nothing.
 - One review state for every session this service reviews (the coordinator and every helper it starts): the
   circuit breaker's count of safety denials and the cooldown after infrastructure failures are shared, so a
   helper's denial counts toward the coordinator's lockdown and a new helper or conversation starts no fresh count.
@@ -72,6 +80,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -80,7 +89,7 @@ from typing import Any, Callable
 
 from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import TranscriptBuffer
-from ..desk import write_json
+from ..desk import json_text, write_json, write_text
 from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
 from .challenges import ChallengeRegistry, DenialChallenge, OneTimeGrant
@@ -93,6 +102,7 @@ from .classifier import (
     classify_approval,
     counts_toward_circuit_breaker,
     denial_guidance,
+    safe_cost,
     safe_model_name,
 )
 from .evidence import (
@@ -108,6 +118,9 @@ from .policy import MCP_HANSA_HELPER, evaluate_tier0, path_is_protected
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
 # The one lockdown of the coordinator and all its helpers, under the desk's .hansa/ (on the Tier-0 hard floor).
 LOCKDOWN_FILE_NAME = "auto-review-lockdown.json"
+# The day's review spend on the paid HTTP backend, under the desk's .hansa/: {"date": local YYYY-MM-DD, "spent_usd"}.
+SPEND_FILE_NAME = "auto-review-spend.json"
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 DEFAULT_TIMEOUT_MS = 45_000
 DEFAULT_LEDGER_TTL_SEC = 60.0
 LOCKDOWN_CANCEL_AFTER = 5
@@ -250,6 +263,7 @@ class AutoApprovalService:
         clock: Callable[[], float] = time.time,
         agy_home: Path | str | None = None,
         lockdown_path: Path | None = None,
+        spend_path: Path | None = None,
     ) -> None:
         self.desk_root = Path(desk_root).resolve()
         # The coordinator's Antigravity HOME (its `.gemini/antigravity-cli/brain/<conversation>` lives there);
@@ -262,6 +276,7 @@ class AutoApprovalService:
         self.backend = backend
         self.audit_path = audit_path or (self.desk_root / ".hansa" / "approval-audit.jsonl")
         self.lockdown_path = Path(lockdown_path) if lockdown_path else (self.desk_root / ".hansa" / LOCKDOWN_FILE_NAME)
+        self.spend_path = Path(spend_path) if spend_path else (self.desk_root / ".hansa" / SPEND_FILE_NAME)
         self.on_challenge = on_challenge
         self.on_lockdown = on_lockdown
         self.on_alert = on_alert
@@ -280,11 +295,13 @@ class AutoApprovalService:
         self._alert_days: dict[str, str] = {}
         self._day_key: str = ""
         self._day_usd: float = 0.0
+        self._spend_problem: str = ""  # why today's spend file could not be taken up ("" when it could)
         self._mode_revision: int = 0
         self._eval_lock = LoopLock()
         self._last_timeout_stage = ""
         self._last_review_failure: dict[str, str] = {}  # kind, stage, model of the latest failed review
         self._load_lockdown()
+        self._load_spend()
 
     # ------------------------------------------------------------------ state helpers
 
@@ -360,7 +377,7 @@ class AutoApprovalService:
             "last_review_failure": dict(self._last_review_failure),
             "classifier_warm": warm_status() if callable(warm_status) else {},
             "mode": "lockdown" if lock["active"] else "tier0_only" if fallback else "autonomous",
-            "fallback_reason": FALLBACK_MESSAGES.get(fallback, ""),
+            "fallback_reason": self._fallback_message(fallback),
             "lockdown": lock,
             "http_budget": {
                 "active": bills_usd,
@@ -371,7 +388,14 @@ class AutoApprovalService:
 
     def announce_fallback(self) -> None:
         if kind := self._fallback_kind():
-            self._note_alert(kind, FALLBACK_MESSAGES[kind])
+            self._note_alert(kind, self._fallback_message(kind))
+
+    def _fallback_message(self, kind: str) -> str:
+        why = FALLBACK_MESSAGES.get(kind, "")
+        if kind == ALERT_BUDGET_EXCEEDED and self._spend_problem:
+            why = (f"{why} The day's review spend at .hansa/{self.spend_path.name} {self._spend_problem} when "
+                   "auto-review started, so today's limit counts as reached; review resumes on the next local day.")
+        return why
 
     def _rules_hash(self) -> str:
         relevant = {
@@ -410,6 +434,7 @@ class AutoApprovalService:
         if today != self._day_key:
             self._day_key = today
             self._day_usd = 0.0
+            self._spend_problem = ""
 
     def _budget_limit(self) -> float:
         try:
@@ -421,19 +446,79 @@ class AutoApprovalService:
         self._roll_budget_day()
         if not self.config.get("enabled", True) or self.backend is None:
             return ALERT_CLASSIFIER_DISABLED
-        if self._backend_bills_usd() and 0 < self._budget_limit() <= self._day_usd:
+        limit = self._budget_limit()
+        if self._backend_bills_usd() and limit > 0 and (self._spend_problem or limit <= self._day_usd):
             return ALERT_BUDGET_EXCEEDED
         return ""
 
-    def _record_cost(self, cost_usd: float) -> None:
-        if cost_usd <= 0:
-            return
-        self.metrics.estimated_usd += cost_usd
+    def _record_cost(self, cost_usd: object) -> float:
+        """Count one review request's cost (USD) toward the process total and, for the paid backend, the day's spend
+        (written to the spend file at once). Returns the cost counted."""
+        cost = safe_cost(cost_usd)
+        if cost <= 0:
+            return 0.0
+        self.metrics.estimated_usd += cost
         if not self._backend_bills_usd():
-            return
+            return cost
         self._roll_budget_day()
-        self._day_usd += cost_usd
+        self._day_usd += cost
+        self._save_spend()
         self.announce_fallback()
+        return cost
+
+    def _unreported_cost(self, stage: str, evidence_json: str, extra_policy: str) -> float:
+        """The backend's cautious estimate for a request that reported no usage (0.0 when it has none)."""
+        estimate = getattr(self.backend, "unreported_call_cost", None)
+        if not callable(estimate):
+            return 0.0
+        try:
+            return safe_cost(estimate(stage, evidence_json, extra_policy))
+        except Exception:  # noqa: BLE001 - an estimate never breaks the review it is for
+            return 0.0
+
+    # ------------------------------------------------------------------ the day's review spend
+
+    def _load_spend(self) -> None:
+        """Take up today's review spend a previous service on this desk wrote (a restart of the host).
+
+        No file, or one from another day: today starts from 0. A file that is there but cannot be read, or that
+        does not hold a date and a non-negative amount, counts as today's limit reached (fail-closed, see
+        _fallback_kind) until the next local day."""
+        self._day_key = self._today()
+        path = self.spend_path
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._spend_problem = f"could not be read ({type(exc).__name__})"
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            self._spend_problem = f"could not be read ({type(exc).__name__})"
+            return
+        except ValueError:
+            self._spend_problem = "was malformed (not JSON)"
+            return
+        day = data.get("date") if isinstance(data, dict) else None
+        spent = data.get("spent_usd") if isinstance(data, dict) else None
+        if (not isinstance(day, str) or not _DATE_RE.fullmatch(day) or isinstance(spent, bool)
+                or not isinstance(spent, (int, float)) or not math.isfinite(spent) or spent < 0):
+            self._spend_problem = "was malformed (it needs a date and the USD spent)"
+            return
+        if day == self._day_key:
+            self._day_usd = float(spent)
+
+    def _save_spend(self) -> bool:
+        """Write the day's spend atomically (a temporary file renamed over it, 0600); False if it could not be."""
+        try:
+            self.spend_path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_text(self.spend_path, json_text({"date": self._day_key, "spent_usd": self._day_usd}), 0o600,
+                       follow_symlinks=False)
+            return True
+        except Exception:  # noqa: BLE001 - the spend still counts in memory
+            return False
 
     def _note_alert(self, kind: str, message: str) -> bool:
         """Track a once-per-day alert per kind; True (and a non-blocking on_alert) the first time today."""
@@ -933,7 +1018,7 @@ class AutoApprovalService:
         )
 
     def _fallback_deny(self, kind: str, ctx: dict[str, Any] | None = None) -> dict[str, str]:
-        why = FALLBACK_MESSAGES[kind]
+        why = self._fallback_message(kind)
         self.metrics.fallback_denials += 1
         self._note_alert(kind, why)
         reason = f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"
@@ -1111,6 +1196,7 @@ class AutoApprovalService:
         # ---- Tier 2: Build reasoning-blind evidence & run two-stage classifier ----
         verdict: ReviewVerdict
         failure_details: dict[str, Any] = {}  # timeout_ms and the failure kind of a review without a verdict
+        review_cost = [0.0]  # what this review's requests cost, answered or not (the audit record's cost_usd)
         try:
             evidence_json = build_review_evidence(
                 user_requests=list(transcript.principal_requests),
@@ -1144,15 +1230,25 @@ class AutoApprovalService:
 
             async def run_stage(stage: str, nonce: str) -> tuple[str, str, float]:
                 # `nonce` is this one request's value, made by classify_approval now that the evidence is fixed.
-                return await backend.evaluate(  # type: ignore[union-attr]
-                    stage, evidence_json, extra_policy, nonce=nonce,  # type: ignore[arg-type]
-                )
+                # Every request is counted here, once, whatever its outcome: a failure carries what it was billed.
+                try:
+                    answer = await backend.evaluate(  # type: ignore[union-attr]
+                        stage, evidence_json, extra_policy, nonce=nonce,  # type: ignore[arg-type]
+                    )
+                except ReviewFailure as exc:
+                    review_cost[0] += self._record_cost(exc.cost_usd)
+                    raise
+                except asyncio.CancelledError:  # the review's deadline cut the request off: no usage came back
+                    review_cost[0] += self._record_cost(self._unreported_cost(stage, evidence_json, extra_policy))
+                    raise
+                if isinstance(answer, tuple) and len(answer) == 3:
+                    review_cost[0] += self._record_cost(answer[2])
+                return answer
 
             try:
                 verdict = await self._run_classifier(run_stage, two_stage)
                 st.infra_failures = 0
                 st.infra_retry_after = 0.0
-                self._record_cost(verdict.cost_usd)
             except _ClassifierFallback as exc:
                 return self._fallback_deny(str(exc), ctx)
             except _DeadlineExceeded as exc:
@@ -1222,7 +1318,7 @@ class AutoApprovalService:
             "stage": verdict.stage_reached,
             **failure_details,
             "model": safe_model_name(verdict.model),  # the same check a failed review's model name gets
-            "cost_usd": round(verdict.cost_usd, 6),
+            "cost_usd": round(max(verdict.cost_usd, review_cost[0]), 6),
             "override_used": False,
             "circuit_breaker_tripped": tripped,
             "duration_ms": int((self._clock() - started) * 1000),

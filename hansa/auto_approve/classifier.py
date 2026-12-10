@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import secrets
 from dataclasses import dataclass
@@ -179,6 +180,17 @@ def safe_model_name(name: object) -> str:
     return text if MODEL_NAME_RE.fullmatch(text) else ""
 
 
+def safe_cost(value: object) -> float:
+    """A reported cost as a finite, non-negative number of USD (0.0 for anything else)."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        cost = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return cost if math.isfinite(cost) and cost > 0 else 0.0
+
+
 def failure_group(kind: str) -> FailureGroup:
     if kind in VERDICT_FAILURES:
         return "verdict"
@@ -197,13 +209,18 @@ class ReviewFailure(Exception):
     `kind` is one of FAILURE_KINDS (a kind outside it is taken as "backend_error"), `stage` the stage that failed
     ("fast", "full", or "lock_wait" before either began; "" until the classifier fills it in) and `model` the
     reviewing model's name (see safe_model_name). The message is made from these alone, so it never holds the
-    command, its arguments or the reviewer's words. A backend may raise one itself to name its failure."""
+    command, its arguments or the reviewer's words. A backend may raise one itself to name its failure.
 
-    def __init__(self, kind: str, *, stage: str = "", model: str = "") -> None:
+    `cost_usd` is what the failed request is taken to have cost: from the usage the provider reported, or the
+    paid backend's cautious estimate when it reported none (0.0 when nothing was billed). The service counts it
+    toward the day's review spend like the cost of an answered request."""
+
+    def __init__(self, kind: str, *, stage: str = "", model: str = "", cost_usd: float = 0.0) -> None:
         super().__init__(kind)
         self.kind = kind if kind in FAILURE_KINDS else "backend_error"
         self.stage = stage if stage in ("lock_wait", "fast", "full") else ""
         self.model = safe_model_name(model)
+        self.cost_usd = safe_cost(cost_usd)
 
     def __str__(self) -> str:
         return f"{FAILURE_KINDS[self.kind]} ({self.label()})"

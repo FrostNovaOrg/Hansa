@@ -19575,6 +19575,7 @@ from tests.test_auto_approve import (  # noqa: E402 - auto-review policy, classi
     RecursiveReadUnsureWordsTest,
     RecursiveReadWordsAndLinksTest,
     ReviewFailureTest,
+    ReviewSpendBudgetTest,
     ReviewerEgressTest,
     SecondStageRiskFloorTest,
     StaleReadsAndInputFileCacheTest,
