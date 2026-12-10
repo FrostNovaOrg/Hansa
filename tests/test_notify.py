@@ -3762,7 +3762,8 @@ class NotifyTest(DeskCase):
         shape = self.SAFETY_SHAPES[0][1]
         for moved in ("rebase", "detached", "other"):
             with self.subTest(moved):
-                m, mark, _ = self.blocked_run(d, "work", "start", shape, more={"moved": moved})
+                m, mark, _ = self.blocked_run(d, "work", "start", shape,
+                                              more={"moved": moved, "server_info": moved == "rebase"})
                 self.assert_blocked(m, mark, "start", None, shape)  # no note: nothing failed
                 self.assertEqual([e for e in self.events("blocked_set_aside") if e["task"] == m["id"]], [])
                 own = Path(sh_out("git", "rev-parse", "--absolute-git-dir", cwd=self.desk.worktrees_dir / "a"))

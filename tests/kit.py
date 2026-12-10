@@ -299,6 +299,8 @@ if os.environ.get("CLAUDE_ENV_FILE"):  # the lane's env: the real one runs the f
     os.environ.clear()
     os.environ.update(json.loads(seen.stdout))
 ''' + BG_SHAPES + r'''
+GIT = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+
 def safety_stop(at, sid):
     # FAKE_SAFETY: a file holding {"at": "start" | "resume", "shape": the result's fields, "mark": a marker}: the run
     # stops as the provider's safety check stops one (the shape), once (the file is then renamed), after writing the
@@ -331,43 +333,45 @@ def safety_stop(at, sid):
     os.makedirs(os.path.join(home, "progress"), exist_ok=True)
     open(os.path.join(home, "progress", sid + ".json"), "w").write(json.dumps({"note": mark}))
     open("committed.txt", "w").write("committed " + mark + "\n")
-    subprocess.run(["git", "add", "committed.txt"], check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "commit " + mark], check=True)
+    subprocess.run([*GIT, "add", "committed.txt"], check=True)
+    subprocess.run([*GIT, "commit", "-q", "-m", "commit " + mark], check=True)
     if said.get("git"):  # "git": a stash, a note, a branch and a tag on its commit, and a message left in git's folder
         open("stashed.txt", "w").write("stashed " + mark + "\n")
-        subprocess.run(["git", "stash", "push", "-q", "-u", "-m", "stash " + mark], check=True)
-        subprocess.run(["git", "notes", "add", "-m", "note " + mark], check=True)
-        subprocess.run(["git", "branch", "side-" + mark], check=True)
-        subprocess.run(["git", "tag", "-a", "tag-" + mark, "-m", "tag " + mark], check=True)
-        gitdir = subprocess.run(["git", "rev-parse", "--git-dir"], check=True, capture_output=True,
+        subprocess.run([*GIT, "stash", "push", "-q", "-u", "-m", "stash " + mark], check=True)
+        subprocess.run([*GIT, "notes", "add", "-m", "note " + mark], check=True)
+        subprocess.run([*GIT, "branch", "side-" + mark], check=True)
+        subprocess.run([*GIT, "tag", "-a", "tag-" + mark, "-m", "tag " + mark], check=True)
+        gitdir = subprocess.run([*GIT, "rev-parse", "--git-dir"], check=True, capture_output=True,
                                 text=True).stdout.strip()
         open(os.path.join(gitdir, "MERGE_MSG"), "w").write("merge " + mark + "\n")
-        subprocess.run(["git", "update-ref", "ORIG_HEAD", "HEAD"], check=True)
+        subprocess.run([*GIT, "update-ref", "ORIG_HEAD", "HEAD"], check=True)
     # "moved": how it leaves HEAD: "rebase" (a rebase onto a branch of its own, stopped by a conflict), "detached"
     # (a commit on a detached HEAD), "other" (a commit on a branch of its own, checked out), "side" (a commit on a
     # branch of its own made where the run began, then back on the task's: the branch holds none of HEAD's commits)
     moved = said.get("moved")
     if moved == "rebase":
-        subprocess.run(["git", "checkout", "-q", "-b", "onto-" + mark, "HEAD~1"], check=True)
+        subprocess.run([*GIT, "checkout", "-q", "-b", "onto-" + mark, "HEAD~1"], check=True)
         open("committed.txt", "w").write("other " + mark + "\n")
-        subprocess.run(["git", "add", "committed.txt"], check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "onto " + mark], check=True)
-        subprocess.run(["git", "checkout", "-q", "-"], check=True)
-        r = subprocess.run(["git", "rebase", "onto-" + mark], capture_output=True)
+        subprocess.run([*GIT, "add", "committed.txt"], check=True)
+        subprocess.run([*GIT, "commit", "-q", "-m", "onto " + mark], check=True)
+        subprocess.run([*GIT, "checkout", "-q", "-"], check=True)
+        r = subprocess.run([*GIT, "rebase", "onto-" + mark], capture_output=True)
         assert r.returncode, "the rebase was meant to stop at a conflict"
     elif moved in ("detached", "other", "side"):
-        subprocess.run(["git", "checkout", "-q", "--detach"] if moved == "detached" else
-                       ["git", "checkout", "-q", "-b", "moved-" + moved + "-" + mark,
+        subprocess.run([*GIT, "checkout", "-q", "--detach"] if moved == "detached" else
+                       [*GIT, "checkout", "-q", "-b", "moved-" + moved + "-" + mark,
                         *(["HEAD~1"] if moved == "side" else [])], check=True)
         open("moved.txt", "w").write("moved " + mark + "\n")
-        subprocess.run(["git", "add", "moved.txt"], check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "moved " + mark], check=True)
+        subprocess.run([*GIT, "add", "moved.txt"], check=True)
+        subprocess.run([*GIT, "commit", "-q", "-m", "moved " + mark], check=True)
         if moved == "side":
-            subprocess.run(["git", "checkout", "-q", "-"], check=True)
+            subprocess.run([*GIT, "checkout", "-q", "-"], check=True)
     elif moved == "garbage":  # "garbage": its words in place of HEAD, which hansa cannot put back
-        gitdir = subprocess.run(["git", "rev-parse", "--git-dir"], check=True, capture_output=True,
+        gitdir = subprocess.run([*GIT, "rev-parse", "--git-dir"], check=True, capture_output=True,
                                 text=True).stdout.strip()
         open(os.path.join(gitdir, "HEAD"), "w").write("words " + mark + "\n")
+    if said.get("server_info"):  # write info/refs on purpose after all the run's refs are in place
+        subprocess.run([*GIT, "update-server-info"], check=True)
     open("README.md", "a").write("changed " + mark + "\n")
     open("new-" + mark + ".txt", "w").write("new " + mark + "\n")
     if os.environ.get("HANSA_PICTURES_DIR"):
@@ -394,7 +398,7 @@ def killed():
     n = (int(open(count).read()) if os.path.exists(count) else 0) + 1
     open(count, "w").write(str(n))
     if os.environ.get("FAKE_KILL_SEE"):
-        head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        head = subprocess.run([*GIT, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         open(os.environ["FAKE_KILL_SEE"], "a").write(json.dumps({
             "head": head, "partial": open("partial.txt").read() if os.path.exists("partial.txt") else None,
             "hello": open("hello.txt").read() if os.path.exists("hello.txt") else None,
@@ -619,7 +623,7 @@ if os.environ.get("FAKE_NET"):  # "what:times:count file": the run ends on a pro
     what, times, count = os.environ["FAKE_NET"].split(":", 2)
     n = int(open(count).read()) if os.path.exists(count) else 0
     if os.environ.get("FAKE_NET_SEE"):
-        head = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        head = subprocess.run([*GIT, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         open(os.environ["FAKE_NET_SEE"], "a").write(json.dumps({
             "head": head, "partial": open("partial.txt").read() if os.path.exists("partial.txt") else None,
             "hello": open("hello.txt").read() if os.path.exists("hello.txt") else None,
@@ -882,12 +886,12 @@ if os.environ.get("FAKE_HOOKS"):  # FOLDER:MARKER: git hooks as tracked files, e
         os.chmod(os.path.join(folder, name), 0o755)
 if os.environ.get("FAKE_GITLINK"):
     os.makedirs(os.environ["FAKE_GITLINK"], exist_ok=True)
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
-    subprocess.run(["git", "update-index", "--add", "--cacheinfo", "160000", head, os.environ["FAKE_GITLINK"]],
+    head = subprocess.check_output([*GIT, "rev-parse", "HEAD"]).decode().strip()
+    subprocess.run([*GIT, "update-index", "--add", "--cacheinfo", "160000", head, os.environ["FAKE_GITLINK"]],
                    check=True)
 if os.environ.get("FAKE_REDIRECT_GIT"):  # points .git at a copy of the git folder with a hook of its own
     import shutil
-    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+    common = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
     shutil.copytree(common, "copied-git", symlinks=True)
     hook = os.path.join("copied-git", "hooks", "post-commit")
     open(hook, "w").write("#!/bin/sh\ntouch " + os.environ["FAKE_REDIRECT_GIT"] + "\n")

@@ -402,16 +402,54 @@ def _tries_of(desk: Desk, wt: Path, tid: str) -> list:
     return [r for r in out.splitlines() if r == f"refs/heads/task/{tid}" or r.startswith(f"refs/heads/task/{tid}-try")]
 
 
-def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=frozenset()) -> list:
+def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=frozenset(), *, problems=None) -> list:
     """After a blocked end: leave nothing in the lane's repository that names or holds what the task's runs made since
     `origin` (where its first try began), and the commits `made` (_made_by_run: off its branches too): the worktree
     detached and clean at origin; task/<id> and its earlier tries' branches, and any other ref holding those commits,
     removed (but `keep`, the lane's base, and the stash, which
     other lanes share: then a line says so);
-    the stash entries made on those branches dropped; notes on those commits removed, the notes ref's history with
-    them; the files and folders git keeps of a commit, merge or rebase in the worktree's folder (RUN_GIT_FILES)
+    the stash entries made on those branches dropped; notes on those commits removed; the files and folders git keeps
+    of a commit, merge or rebase in the worktree's folder (RUN_GIT_FILES)
     removed; the worktree's HEAD reflog without a line naming those commits. Objects no ref names stay in the store
-    until git's own clean-up: other lanes write to it at the same time. Lines saying what could not be done."""
+    until git's own clean-up: other lanes write to it at the same time.
+
+    Even if those steps fail, delete the reflogs of rewritten notes refs and the cached info/refs if the common Git
+    folder can be found. finish_block also attempts the info/refs deletion if its worktree preparation fails.
+    Record lookup and deletion failures in the caller's problems when given so any earlier exception still propagates.
+    """
+    if problems is None:
+        problems = []
+    rewritten_notes = []
+    try:
+        problems.extend(_clear_run_refs_and_worktree(desk, wt, tid, origin, keep, made, rewritten_notes))
+    finally:
+        _clear_common_git_files(desk, wt, problems, rewritten_notes)
+    return problems
+
+
+def _clear_common_git_files(desk: Desk, wt: Path, problems: list, rewritten_notes=()) -> None:
+    notes_problem = "the history of a notes ref could not be removed"
+    cache_problem = "its info/refs could not be removed"
+    try:
+        common = own_git_folder(desk, wt).resolve().parent.parent
+    except (OSError, RuntimeError, TypeError):  # no remembered .git line also prevents finding the folder
+        if rewritten_notes:
+            problems.append(notes_problem)
+        problems.append(cache_problem)
+        return
+    for ref in rewritten_notes:
+        try:
+            (common / "logs" / ref).unlink(missing_ok=True)
+        except OSError:
+            problems.append(notes_problem)
+    try:
+        # Rewriting the cache could advertise refs that clearing could not remove.
+        (common / "info" / "refs").unlink(missing_ok=True)
+    except OSError:
+        problems.append(cache_problem)
+
+
+def _clear_run_refs_and_worktree(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made, rewritten_notes: list) -> list:
     problems = []
     tries = _tries_of(desk, wt, tid)
     own = set(wgit(desk, wt, "rev-list", "HEAD", *tries, "--not", origin).split()) | set(made)
@@ -449,6 +487,7 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
             tree = wgit(desk, wt, "rev-parse", f"{ref}^{{tree}}")
             if wgit(desk, wt, "ls-tree", tree):  # its other notes stay, without the history that held these
                 wgit(desk, wt, "update-ref", ref, wgit(desk, wt, "commit-tree", tree, "-m", "Notes"))
+                rewritten_notes.append(ref)
             else:
                 wgit(desk, wt, "update-ref", "-d", ref)
     folder = own_git_folder(desk, wt)
@@ -607,18 +646,20 @@ def finish_block(desk: Desk, meta: dict) -> dict:
                 problems = _save_blocked_patches(desk, wt, tid, branch, keep, start, origin, at_start, made, folder)
         except (RuntimeError, OSError):  # git's words, and a changed git file's, may quote the run's: hansa's own only
             record_problem("its worktree could not be cleared; the lane's next task removes what is left there")
+            _clear_common_git_files(desk, wt, problems)
         else:
             for problem in problems:
                 record_problem(problem)
             if not b.get("patches_ready"):
                 # Once the worktree is cleared, remaking these patches would overwrite the run's changes.
                 desk.change(tid, lambda x: {"blocked": {**x["blocked"], "patches_ready": True}})
+            problems = []
             try:
-                problems = _clear_run_git(desk, wt, tid, origin, keep, made)
+                _clear_run_git(desk, wt, tid, origin, keep, made, problems=problems)
             except (RuntimeError, OSError):
-                problems = ["its worktree could not be cleared; the lane's next task removes what is left there"]
-            for problem in problems:
-                record_problem(problem)
+                problems.insert(0, "its worktree could not be cleared; the lane's next task removes what is left there")
+        for problem in problems:
+            record_problem(problem)
     b.pop("patches_ready", None)
     (raw / "setup.log.done").unlink(missing_ok=True)
     (raw / RESUME_ARGV).unlink(missing_ok=True)

@@ -11832,7 +11832,9 @@ class DeskTest(DeskCase):
     def test_a_branch_a_blocked_run_made_and_left_is_removed_and_its_commits_kept_in_a_patch(self):
         # checkout -b where the run began, a commit, back on its branch: the branch holds none of HEAD's commits
         shape = self.SAFETY_SHAPES[0][1]
-        m, mark, _ = self.blocked_run(Dispatcher(self.desk), "work", "start", shape, more={"moved": "side"})
+        m, mark, _ = self.blocked_run(Dispatcher(self.desk), "work", "start", shape,
+                                      more={"moved": "side", "server_info": True})
+        self.assertFalse((self.repo / ".git" / "info" / "refs").exists())
         self.assert_blocked(m, mark, "start", None, shape)
         refs = sh_out("git", "for-each-ref", "--format=%(refname)", cwd=self.repo)
         self.assertNotIn("moved-side", refs)
@@ -11840,6 +11842,231 @@ class DeskTest(DeskCase):
         kept = [f for f in folder.glob("other-ref-*.patch") if "moved.txt" in f.read_text()]
         self.assertEqual(len(kept), 1, sorted(f.name for f in folder.iterdir()))
         self.assertIn("moved " + mark, kept[0].read_text())
+
+    def test_a_blocked_end_removes_info_refs_even_when_clearing_the_worktree_raises(self):
+        from hansa import run_results
+        tid, wt, _ = self.protected_worktree()
+        info_refs = self.repo / ".git" / "info" / "refs"
+        sh("git", "update-server-info", cwd=wt)
+        self.assertIn(f"refs/heads/task/{tid}", info_refs.read_text())
+
+        with unittest.mock.patch.object(run_results, "clear_repos_inside", side_effect=OSError("MARK from git")):
+            m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(m["state"], "blocked")
+        note = m["blocked"]["note"]
+        self.assertIn("worktree could not be cleared", note)
+        self.assertNotIn("MARK", note)
+        [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+        self.assertEqual(event["note"], note)
+        self.assertFalse(info_refs.exists())
+
+    def test_a_blocked_end_reports_both_worktree_and_info_refs_clear_failures(self):
+        from hansa import run_results
+        tid, wt, _ = self.protected_worktree()
+        info_refs = self.repo.resolve() / ".git" / "info" / "refs"
+        sh("git", "update-server-info", cwd=wt)
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == info_refs:
+                raise PermissionError(errno.EACCES, "MARK from unlink")
+            return unlink(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(run_results, "clear_repos_inside", side_effect=OSError("MARK from git")), \
+             unittest.mock.patch.object(Path, "unlink", refuse):
+            m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(m["state"], "blocked")
+        note = m["blocked"]["note"]
+        self.assertIn("worktree could not be cleared", note)
+        self.assertIn("info/refs could not be removed", note)
+        self.assertNotIn("MARK", note)
+        [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+        self.assertEqual(event["note"], note)
+        self.assertTrue(info_refs.is_file())
+
+    def test_a_blocked_end_clears_info_refs_or_reports_its_failure_when_head_is_invalid(self):
+        from hansa import run_results
+        info_refs = self.repo.resolve() / ".git" / "info" / "refs"
+        unlink = Path.unlink
+        for refuse_cache in (False, True):
+            with self.subTest(refuse_cache=refuse_cache):
+                tid, wt, _ = self.protected_worktree()
+                sh("git", "update-server-info", cwd=wt)
+                self.assertIn(f"refs/heads/task/{tid}", info_refs.read_text())
+                head = run_results.own_git_folder(self.desk, wt) / "HEAD"
+                original_head = head.read_bytes()
+
+                def refuse(path, *args, **kwargs):
+                    if refuse_cache and path == info_refs:
+                        raise PermissionError(errno.EACCES, "MARK from unlink")
+                    return unlink(path, *args, **kwargs)
+
+                head.write_text("MARK in HEAD\n")
+                try:
+                    with unittest.mock.patch.object(Path, "unlink", refuse):
+                        m = run_results.block(self.desk, tid, 1)
+                finally:
+                    head.write_bytes(original_head)
+
+                self.assertEqual(m["state"], "blocked")
+                note = m["blocked"]["note"]
+                worktree_problem, _, cache_problem = note.partition("; its info/refs ")
+                self.assertIn("worktree could not be cleared", worktree_problem)
+                self.assertIn("lane's next task", worktree_problem)
+                if refuse_cache:
+                    self.assertIn("could not be removed", cache_problem)
+                else:
+                    self.assertNotIn("info/refs", note)
+                self.assertNotIn("MARK", note)
+                [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+                self.assertEqual(event["note"], note)
+                self.assertEqual(info_refs.exists(), refuse_cache)
+
+    def test_blocked_git_cleanup_leaves_absent_info_refs_absent(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        info_refs = self.repo / ".git" / "info" / "refs"
+        self.assertFalse(info_refs.exists())
+        self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
+        self.assertFalse(info_refs.exists())
+
+    def test_blocked_git_cleanup_removes_run_refs_before_finding_the_git_folder(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        sh(*git, "branch", "run-side", cwd=wt)
+        sh(*git, "notes", "add", "-m", "Stopped run's note", cwd=wt)
+        sh(*git, "update-server-info", cwd=wt)
+        info_refs = self.repo / ".git" / "info" / "refs"
+        self.assertIn(f"refs/heads/task/{tid}", info_refs.read_text())
+        error = RuntimeError("cannot find the git folder")
+        cache_error = RuntimeError("cannot find the git folder for info/refs")
+        problems = []
+
+        with unittest.mock.patch.object(run_results, "own_git_folder", side_effect=[error, cache_error]), \
+             self.assertRaises(RuntimeError) as raised:
+            run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main", problems=problems)
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(sh_out("git", "for-each-ref", "--format=%(refname)", cwd=wt), "refs/heads/main")
+        self.assertEqual(problems, ["its info/refs could not be removed"])
+
+    def test_the_git_trace_check_catches_a_cached_task_ref_even_without_a_run_commit(self):
+        tid, wt, base = self.protected_worktree()
+        sh("git", "update-server-info", cwd=wt)
+        sh("git", "checkout", "-q", "--detach", base, cwd=wt)
+        task_ref = f"refs/heads/task/{tid}"
+        sh("git", "update-ref", "-d", task_ref, cwd=wt)
+        with self.assertRaisesRegex(AssertionError, task_ref):
+            self.assert_no_git_trace("MARK", tid)
+
+    def test_blocked_git_cleanup_removes_the_reflog_of_a_notes_ref_it_rewrites_or_drops(self):
+        from hansa import run_results
+        unreadable = "refs/notes/unreadable"
+        blob = sh_out("git", "rev-parse", "HEAD:README.md", cwd=self.repo)
+        sh("git", "update-ref", unreadable, blob, cwd=self.repo)
+        for keep_note, logged in ((False, True), (True, True), (True, False)):
+            with self.subTest(keep_note=keep_note, logged=logged):
+                sh("git", "config", "core.logAllRefUpdates", "always" if logged else "false", cwd=self.repo)
+                tid, wt, base = self.protected_worktree()
+                ref = f"refs/notes/{tid}"
+                git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0",
+                       "-c", "maintenance.auto=false")
+                notes = (*git, "notes", f"--ref={ref}")
+                if keep_note:
+                    sh(*notes, "add", "-m", "Review of the base", base, cwd=wt)
+                sh(*git, "commit", "-q", "--allow-empty", "-m", f"Stopped run {tid}", cwd=wt)
+                commit = sh_out("git", "rev-parse", "HEAD", cwd=wt)
+                sh(*notes, "add", "-m", "MARK from the stopped run", commit, cwd=wt)
+                tip = sh_out("git", "rev-parse", ref, cwd=wt)
+                log = self.repo / ".git" / "logs" / ref
+                if logged:
+                    self.assertIn(tip, log.read_text())
+                else:
+                    self.assertFalse(log.exists())
+
+                self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
+                self.assertEqual(sh_out("git", "rev-parse", unreadable, cwd=wt), blob)
+                if keep_note:
+                    remaining = sh_out(*notes, "list", cwd=wt).splitlines()
+                    self.assertEqual([line.split()[1] for line in remaining], [base])
+                    self.assertEqual(sh_out(*notes, "show", base, cwd=wt), "Review of the base")
+                    self.assertNotIn(tip, log.read_text() if log.exists() else "")
+                else:
+                    self.assertEqual(sh_out("git", "for-each-ref", ref, cwd=wt), "")
+                    self.assertFalse(log.exists())
+
+    def test_blocked_git_cleanup_removes_rewritten_notes_logs_when_a_later_ref_fails(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+               "-c", "core.logAllRefUpdates=always")
+        ref = "refs/notes/first"
+        later = "refs/notes/second"
+        sh(*git, "notes", f"--ref={ref}", "add", "-m", "Review of the base", base, cwd=wt)
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        for name in (ref, later):
+            sh(*git, "notes", f"--ref={name}", "add", "-m", "Stopped run's note", cwd=wt)
+        log = self.repo / ".git" / "logs" / ref
+        tip = sh_out("git", "rev-parse", ref, cwd=wt)
+        self.assertIn(tip, log.read_text())
+        error = RuntimeError("cannot clear the second notes ref")
+        wgit = run_results.wgit
+
+        def fail_on_second_ref(desk, wt, *args):
+            if args[:3] == ("notes", f"--ref={later}", "remove"):
+                raise error
+            return wgit(desk, wt, *args)
+
+        with unittest.mock.patch.object(run_results, "wgit", side_effect=fail_on_second_ref), \
+             self.assertRaises(RuntimeError) as raised:
+            run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main")
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(sh_out(*git, "notes", f"--ref={ref}", "show", base, cwd=wt), "Review of the base")
+        self.assertFalse(log.exists())
+
+    def test_a_blocked_end_clears_the_worktree_and_other_logs_when_a_notes_log_cannot_be_removed(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+               "-c", "core.logAllRefUpdates=always")
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        commit = sh_out("git", "rev-parse", "HEAD", cwd=wt)
+        first, second = "refs/notes/first", "refs/notes/second"
+        logs = self.repo.resolve() / ".git" / "logs"
+        for ref in (first, second):
+            sh(*git, "notes", f"--ref={ref}", "add", "-m", "Review of the base", base, cwd=wt)
+            sh(*git, "notes", f"--ref={ref}", "add", "-m", "Stopped run's note", commit, cwd=wt)
+            self.assertIn(sh_out("git", "rev-parse", ref, cwd=wt), (logs / ref).read_text())
+        folder = run_results.own_git_folder(self.desk, wt)
+        orig_head, head_log = folder / "ORIG_HEAD", folder / "logs" / "HEAD"
+        sh(*git, "update-ref", "ORIG_HEAD", commit, cwd=wt)
+        self.assertEqual(orig_head.read_text().strip(), commit)
+        self.assertIn(commit, head_log.read_text())
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == logs / first:
+                raise PermissionError(errno.EACCES, "MARK from unlink")
+            return unlink(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "unlink", refuse):
+            m = run_results.block(self.desk, tid, 1)
+
+        self.assertEqual(m["state"], "blocked")
+        self.assertFalse(orig_head.exists())
+        self.assertNotIn(commit, head_log.read_text())
+        self.assertTrue((logs / first).is_file())
+        self.assertFalse((logs / second).exists())
+        note = m["blocked"]["note"]
+        self.assertIn("history of a notes ref", note)
+        self.assertIn("could not be removed", note)
+        self.assertNotIn("worktree could not be cleared", note)
+        self.assertNotIn("MARK", note)
+        [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+        self.assertEqual(event["note"], note)
 
     def test_the_end_repair_records_a_blocked_end_whose_event_was_lost(self):
         tid = self.desk.new_task("Fix the badge")

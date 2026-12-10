@@ -3352,16 +3352,22 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         """Nothing in the lane's repository (its worktree's folder included) names or holds what the stopped run made:
         no ref of the task's, no ref, reflog, stash, note or file of git's (ORIG_HEAD, COMMIT_EDITMSG, MERGE_MSG ...)
         that names a commit or object holding the marker, or `commit` (an earlier try's), or holds the marker."""
+        task_ref = f"refs/heads/task/{tid}"
         refs = sh_out("git", "for-each-ref", "--format=%(refname)", cwd=self.repo).split()
-        self.assertEqual([r for r in refs if r.startswith(f"refs/heads/task/{tid}")], [])
+        self.assertEqual([r for r in refs if r.startswith(task_ref)], [])
         self.assertNotIn(mark, " ".join(refs))
         self.assertNotIn(mark, sh_out("git", "log", "-g", "-p", "--format=%H %gs %B", "refs/stash", cwd=self.repo)
                          if "refs/stash" in refs else "")
         named = set()
-        for f in (self.repo / ".git").rglob("*"):
-            if f.is_file() and "objects" not in f.relative_to(self.repo / ".git").parts[:1]:
+        common = self.repo / ".git"
+        for f in common.rglob("*"):
+            if f.is_file() and "objects" not in f.relative_to(common).parts[:1]:
                 data = f.read_bytes()
                 self.assertNotIn(mark.encode(), data, f)
+                if f == common / "info" / "refs":
+                    advertised = [line.partition("\t")[2].removesuffix("^{}")
+                                  for line in data.decode("utf-8", "replace").splitlines()]
+                    self.assertEqual([r for r in advertised if r.startswith(task_ref) or r not in refs], [], f)
                 named |= {(x.decode(), f) for x in re.findall(rb"\b[0-9a-f]{40}\b", data)}
         for sha, f in sorted(named):
             self.assertNotEqual(sha, commit, f)
