@@ -73,10 +73,12 @@ HANSA_SYSTEM_PREFIX = "[hansa]"
 # project-memory's checkpoint prompt (project_memory.prompts) and agy's stop-hook continuation: host-made
 MEMORY_CHECKPOINT_PREFIXES = ("[Memory Checkpoint |", "Stop hook blocked termination:")
 MEMORY_CHECKPOINT_MARK = "[Memory Checkpoint | project="
-# the brief confirmations a checkpoint asks for: dropped from the recap with it (any other reply is kept)
-MEMORY_ACKS = frozenset({"已记录项目记忆", "无新增记忆", "已整理并记录项目记忆", "已更新项目记忆", "skipped", "skip"})
-# A driver's turn origin before any prompt of its session set one: not "principal", so the policy judges a tool
-# call then as untrusted.
+# the brief confirmations a checkpoint asks for (project_memory.prompts.CHECKPOINT_ACKS, compared in lower case),
+# and the Chinese ones it asked for before: dropped from the recap with it (any other reply is kept)
+MEMORY_ACKS = frozenset({"memory saved", "no new memory", "已记录项目记忆", "无新增记忆", "已整理并记录项目记忆",
+                         "已更新项目记忆", "skipped", "skip"})
+# A driver's turn origin before any prompt of its session set one, and again once a turn has ended (or was
+# cancelled): not "principal", so the policy judges a tool call arriving then as untrusted.
 UNSET_TURN_ORIGIN = "unset"
 # JSON-RPC codes agy acp answers session/load & session/resume with.
 METHOD_NOT_FOUND = -32601
@@ -623,7 +625,8 @@ class ACPProcessDriver:
         self.context_used_stale: bool = False
         self._in_compact = False
         self._compact_context_before = 0
-        # the origin of the session's current or last prompt; untrusted until a prompt of this session sets it
+        # the origin of the session's running prompt: untrusted (UNSET_TURN_ORIGIN) until a prompt of this session
+        # sets it, and again once that prompt's turn has ended
         self.turn_origin: str = UNSET_TURN_ORIGIN
         self.transcript = self._armed(TranscriptBuffer(), self.cwd)
 
@@ -1376,6 +1379,9 @@ class ACPProcessDriver:
             self._model_wait_since_mono = None
             self.is_stalled = False
             self.stall_elapsed_sec = 0.0
+            # the turn is over (answered, failed or cancelled): a tool call that still arrives is not this turn's,
+            # so it is judged as untrusted until the next prompt names its origin
+            self.turn_origin = UNSET_TURN_ORIGIN
 
         dumped = _to_plain_dict(resp)
         return {

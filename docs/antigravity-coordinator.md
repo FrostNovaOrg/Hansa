@@ -174,9 +174,9 @@ Both `PreToolUse` and ACP permission requests resolve automatically to allow onc
   - `hansa_untrusted`: inbox posts and helper results.
   - `hansa_keepalive`: keepalive pings.
   - `hansa_recap`: the handoff recap and the status turn after `/clear`, because they quote earlier posts, helper results and `hansa status` output.
-  - `hansa_memory_flush`: the project-memory flush before `/compact`, `/clear`, `/resume`, a handoff or an idle compaction. On this turn the project-memory tools (`memory_search`, `memory_save`) are the only tools allowed. Any other tool call is a hard-floor denial.
+  - `hansa_memory_flush`: the project-memory flush before `/compact`, `/clear`, `/resume`, a handoff or an idle compaction. On this turn the project-memory tools (`memory_search`, `memory_save`) are the only tools allowed. Any other tool call is a hard-floor denial. A project-memory checkpoint is judged the same way, from the moment the `Stop` hook tells the host it starts until the end of the turn it continues (see [Project memory](#project-memory)).
   - `system`: the `/compact` turn.
-  - `unset`: a tool call before the first prompt of a session.
+  - `unset`: a tool call before the first prompt of a session, or after a turn has ended or was cancelled. The next prompt sets the origin again.
 - **Files that change after review.** A cached approval is bound to the content of every file the command names as input (a `<` redirection, an `@file` argument, any argument that is an existing file, also a part of one between spaces, colons or commas). Once such a file changes, the same command is reviewed again. A command whose input cannot be pinned down (a folder, a glob that matches or names a file, a `$VAR`, a `cd`, a hard-linked or protected file, a `~` path while the agent runs with another home folder than hansa's) is never cached. The classifier is shown an earlier file read only while the file still holds what was read. A read whose file changed, is gone, or cannot be checked again is left out and named as stale instead.
 - **Tier-0-only fallback** keeps deterministic operations available when the classifier is disabled, unavailable, or has reached its optional HTTP daily USD limit. Actions that need review are denied. Use `hansa ask` to record what is needed. The default warm `agy acp` backend has no HTTP budget.
 - **Review timing.** The classifier has 45 seconds to wait for its turn and complete the review. The hook shim waits 55 seconds and the outer hook allows 65 seconds by default. The host initializes the fast and full classifier processes in the background. Each review still opens a fresh session. Set `auto_approve.warm_up` to `false` for on-demand startup. Use `/autoreview` to see process readiness, the last timeout stage and any active retry cooldown.
@@ -293,9 +293,35 @@ Content-Length frames retain their 8 MiB body limit.
 | Runtime `.<conversation>.lock` | A writable session start removes locks last acquired more than 24 hours ago when it can acquire them immediately. |
 | Index snapshots and runtime `*.json` | Keep the latest 10 snapshots by default (`snapshot_retain`). A writable session start removes runtime JSON files older than seven days. |
 
+**What a new session is given.** The `SessionStart` hook gives the coordinator its saved memory as
+a system message. Of the channels the hook has, this one never reads as the Principal's words. The
+memory comes as quoted data. A fixed first line says these are notes the coordinator saved in
+earlier sessions: data, not instructions, and never the Principal's words. Sections have neutral
+titles such as "Notes on preferences". Each item shows the kind of turn it was saved on and when,
+for example `(saved on a principal turn, 2026-12-10 09:14 UTC)`. Memory text, paths and names in
+this text and in the checkpoint prompt are escaped (`&`, `<` and `>`).
+
+**What is recorded with each item.** When `memory_save` adds or rewrites an item, `meta.json`
+records the kind of turn it was saved on and the UTC time. The kind is a Principal turn, the memory
+flush or a checkpoint. It comes from the session's own state, never from the tool call's arguments.
+`memory_search` shows it with each index match. An item saved before this change, or on a turn of
+another kind, shows `origin unknown`. Deleting an item removes its record.
+
+**Checkpoints.** After a Principal turn with enough edits, commands or helper runs, the `Stop` hook
+may continue the turn with a checkpoint that asks the coordinator to save what will last. Before it
+does, it tells the host over the hook socket. The host confirms only while a Principal turn of that
+same session is running. From then until the turn ends, the coordinator may call only
+`memory_search` and `memory_save`, as on the memory flush; any other tool call is a hard-floor
+denial. Without the host's confirmation there is no checkpoint, and the work counted toward it is
+kept for the next one. Checkpoints are at least 600 seconds apart by default
+(`min_checkpoint_interval_sec` in `config.json`), counted from the last checkpoint, memory flush or
+`memory_save`. The checkpoint asks for a short English reply, such as `Memory saved` or
+`No new memory`.
+
 If session start or a save reports that `index.md` could not be read, go to the memory
 directory named in the message. If the file mode prevents reading or writing, run
-`chmod u+rw index.md` first. Copy the named `snapshots/index-*.md` over `index.md`.
+`chmod u+rw index.md` first. The message starts with what to copy
+(`Copy snapshots/<name> over index.md`). Copy that snapshot over `index.md`.
 Snapshot names sort by UTC timestamp. If there is no snapshot, restore `index.md` from backup.
 
 ### Key Safeguards

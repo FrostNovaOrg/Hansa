@@ -13,10 +13,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hansa import session_value
+from hansa.acp_host.hook_shim import confirm_memory_checkpoint
 from hansa.project_memory.project import load_config, prompt_cwd_for, resolve_project
 from hansa.project_memory.prompts import build_checkpoint_reason, build_session_start_context, escape_memory_text
-from hansa.project_memory.store import IndexReadError, append_log, index_stats, read_index, truncate_utf8
+from hansa.project_memory.store import (
+    IndexReadError,
+    append_log,
+    index_stats,
+    item_origins,
+    read_index,
+    truncate_utf8,
+)
 from hansa.project_memory.trigger import (
+    abandon_checkpoint,
     evaluate_stop,
     prune_stale_runtime,
     record_active_conversation,
@@ -96,7 +105,10 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
             index_stats(project, cfg, index_text=index_text),
             max_bytes=max_bytes,
             prompt_cwd=prompt_cwd_for(project, _extract_cwd(payload)),
+            origins=item_origins(project),
         )
+    # agy's SessionStart hook gives text to a session only as injectSteps; of those, a system message is the
+    # channel that never reads as the principal's own words. What makes the memory data is its wording above.
     return {
         "injectSteps": [
             {
@@ -154,6 +166,13 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
         config=cfg,
     )
     if not should_trigger:
+        return {}
+    # The checkpoint continues the principal's turn, so the host must know before it starts: it then judges the
+    # rest of the turn as the memory flush (the project-memory tools only). Without the host's confirmation (no
+    # host, another session, no principal turn running, no answer in time) there is no checkpoint.
+    if not confirm_memory_checkpoint(conv_id):
+        abandon_checkpoint(conv_id, info)
+        append_log("hook.log", f"event=stop conversation={conv_id} checkpoint not confirmed by the host; skipped")
         return {}
 
     stats = index_stats(project, cfg)

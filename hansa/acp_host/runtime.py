@@ -1324,9 +1324,13 @@ class AntigravityCoordinatorHost:
     async def _memory_checkpoint_defers(self, session_id: str) -> bool:
         """_is_memory_checkpoint_active run in the default executor, bounded by MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC.
 
-        Any failure or a timeout answers True (defer): the steers stay queued for the next model call or turn_end."""
+        Any failure or a timeout answers True (defer): the steers stay queued for the next model call or turn_end.
+        A checkpoint the host confirmed (the turn now runs under MEMORY_FLUSH_ORIGIN) defers without asking."""
         if not session_id or not self._memory_enabled():
             return False
+        drv = self.driver
+        if drv is not None and drv.session_id == session_id and drv.turn_origin == MEMORY_FLUSH_ORIGIN:
+            return True
         loop = asyncio.get_running_loop()
         try:
             return bool(await asyncio.wait_for(
@@ -1346,6 +1350,36 @@ class AntigravityCoordinatorHost:
             clear_awaiting_checkpoint(drv.session_id, data_root=self._memory_data_root())
         except OSError:  # includes TimeoutError (lock held): a state write failure never blocks or fails the turn
             pass
+
+    async def _handle_memory_checkpoint_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Hook RPC entry for the Stop hook's checkpoint notice (hook_shim.confirm_memory_checkpoint): {"ok": True}
+        once the rest of the running principal turn is judged as the memory flush, else {"ok": False, "reason"};
+        never raises (a failure is no confirmation, and the hook then asks for no checkpoint)."""
+        try:
+            payload = req.get("payload") if isinstance(req, dict) and isinstance(req.get("payload"), dict) else {}
+            session_id = payload.get("conversationId")
+            return self._begin_memory_checkpoint(session_id.strip() if isinstance(session_id, str) else "")
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "host error"}
+
+    def _begin_memory_checkpoint(self, session_id: str) -> dict[str, Any]:
+        """A project-memory checkpoint is about to continue session_id's principal turn. From now until that turn
+        ends, the coordinator's tool calls (and a helper's, which inherit the coordinator's origin) are judged under
+        MEMORY_FLUSH_ORIGIN: the project-memory tools only, memory_save trusted, the flush turn's rule. Accepted only
+        for the live coordinator session while a principal turn of it runs; the driver's origin goes back to
+        untrusted when the turn ends. The notice can only narrow what the turn may do."""
+        drv = self.driver
+        if not self._memory_enabled():
+            return {"ok": False, "reason": "project memory is off"}
+        if self._closed or drv is None or not drv.session_id or session_id != drv.session_id:
+            return {"ok": False, "reason": "not the coordinator's session"}
+        if not self._principal_turn_active() or drv.turn_origin not in ("principal", MEMORY_FLUSH_ORIGIN):
+            return {"ok": False, "reason": "no principal turn is running"}
+        if drv.turn_origin != MEMORY_FLUSH_ORIGIN:
+            drv.turn_origin = MEMORY_FLUSH_ORIGIN
+            self._spawn_bg(self._emit({"type": "system_log", "text": (
+                "hansa: project-memory checkpoint: until this turn ends, only the project-memory tools are allowed")}))
+        return {"ok": True, "origin": MEMORY_FLUSH_ORIGIN}
 
     @staticmethod
     def _strict_int(value: Any) -> int | None:
@@ -1666,6 +1700,7 @@ class AntigravityCoordinatorHost:
             self.rpc_server = HookRPCServer(self.hook_rpc_socket)
             self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
             self.rpc_server.register("pre_invocation", self._handle_pre_invocation_rpc)
+            self.rpc_server.register("memory_checkpoint", self._handle_memory_checkpoint_rpc)
             self.rpc_server.register("helper_call", self._handle_helper_call_rpc, token=self._helper_rpc_token)
             await self.rpc_server.start()
 

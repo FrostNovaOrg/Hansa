@@ -37,6 +37,16 @@ HEADING_TO_SECTION: Dict[str, str] = {
 }
 
 ITEM_LINE_RE = re.compile(r"^- \[([A-Z]+-\d+)\]\s+(\d{4}-\d{2}-\d{2})\s+(.+)$")
+
+# The kinds of turn an index item can be saved on (meta.json's item_origins, written by apply_checkpoint):
+# a principal turn, the host's memory flush, or a checkpoint the Stop hook asked for. An item saved before
+# origins were recorded, or where the saving path could not tell, is of ORIGIN_UNKNOWN.
+ORIGIN_PRINCIPAL = "principal"
+ORIGIN_MEMORY_FLUSH = "memory_flush"
+ORIGIN_CHECKPOINT = "checkpoint"
+ORIGIN_UNKNOWN = "unknown"
+SAVE_ORIGINS: Tuple[str, ...] = (ORIGIN_PRINCIPAL, ORIGIN_MEMORY_FLUSH, ORIGIN_CHECKPOINT)
+_ORIGIN_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})")
 PRIVATE_BLOCK_RE = re.compile(r"<private\b[^>]*>[\s\S]*?</private>", re.IGNORECASE)
 
 SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -183,6 +193,40 @@ def _load_meta(project: ProjectContext) -> Dict[str, Any]:
         "created_at": _now_iso(),
         "next_seq": {meta[1]: 1 for meta in SECTION_META.values()},
     }
+
+
+def normalize_origin(origin: Any) -> str:
+    """One of SAVE_ORIGINS, else ORIGIN_UNKNOWN."""
+    kind = str(origin or "").strip().lower()
+    return kind if kind in SAVE_ORIGINS else ORIGIN_UNKNOWN
+
+
+def _clean_origins(raw: Any) -> Dict[str, Dict[str, str]]:
+    """meta.json's item_origins with every entry well-formed ({"turn": a SAVE_ORIGINS kind, "at": an ISO time});
+    anything else is left out, so its item reads as of unknown origin."""
+    out: Dict[str, Dict[str, str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for item_id, entry in raw.items():
+        if not isinstance(item_id, str) or not isinstance(entry, dict):
+            continue
+        turn = normalize_origin(entry.get("turn"))
+        at = entry.get("at")
+        if turn == ORIGIN_UNKNOWN or not isinstance(at, str) or not _ORIGIN_AT_RE.fullmatch(at):
+            continue
+        out[item_id.upper()] = {"turn": turn, "at": at}
+    return out
+
+
+def item_origins(project: ProjectContext) -> Dict[str, Dict[str, str]]:
+    """{item id: {"turn": kind, "at": UTC ISO time}} for the items whose origin was recorded when saved (read only,
+    never raises); an item missing here is of unknown origin."""
+    meta_path = project.memory_dir / "meta.json"
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return _clean_origins(data.get("item_origins") if isinstance(data, dict) else None)
 
 
 
@@ -344,7 +388,8 @@ def _read_index_if_present(project: ProjectContext) -> Optional[str]:
         except OSError:
             latest = None
         if latest:
-            restore = f"Copy newest snapshot (snapshots/{latest}) over index.md in {project.memory_dir}."
+            # what to copy comes first, so a short session-start budget still keeps the snapshot's name
+            restore = f"Copy snapshots/{latest} over index.md in {project.memory_dir} (the newest snapshot)."
         else:
             restore = (f"Restore from backup if {snapshots} has no index-*.md. "
                        "Otherwise copy the newest snapshot over index.md.")
@@ -777,7 +822,11 @@ def apply_checkpoint(
     skip: bool = False,
     conversation_id: str = "",
     config: Optional[Dict[str, Any]] = None,
+    origin: str = ORIGIN_UNKNOWN,
 ) -> Dict[str, Any]:
+    """Apply one memory_save batch. `origin` is the kind of turn it was saved on (SAVE_ORIGINS, as far as the
+    saving path can tell; anything else is ORIGIN_UNKNOWN): each item it adds or rewrites is recorded in
+    meta.json's item_origins with that kind and the UTC time of the save, which session start shows."""
     if project.excluded:
         return {
             "status": "excluded",
@@ -824,6 +873,16 @@ def apply_checkpoint(
         sections = _parse_index(existing_text) if existing_text else {k: [] for k in SECTION_ORDER}
         previous_items = sum(len(items) for items in sections.values())
         seq = _sync_next_seq(meta, sections)
+        origins = _clean_origins(meta.get("item_origins"))
+        save_origin = normalize_origin(origin)
+        saved_at = _now_iso()
+
+        def mark_origin(item_id: str) -> None:
+            # the item's text is now this save's: its origin is this turn's (unknown when it cannot be told)
+            if save_origin == ORIGIN_UNKNOWN:
+                origins.pop(item_id.upper(), None)
+            else:
+                origins[item_id.upper()] = {"turn": save_origin, "at": saved_at}
 
         mutated_index = False
 
@@ -854,6 +913,7 @@ def apply_checkpoint(
                 seq[prefix] = next_num + 1
                 item_id = f"{prefix}-{next_num:02d}"
                 items.append(IndexItem(item_id=item_id, date=today, text=text))
+                mark_origin(item_id)
                 applied.append({"action": "add", "section": section, "id": item_id, "text": text})
                 mutated_index = True
 
@@ -874,6 +934,7 @@ def apply_checkpoint(
                 if found is not None:
                     found.date = today
                     found.text = text
+                    mark_origin(found.item_id)
                     applied.append({"action": "update", "section": section, "id": found.item_id, "text": text})
                     mutated_index = True
                 else:
@@ -882,6 +943,7 @@ def apply_checkpoint(
                     seq[prefix] = next_num + 1
                     item_id = f"{prefix}-{next_num:02d}"
                     items.append(IndexItem(item_id=item_id, date=today, text=text))
+                    mark_origin(item_id)
                     applied.append({"action": "add_fallback", "section": section, "id": item_id, "text": text})
                     warnings.append(f"ID {target_id} not found; added as {item_id}")
                     mutated_index = True
@@ -906,6 +968,9 @@ def apply_checkpoint(
                 warnings.append(f"Unknown action ignored: {action!r}")
 
         meta_path = project.memory_dir / "meta.json"
+        # only the items still in the index keep an origin (a deleted item's goes with it)
+        live_ids = {it.item_id.upper() for items in sections.values() for it in items}
+        meta["item_origins"] = {k: v for k, v in sorted(origins.items()) if k in live_ids}
         write_index = mutated_index or not index_had_file
         rendered = _render_index(project, sections) if write_index else existing_text or ""
         stats = index_stats(project, cfg, index_text=rendered)
@@ -1036,6 +1101,7 @@ def apply_checkpoint(
         "storage_mode": project.storage_mode,
         "memory_dir": str(project.memory_dir),
         "episode_id": episode_id,
+        "origin": save_origin,
         "applied_count": len(applied),
         "applied": applied,
         "warnings": warnings,
@@ -1072,8 +1138,9 @@ def search_memory(
         stats = {"error": exc.strerror}
         warnings.append(exc.strerror)
     sections = _parse_index(index_text) if index_text else {k: [] for k in SECTION_ORDER}
+    origins = item_origins(project) if index_text else {}
 
-    index_matches: List[Dict[str, str]] = []
+    index_matches: List[Dict[str, Any]] = []
     q_lower = q.lower()
     terms = [t for t in re.split(r"\s+", q_lower) if t]
 
@@ -1082,7 +1149,8 @@ def search_memory(
             hay = f"{item.item_id} {item.text}".lower()
             if not q or q == "*" or q_lower in hay or (terms and all(t in hay for t in terms)):
                 index_matches.append(
-                    {"id": item.item_id, "section": sec_key, "date": item.date, "text": item.text}
+                    {"id": item.item_id, "section": sec_key, "date": item.date, "text": item.text,
+                     "origin": origins.get(item.item_id.upper(), {"turn": ORIGIN_UNKNOWN})}
                 )
 
     episodes: List[Dict[str, Any]] = []

@@ -215,6 +215,14 @@ class AntigravityResumeTest(DeskCase):
         # a real "." answer to the principal stays
         self.assertEqual(sd._filter_replayed_messages([{"role": "user", "text": "ok?"},
                                                        {"role": "assistant", "text": "."}])[-1]["text"], ".")
+        # the checkpoint's English replies (the example the prompt now gives) leave the recap with it too
+        from hansa.project_memory.prompts import CHECKPOINT_ACKS
+
+        for ack in CHECKPOINT_ACKS:
+            kept = sd._filter_replayed_messages([{"role": "user", "text": "ok?"}, {"role": "assistant", "text": "fine"},
+                                                 {"role": "user", "text": "[Memory Checkpoint | project=p] Review"},
+                                                 {"role": "assistant", "text": f"`{ack}.`"}])
+            self.assertEqual([m["text"] for m in kept], ["ok?", "fine"], ack)
 
     def test_driver_load_replays_history_without_live_events(self) -> None:
         import asyncio

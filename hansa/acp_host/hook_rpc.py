@@ -6,6 +6,8 @@ Serves the agent-facing control planes on a per-process private socket:
    only ever answers policy decisions.
    `pre_invocation`: invoked by `hook_shim.py` before every coordinator model call; it only drains mid-turn
    guidance the principal queued in-process (fail-open).
+   `memory_checkpoint`: sent by the project-memory Stop hook before it continues a principal turn with a
+   checkpoint; the host then judges the rest of that turn as the memory flush. It can only narrow a turn.
 2. `helper_call`: invoked by `helper_mcp.py` stdio MCP proxy to dispatch pseudo-subagents. It is
    registered with a per-launch random token that only the helper MCP server's own environment
    carries (never the agent's or its shells'), and a request without that token is rejected.
