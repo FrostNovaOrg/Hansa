@@ -1293,6 +1293,8 @@ class ACPProcessDriver:
                 prompt=[TextContentBlock(text=text)],
             )
         )
+        # its outcome is always retrieved, also when it fails after this prompt stopped waiting (agy closed meanwhile)
+        prompt_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
         use_watchdog = (
             stall_warn_sec > 0.0
@@ -1460,8 +1462,9 @@ class ACPProcessDriver:
                     except BaseException:
                         pass
             if not prompt_task.done():
-                if self._closing or self._proc_gone(proc):
-                    # nothing left to stop: agy exited (it is to be restarted) or is being closed
+                if self._closing or self._proc_gone(proc) or self.needs_restart:
+                    # nothing left to settle: agy exited, is being closed, or is to be restarted (the turn was ended),
+                    # which stops what it still runs
                     if self._proc_gone(proc):
                         self._mark_restart("exited")
                     prompt_task.cancel()
@@ -1612,15 +1615,15 @@ class ACPProcessDriver:
 
     async def settle(self) -> bool:
         """Before a new prompt: wait for an abandoned prompt to settle (at most the rest of its grace period). True
-        when agy must be restarted first: it gave no stop reason in time, a turn was ended without it, or it exited
-        since. False after end_turn(): the host that ended the turns restarts agy itself."""
+        when agy must be restarted first: it gave no stop reason in time, a turn was ended (also by end_turn()), or
+        it exited since."""
         task = self._settle_task
         if task is not None and not task.done():
             await asyncio.wait({task})
         proc = self._proc
         if proc is not None and getattr(proc, "returncode", None) is not None and not self._closing:
             self._mark_restart("exited")
-        return self.needs_restart and not self.ended_reason
+        return self.needs_restart
 
     async def end_turn(self, why: str = "") -> None:
         """The host ends this driver's turns to restart agy itself (/reconnect). The running prompt, if any, gets a

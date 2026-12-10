@@ -626,6 +626,8 @@ class AntigravityCoordinatorHost:
         self._keepalive_cancel_grace_sec = 5.0
         # how long agy has to give its stop reason after a session/cancel before the turn is ended and agy restarted
         self._cancel_grace_sec = 10.0
+        # a /reconnect is ending the running turn to restart agy itself: _guard_wedged then leaves the restart to it
+        self._reconnecting = False
         self._cancel_retry_delays = (0.25, 0.5, 1.0, 1.5, 2.0, 2.5)
         # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
         self._usage_baseline: dict[str, int] = {}
@@ -2272,13 +2274,14 @@ class AntigravityCoordinatorHost:
         """RT-3: every coordinator driver prompt runs through here. When its agy must be restarted it is, on every
         path (turn, keepalive ping, /compact, memory flush, post-clear status), and the error is re-raised with
         `respawned` set: a wedged process (it ignored session/cancel), an agy that exited, a turn past its deadline,
-        a cancel agy did not confirm. A turn the host ended to restart agy itself (/reconnect) is left to it."""
+        a cancel agy did not confirm. A turn a running /reconnect ended is left to it: it restarts agy itself."""
         try:
             return await coro
         except ACPStallTimeoutError as exc:
             if exc.wedged and not getattr(exc, "respawned", False):
                 exc.respawned = True  # type: ignore[attr-defined]
-                if getattr(exc, "reason", "") != "ended" and not self._closed:
+                ended_for_reconnect = getattr(exc, "reason", "") == "ended" and self._reconnecting
+                if not ended_for_reconnect and not self._closed:
                     await self._restart_agy(self._restart_notice(exc, what))
             raise
 
@@ -2335,6 +2338,8 @@ class AntigravityCoordinatorHost:
             why = "agy exited since the last prompt"
         elif reason == "abandoned":
             why = "agy gave no stop reason for an abandoned prompt within the cancel grace period"
+        elif reason == "ended":
+            why = "an earlier /reconnect ended the coordinator's turns but did not restart agy"
         else:
             why = f"agy must be restarted ({reason or 'unknown reason'})"
         await self._restart_agy(f"hansa: {why}; restarting agy before the {what}...")
@@ -3290,6 +3295,7 @@ class AntigravityCoordinatorHost:
         if self._closed:
             return {"ok": False, "error": "the coordinator host is closed"}
         await self._preempt_keepalive()
+        self._reconnecting = True
         try:
             if not await self._end_turn_and_take_lock("/reconnect"):
                 return {"ok": False, "error": (
@@ -3299,6 +3305,7 @@ class AntigravityCoordinatorHost:
             finally:
                 self._turn_lock.release()
         finally:
+            self._reconnecting = False
             self._write_status_file()  # the lock is released: busy false again unless a turn took it
 
     async def _end_turn_and_take_lock(self, why: str) -> bool:

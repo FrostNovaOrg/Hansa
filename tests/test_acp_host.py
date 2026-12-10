@@ -5720,6 +5720,534 @@ class ACPHostHardeningTest(DeskCase):
             self.assertEqual(up.running_coordinator(self.desk)["pid"], child.pid)
 
 
+class _FakeAgyProc:
+    """The agy process as the session driver sees it: its exit code, the signals sent to it, and wait()."""
+
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.pid = 999_999
+        self.stdin = None
+        self.signals: list = []
+
+    def send_signal(self, sig) -> None:
+        self.signals.append(sig)
+        if self.returncode is None:
+            self.returncode = -int(sig)
+
+    async def wait(self):
+        while self.returncode is None:
+            await asyncio.sleep(0.01)
+        return self.returncode
+
+
+class _HangingConn:
+    """agy's ACP connection: session/prompt waits until answered; session/cancel answers it with the `cancelled`
+    stop reason, unless agy ignores cancels (confirm_cancel=False) or fails to take them (cancel_error)."""
+
+    def __init__(self, *, confirm_cancel: bool = True, cancel_error: BaseException | None = None) -> None:
+        self.confirm_cancel = confirm_cancel
+        self.cancel_error = cancel_error
+        self.cancels: list = []
+        self.prompts = 0
+        self.started = asyncio.Event()
+        self.reply: asyncio.Future | None = None
+
+    async def prompt(self, **_kw):
+        self.prompts += 1
+        self.reply = asyncio.get_running_loop().create_future()
+        self.started.set()
+        return await self.reply
+
+    async def cancel(self, **kw):
+        self.cancels.append(kw["session_id"])
+        if self.cancel_error is not None:
+            raise self.cancel_error
+        if self.confirm_cancel and self.reply is not None and not self.reply.done():
+            self.reply.set_result({"stopReason": "cancelled"})
+
+    def answer(self, stop_reason: str = "end_turn") -> None:
+        if self.reply is not None and not self.reply.done():
+            self.reply.set_result({"stopReason": stop_reason})
+
+
+_TOOL_CALL = {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "run_command", "status": "in_progress"}
+
+
+class HungTurnTest(DeskCase):
+    """A coordinator turn never hangs for good: an agy that exits, a turn past its deadline, a cancel agy does not
+    confirm and /reconnect each end it and restart agy; a long tool call under the deadline is left alone."""
+
+    def _driver(self, conn, events=None, *, proc=True):
+        drv = session_driver.ACPProcessDriver(command=["agy"], cwd=self.tmp,
+                                              on_event=(events.append if events is not None else None))
+        drv._conn, drv.session_id = conn, "s-1"
+        if proc:
+            drv._proc = _FakeAgyProc()
+        return drv
+
+    def _host(self, driver, **policy_watchdog):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        events: list = []
+        host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_notify_follower=False,
+                                          write_status_file=False, enable_keepalive=False)
+        host.driver = driver
+        host.policy["watchdog"].update(policy_watchdog)
+        host._respawn_coordinator_driver = mock.AsyncMock()
+        return host, events
+
+    @staticmethod
+    def _logs(events) -> list:
+        return [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+
+    # ------------------------------------------------------------------ agy exits during a prompt
+
+    def test_agy_exiting_during_a_prompt_fails_the_turn_within_seconds(self) -> None:
+        """With or without a tool call in flight (the stall watchdog is then paused), and also when the SDK fails the
+        pending prompt because agy's output ended: the turn fails at once, agy is marked for restart."""
+        import time as _time
+
+        async def run(tool_call: bool, connection_closed: bool):
+            conn = _HangingConn(confirm_cancel=False)
+            drv = self._driver(conn)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", stall_warn_sec=60, stall_abort_sec=120,
+                                                  watchdog_poll_sec=0.05))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            if tool_call:
+                await drv._handle_session_update("s-1", dict(_TOOL_CALL))
+                self.assertTrue(drv._is_watchdog_paused())
+            t0 = _time.monotonic()
+            if connection_closed:
+                conn.reply.set_exception(ConnectionError("Connection closed"))
+                asyncio.get_running_loop().call_later(0.1, setattr, drv._proc, "returncode", 1)
+            else:
+                drv._proc.returncode = 1
+            with self.assertRaises(session_driver.ACPTurnEndedError) as caught:
+                await asyncio.wait_for(task, 15)
+            return caught.exception, _time.monotonic() - t0, drv
+
+        for tool_call, closed in ((False, False), (True, False), (True, True)):
+            with self.subTest(tool_call=tool_call, connection_closed=closed):
+                exc, took, drv = asyncio.run(run(tool_call, closed))
+                self.assertLess(took, 5.0)
+                self.assertEqual(exc.reason, "exited")
+                self.assertEqual(exc.returncode, 1)
+                self.assertTrue(exc.wedged)
+                self.assertIn("exit code 1", str(exc))
+                self.assertEqual(exc.tool_calls_started, 1 if tool_call else 0)
+                self.assertTrue(drv.needs_restart)
+                self.assertEqual(drv.restart_reason, "exited")
+                self.assertEqual(drv.turn_origin, session_driver.UNSET_TURN_ORIGIN)
+
+    def test_a_real_agy_process_that_exits_mid_tool_call_ends_the_turn(self) -> None:
+        """The same with a real child process speaking ACP over its pipes, which exits during a tool call."""
+        script = self.tmp / "mock_exit_acp.py"
+        script.write_text(
+            """
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid, method = msg.get("id"), msg.get("method")
+    if rid is None:
+        continue
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "ExitMock", "version": "1"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "mock-exit-1", "configOptions": []}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+            "sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "run_command", "status": "in_progress"}}})
+        sys.exit(3)
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+""",
+            encoding="utf-8",
+        )
+
+        async def run():
+            drv = session_driver.ACPProcessDriver(command=[sys.executable, str(script)], cwd=self.tmp)
+            await drv.start()
+            try:
+                await drv.new_session(lock_mode="")
+                with self.assertRaises(session_driver.ACPTurnEndedError) as caught:
+                    await asyncio.wait_for(drv.prompt("go", origin="principal", stall_warn_sec=60,
+                                                      stall_abort_sec=120), 20)
+                return caught.exception, drv.needs_restart
+            finally:
+                await drv.close(terminate_timeout=0.5)
+
+        exc, needs_restart = asyncio.run(run())
+        self.assertEqual(exc.reason, "exited")
+        self.assertTrue(needs_restart)
+        if exc.returncode is not None:
+            self.assertEqual(exc.returncode, 3)
+
+    def test_the_host_restarts_agy_that_exited_during_a_turn_and_says_so(self) -> None:
+        import time as _time
+
+        conn = _HangingConn(confirm_cancel=False)
+        drv = self._driver(conn)
+        host, events = self._host(drv)
+
+        async def run():
+            turn = asyncio.create_task(host.send_prompt("long task", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await drv._handle_session_update("s-1", dict(_TOOL_CALL))
+            t0 = _time.monotonic()
+            drv._proc.returncode = 1
+            with self.assertRaises(session_driver.ACPTurnEndedError):
+                await asyncio.wait_for(turn, 15)
+            return _time.monotonic() - t0
+
+        took = asyncio.run(run())
+        self.assertLess(took, 5.0)
+        host._respawn_coordinator_driver.assert_awaited_once()
+        self.assertTrue(any("agy exited during turn (exit code 1)" in t and "restarting agy" in t
+                            for t in self._logs(events)), self._logs(events))
+        ends = [e for e in events if e.get("type") == "turn_end"]
+        self.assertEqual(len(ends), 1)
+        self.assertIn("exited", ends[0]["error"])
+        self.assertFalse(host._turn_lock.locked())
+
+    def test_an_agy_that_exited_between_prompts_is_restarted_before_the_next(self) -> None:
+        conn = _HangingConn()
+        drv = self._driver(conn)
+        drv._proc.returncode = 0  # exited while the coordinator was idle
+        host, events = self._host(drv)
+        order: list = []
+        host._respawn_coordinator_driver.side_effect = lambda: order.append("restart")
+        with self.assertRaises(RuntimeError):  # the mock restart leaves the exited process: no live session
+            asyncio.run(host.send_prompt("hello", origin="principal"))
+        self.assertEqual(order, ["restart"])
+        self.assertEqual(conn.prompts, 0)  # nothing was sent to the exited process
+        self.assertTrue(any("agy exited since the last prompt" in t for t in self._logs(events)))
+
+    # ------------------------------------------------------------------ the turn deadline
+
+    def test_a_turn_past_its_deadline_is_ended_whatever_is_in_flight(self) -> None:
+        """A tool call is in flight; agy stops the turn when asked (it is still restarted: the deadline passed) or
+        ignores the cancel (the turn ends after the grace period)."""
+        import time as _time
+
+        async def run(confirm: bool):
+            conn = _HangingConn(confirm_cancel=confirm)
+            drv = self._driver(conn)
+            t0 = _time.monotonic()
+            task = asyncio.create_task(drv.prompt("go", origin="principal", stall_warn_sec=60, stall_abort_sec=120,
+                                                  turn_deadline_sec=0.3, cancel_grace_sec=0.3,
+                                                  watchdog_poll_sec=0.05))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await drv._handle_session_update("s-1", dict(_TOOL_CALL))
+            with self.assertRaises(session_driver.ACPTurnEndedError) as caught:
+                await asyncio.wait_for(task, 15)
+            return caught.exception, _time.monotonic() - t0, conn, drv
+
+        for confirm in (True, False):
+            with self.subTest(agy_confirms_the_cancel=confirm):
+                exc, took, conn, drv = asyncio.run(run(confirm))
+                self.assertEqual(exc.reason, "deadline")
+                self.assertEqual(exc.deadline_sec, 0.3)
+                self.assertGreaterEqual(took, 0.3)
+                self.assertLess(took, 5.0)
+                self.assertEqual(conn.cancels, ["s-1"])  # session/cancel was sent first
+                self.assertTrue(drv.needs_restart)
+                self.assertIn("turn_deadline_sec", str(exc))
+
+    def test_the_host_ends_a_turn_past_turn_deadline_sec_and_restarts_agy(self) -> None:
+        conn = _HangingConn(confirm_cancel=False)
+        drv = self._driver(conn)
+        host, events = self._host(drv, turn_deadline_sec=0.3)
+        host._cancel_grace_sec = 0.3
+        self.assertEqual(host._watchdog_kwargs()["turn_deadline_sec"], 0.3)
+        self.assertEqual(host._watchdog_kwargs()["cancel_grace_sec"], 0.3)
+
+        async def run():
+            with self.assertRaises(session_driver.ACPTurnEndedError):
+                await asyncio.wait_for(host.send_prompt("long task", origin="principal"), 15)
+
+        asyncio.run(run())
+        host._respawn_coordinator_driver.assert_awaited_once()
+        self.assertTrue(any("passed its deadline of 0.3s (watchdog.turn_deadline_sec)" in t
+                            for t in self._logs(events)), self._logs(events))
+
+    def test_the_turn_deadline_defaults_to_an_hour_and_zero_turns_it_off(self) -> None:
+        host, _ = self._host(None)
+        self.assertEqual(host._watchdog_kwargs()["turn_deadline_sec"], 3600.0)
+        host.policy["watchdog"]["turn_deadline_sec"] = 0
+        self.assertEqual(host._watchdog_kwargs()["turn_deadline_sec"], 0.0)
+
+        async def run():
+            conn = _HangingConn(confirm_cancel=False)
+            drv = self._driver(conn)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", turn_deadline_sec=0,
+                                                  cancel_grace_sec=0.1, watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await asyncio.sleep(0.5)
+            self.assertFalse(task.done())  # no deadline: nothing ends the turn
+            self.assertEqual(conn.cancels, [])
+            conn.answer()
+            res = await asyncio.wait_for(task, 10)
+            return res, drv
+
+        res, drv = asyncio.run(run())
+        self.assertEqual(res["stop_reason"], "end_turn")
+        self.assertFalse(drv.needs_restart)
+
+    def test_a_long_tool_call_under_the_deadline_with_agy_alive_is_left_alone(self) -> None:
+        async def run():
+            events: list = []
+            conn = _HangingConn(confirm_cancel=False)
+            drv = self._driver(conn, events)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", stall_warn_sec=0.05,
+                                                  stall_abort_sec=0.1, turn_deadline_sec=5.0,
+                                                  watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await drv._handle_session_update("s-1", dict(_TOOL_CALL))
+            await asyncio.sleep(0.6)  # far past the stall thresholds, well under the deadline
+            self.assertFalse(task.done())
+            await drv._handle_session_update("s-1", {"sessionUpdate": "tool_call_update", "toolCallId": "tc-1",
+                                                     "status": "completed"})
+            conn.answer()
+            res = await asyncio.wait_for(task, 10)
+            return res, conn, drv, events
+
+        res, conn, drv, events = asyncio.run(run())
+        self.assertEqual(res["stop_reason"], "end_turn")
+        self.assertEqual(conn.cancels, [])
+        self.assertFalse(drv.needs_restart)
+        self.assertFalse(any(e.get("type") in ("stall_warning", "stall_timeout") for e in events))
+
+    # ------------------------------------------------------------------ cancel: wait for agy's stop reason
+
+    def test_a_cancel_agy_confirms_in_the_grace_period_ends_the_turn_without_a_restart(self) -> None:
+        async def run():
+            conn = _HangingConn(confirm_cancel=True)
+            drv = self._driver(conn)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", cancel_grace_sec=0.3,
+                                                  watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await drv.cancel()
+            res = await asyncio.wait_for(task, 10)
+            await asyncio.sleep(0.5)  # past the grace period: nothing is ended late
+            return res, drv, await drv.settle()
+
+        res, drv, restart = asyncio.run(run())
+        self.assertEqual(res["stop_reason"], "cancelled")
+        self.assertFalse(restart)
+        self.assertFalse(drv.needs_restart)
+
+        conn = _HangingConn(confirm_cancel=True)
+        host, events = self._host(self._driver(conn))
+
+        async def host_run():
+            turn = asyncio.create_task(host.send_prompt("long task", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await host.cancel_turn()
+            res = await asyncio.wait_for(turn, 10)
+            conn.started.clear()
+            nxt = asyncio.create_task(host.send_prompt("next", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            conn.answer()
+            return res, await asyncio.wait_for(nxt, 10)
+
+        first, second = asyncio.run(host_run())
+        self.assertEqual((first["stop_reason"], second["stop_reason"]), ("cancelled", "end_turn"))
+        host._respawn_coordinator_driver.assert_not_awaited()
+        self.assertEqual(conn.prompts, 2)
+
+    def test_a_cancel_agy_does_not_confirm_restarts_agy_before_the_next_turn(self) -> None:
+        import time as _time
+
+        async def run():
+            conn = _HangingConn(confirm_cancel=False)
+            drv = self._driver(conn)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", cancel_grace_sec=0.3,
+                                                  watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            t0 = _time.monotonic()
+            await drv.cancel()
+            with self.assertRaises(session_driver.ACPTurnEndedError) as caught:
+                await asyncio.wait_for(task, 15)
+            return caught.exception, _time.monotonic() - t0, drv
+
+        exc, took, drv = asyncio.run(run())
+        self.assertEqual(exc.reason, "cancel_unconfirmed")
+        self.assertGreaterEqual(took, 0.3)
+        self.assertLess(took, 5.0)
+        self.assertTrue(drv.needs_restart)
+
+        conn = _HangingConn(confirm_cancel=False)
+        host, events = self._host(self._driver(conn))
+        host._cancel_grace_sec = 0.3
+
+        async def host_run():
+            turn = asyncio.create_task(host.send_prompt("long task", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            await host.cancel_turn()
+            with self.assertRaises(session_driver.ACPTurnEndedError):
+                await asyncio.wait_for(turn, 15)
+            return host._respawn_coordinator_driver.await_count  # when the turn is over: before any next turn
+
+        self.assertEqual(asyncio.run(host_run()), 1)
+        self.assertTrue(any("did not stop the coordinator turn within 0.3s of the cancel" in t
+                            for t in self._logs(events)), self._logs(events))
+
+    def test_an_abandoned_prompt_gets_the_grace_period_and_unconfirmed_restarts_agy_first(self) -> None:
+        """A prompt whose caller is cancelled: agy is told and has the grace period to stop. Without a stop reason
+        its process is stopped and the next prompt restarts agy before it is sent; with one nothing is restarted."""
+        import signal as _signal
+
+        async def run(confirm: bool):
+            conn = _HangingConn(confirm_cancel=confirm)
+            drv = self._driver(conn)
+            task = asyncio.create_task(drv.prompt("go", origin="principal", cancel_grace_sec=0.3,
+                                                  watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pending = drv.restart_pending  # still settling, or settled already when agy confirmed at once
+            restart = await asyncio.wait_for(drv.settle(), 10)
+            return conn, drv, pending, restart
+
+        conn, drv, pending, restart = asyncio.run(run(confirm=False))
+        self.assertEqual(conn.cancels, ["s-1"])
+        self.assertTrue(pending)
+        self.assertTrue(restart)
+        self.assertEqual(drv.restart_reason, "abandoned")
+        self.assertIn(_signal.SIGTERM, drv._proc.signals)  # nothing of the old turn keeps running
+
+        conn, drv, _, restart = asyncio.run(run(confirm=True))
+        self.assertEqual(conn.cancels, ["s-1"])
+        self.assertFalse(restart)
+        self.assertEqual(drv._proc.signals, [])
+
+        conn = _HangingConn(confirm_cancel=False)
+        drv = self._driver(conn)
+        host, events = self._host(drv)
+        host._cancel_grace_sec = 0.3
+        order: list = []
+        replacement = _HostDriver()
+
+        async def replacement_prompt(text, **kw):
+            order.append("prompt " + text)
+            return {"text": "ok", "usage": {}}
+
+        replacement.prompt = replacement_prompt
+
+        def restart():
+            order.append("restart")
+            host.driver = replacement
+
+        host._respawn_coordinator_driver.side_effect = restart
+
+        async def host_run():
+            turn = asyncio.create_task(host.send_prompt("long task", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            turn.cancel()  # a frontend gave the turn up
+            await asyncio.gather(turn, return_exceptions=True)
+            return await asyncio.wait_for(host.send_prompt("next", origin="principal"), 15)
+
+        self.assertEqual(asyncio.run(host_run())["text"], "ok")
+        self.assertEqual(order, ["restart", "prompt next"])
+        self.assertTrue(any("abandoned prompt within the cancel grace period; restarting agy before the turn" in t
+                            for t in self._logs(events)), self._logs(events))
+
+    def test_a_failed_cancel_is_logged_not_swallowed(self) -> None:
+        async def run():
+            events: list = []
+            conn = _HangingConn(cancel_error=RuntimeError("pipe closed"))
+            drv = self._driver(conn, events)
+            await drv.cancel()
+            return events, drv
+
+        events, drv = asyncio.run(run())
+        logs = self._logs(events)
+        self.assertTrue(any("session/cancel to agy (coordinator) failed" in t and "pipe closed" in t for t in logs),
+                        logs)
+        self.assertIn("pipe closed", drv.last_cancel_error)
+
+    # ------------------------------------------------------------------ permission requests are counted
+
+    def test_two_permission_requests_keep_the_watchdog_paused_until_both_are_answered(self) -> None:
+        async def run():
+            answers: dict = {}
+
+            async def handler(ev):
+                answers[ev.tool_call_id] = asyncio.get_running_loop().create_future()
+                return await answers[ev.tool_call_id]
+
+            drv = session_driver.ACPProcessDriver(command=["agy"], cwd=self.tmp, on_permission=handler)
+
+            def ev(tc_id):
+                return session_driver.PermissionPromptEvent(
+                    session_id="s-1", role="coordinator", tool_call_id=tc_id, tool_name="run_command", args={},
+                    title="run_command", kind="execute", options=[])
+
+            first = asyncio.create_task(drv._handle_permission_request(ev("p1")))
+            second = asyncio.create_task(drv._handle_permission_request(ev("p2")))
+            while len(answers) < 2:
+                await asyncio.sleep(0.01)
+            self.assertEqual(drv._waiting_permissions, 2)
+            answers["p1"].set_result(True)
+            await first
+            paused_after_one = (drv._is_watchdog_paused(), drv._model_wait_since_mono)
+            answers["p2"].set_result(False)
+            await second
+            return paused_after_one, drv._is_watchdog_paused(), drv._model_wait_since_mono, drv._waiting_permissions
+
+        (paused_one, wait_one), paused_both, wait_both, count = asyncio.run(run())
+        self.assertTrue(paused_one)
+        self.assertIsNone(wait_one)  # the model-wait clock did not restart while one request still waits
+        self.assertFalse(paused_both)
+        self.assertIsNotNone(wait_both)
+        self.assertEqual(count, 0)
+
+    def test_a_prompt_does_not_stall_out_while_a_second_permission_request_waits(self) -> None:
+        async def run():
+            events: list = []
+            answers: dict = {}
+
+            async def handler(ev):
+                answers[ev.tool_call_id] = asyncio.get_running_loop().create_future()
+                return await answers[ev.tool_call_id]
+
+            conn = _HangingConn()
+            drv = self._driver(conn, events)
+            drv._on_permission = handler
+            task = asyncio.create_task(drv.prompt("go", origin="principal", stall_warn_sec=0.05,
+                                                  stall_abort_sec=0.15, watchdog_poll_sec=0.02))
+            await asyncio.wait_for(conn.started.wait(), 10)
+
+            def ev(tc_id):
+                return session_driver.PermissionPromptEvent(
+                    session_id="s-1", role="coordinator", tool_call_id=tc_id, tool_name="run_command", args={},
+                    title="run_command", kind="execute", options=[])
+
+            perms = [asyncio.create_task(drv._handle_permission_request(ev(t))) for t in ("p1", "p2")]
+            while len(answers) < 2:
+                await asyncio.sleep(0.01)
+            answers["p1"].set_result(True)
+            await perms[0]
+            await asyncio.sleep(0.5)  # past stall_abort_sec, the second request still waiting
+            self.assertFalse(task.done())
+            answers["p2"].set_result(True)
+            await perms[1]
+            conn.answer()
+            return await asyncio.wait_for(task, 10), events
+
+        res, events = asyncio.run(run())
+        self.assertEqual(res["stop_reason"], "end_turn")
+        self.assertFalse(any(e.get("type") == "stall_timeout" for e in events))
+
+
 class _BridgeWriter(_FakeWriter):
     """A client connection as UIBridgeServer sees it, without a socket."""
 
