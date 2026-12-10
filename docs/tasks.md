@@ -416,7 +416,9 @@ progress and output. At the start of the block, hansa removes commands and descr
 earlier process-stop and resume events. If it still needs to rewrite the log or write its fixed `result.md`,
 `blocked.note` says which write is pending. Later rounds retry those writes, including after a server restart.
 While hansa finishes the block, cancel is refused and closing or retrying a parent leaves its verification
-for the principal. The lane stays occupied until cleanup finishes. Once a verification has ended `blocked`,
+for the principal. The lane stays occupied until cleanup finishes. Git cleanup removes the repository's
+cached `info/refs` file and removes the reflog of any notes ref it rewrites to keep notes on other commits.
+Once a verification has ended `blocked`,
 closing, retrying or merging its parent records a `closed` note on the verification. Its entry leaves
 `hansa status` once the principal's to-do is also closed.
 hansa tells the coordinator that the run stopped and a to-do is open, keeping the output out of their session.
