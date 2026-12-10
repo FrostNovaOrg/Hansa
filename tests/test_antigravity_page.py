@@ -116,14 +116,15 @@ SCENARIOS = r'''
       const zh = process.argv[4] === "zh";
       const card = status => run(`buildAntigravityCard(${JSON.stringify(status)})`);
       const locked = card(reply);
-      for (const part of zh ? ["已锁定", "第 0 层 12", "第 1 层 4", "第 2 层 3", "拒绝 6 次"]
-                           : ["Lockdown", "Tier 0 12", "Tier 1 4", "Tier 2 3", "6 lockdown denials"]) {
+      for (const part of zh ? ["已锁定", "第 0 层 12", "第 1 层 4", "第 2 层 3", "拒绝 6 次", "协调席及所有助手自", "由 operator 触发"]
+                           : ["Lockdown", "Tier 0 12", "Tier 1 4", "Tier 2 3", "6 lockdown denials",
+                              "Coordinator and all helpers locked since", "tripped by operator"]) {
         check(locked.textContent.includes(part), "auto-review status missing " + part);
       }
       check(locked.textContent.includes("Repeated safety denials"), "lockdown reason missing");
       check(!find(el => ["button", "input"].includes(el.tag), locked), "the status card offers a control");
       for (const mode of ["autonomous", "tier0_only"]) {
-        const snapshot = {...reply.status, auto_approve:{...reply.status.auto_approve, mode, lockdown:{count:0}}};
+        const snapshot = {...reply.status, auto_approve:{...reply.status.auto_approve, mode, lockdown:{active:false}}};
         const next = card({...reply, status:snapshot});
         check(next.textContent.includes(run(`T.autoReviewModes.${mode}`)), "mode missing: " + mode);
         check(!next.textContent.includes("Repeated safety denials"), "old lockdown reason after mode change");
@@ -534,7 +535,7 @@ class AntigravityPageTest(DeskCase):
         write_json(path, {"pid": os.getpid(), "updated_at": time.time(), "model": "test-model", "auto_approve": {
             "mode": "lockdown", "tier0_allow": 12, "tier0_deny": 2, "tier1_cache_hit": 4, "tier2_allow": 3,
             "tier2_deny": 5, "lockdown_denials": 6,
-            "lockdown": {"count": 1, "sessions": [{"session_id": "test-session", "reason": "Repeated safety denials"}]},
+            "lockdown": {"active": True, "reason": "Repeated safety denials", "role": "operator", "at": time.time()},
         }})
         reply = views.antigravity_status(self.desk)
         self.assertTrue(reply["running"])

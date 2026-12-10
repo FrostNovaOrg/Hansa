@@ -1626,7 +1626,7 @@ for line in sys.stdin:
             asks_before = len(self.desk.asks())
             self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
             await self._drain_bg(host)
-            self.assertTrue(host.auto_approve.is_locked_down("coord-1"))
+            self.assertTrue(host.auto_approve.is_locked_down())
             banners = [_approval_notice(e) for e in events if e.get("type") == "approval_lockdown"]
             self.assertEqual(len(banners), 1)
             self.assertIn("LOCKDOWN", banners[0])
@@ -1634,10 +1634,12 @@ for line in sys.stdin:
             self.assertEqual(len(self.desk.asks()) - asks_before, 1)
             self.assertIn("locked down", self.desk.asks()[-1]["text"])
 
-            # A second lockdown event for the same session records no second to-do
-            host._on_lockdown_event({"type": "lockdown", "session_id": "coord-1", "role": "coordinator", "reason": "x"})
+            # A second event for the same lockdown, from this session or a helper's, shows and records nothing more
+            for sid, role in (("coord-1", "coordinator"), ("hlp-1", "operator")):
+                host._on_lockdown_event({"type": "lockdown", "session_id": sid, "role": role, "reason": "x"})
             await self._drain_bg(host)
             self.assertEqual(len(self.desk.asks()) - asks_before, 1)
+            self.assertEqual(len([e for e in events if e.get("type") == "approval_lockdown"]), 1)
 
             # 5 more denials in lockdown -> the active coordinator turn is cancelled (once)
             for i in range(5):
@@ -1646,7 +1648,14 @@ for line in sys.stdin:
             self.assertEqual(AlwaysDeny.calls, 1)
             host.driver.cancel.assert_awaited_once()
             self.assertEqual(host._pending_permissions_count, 0)
-            self.assertEqual(host.auto_approve.lockdown_sessions(), ["coord-1"])
+            self.assertEqual([lock["role"] for lock in host.status_snapshot()["approval_lockdown"]], ["coordinator"])
+
+            # After the Principal's unlock, a new lockdown is a new one: one more banner and one more to-do
+            self.assertTrue(host.unlock_auto_review())
+            self.assertIs(await host._handle_permission(self._perm("terraform destroy", "t9")), False)
+            await self._drain_bg(host)
+            self.assertEqual(len(self.desk.asks()) - asks_before, 2)
+            self.assertEqual(len([e for e in events if e.get("type") == "approval_lockdown"]), 2)
 
         asyncio.run(run())
 
@@ -1710,14 +1719,20 @@ for line in sys.stdin:
             self.assertIn("retry-id", await slash("/autoreview"))
             self.assertFalse(await host._handle_permission(self._perm("make release", "trip-id")))
             snapshot = host.status_snapshot()["auto_approve"]
-            self.assertEqual((snapshot["mode"], snapshot["lockdown"]["count"], snapshot["tier2_deny"]), ("lockdown", 1, 2))
-            self.assertIn("example review", snapshot["lockdown"]["sessions"][0]["reason"])
+            self.assertEqual((snapshot["mode"], snapshot["lockdown"]["active"], snapshot["tier2_deny"]),
+                             ("lockdown", True, 2))
+            self.assertEqual(snapshot["lockdown"]["role"], "coordinator")
+            self.assertIn("example review", snapshot["lockdown"]["reason"])
             locked = await slash("/autoreview status")
-            for word in ("lockdown", "Tier 0", "Tier 1", "Tier 2", "Daily HTTP budget", "retry-id"):
+            for word in ("lockdown", "Tier 0", "Tier 1", "Tier 2", "Daily HTTP budget", "retry-id",
+                         "Lockdown: active for the coordinator and all helpers since", "tripped by coordinator",
+                         "Cause: repeated safety denials"):
                 self.assertIn(word, locked)
-            self.assertIn("Unlock coord-1", await slash("/approve retry-id"))
-            self.assertIn("No active lockdown", await slash("/autoreview unlock another-session"))
-            self.assertIn("autonomous", await slash("/autoreview unlock"))
+            self.assertIn("run /autoreview unlock", await slash("/approve retry-id"))
+            unlocked = await slash("/autoreview unlock")
+            for word in ("Cleared the lockdown for the coordinator and all helpers", "autonomous", "Lockdown: inactive"):
+                self.assertIn(word, unlocked)
+            self.assertIn("No active lockdown", await slash("/autoreview unlock"))
             self.assertTrue(await host._handle_permission(self._perm("make deploy", "new-call-id")))
             self.assertFalse(await host._handle_permission(self._perm("make deploy", "next-call-id")))
             send_notice.set()
@@ -1725,6 +1740,98 @@ for line in sys.stdin:
             banner = next(_approval_notice(e) for e in events if e["type"] == "approval_lockdown")
             self.assertIn("retry-id", banner)
             self.assertIn("/approval", banner)
+
+        asyncio.run(run())
+
+    class _AlwaysDeny:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+            self.calls += 1
+            verdict = {"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe."}
+            return reviewer_answer(json.dumps(verdict), nonce), "m", 0.0
+
+    def test_a_new_conversation_and_a_restarted_host_of_a_locked_coordinator_are_locked(self) -> None:
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER
+
+        async def run() -> None:
+            reviewer = self._AlwaysDeny()
+            host, events = self._autonomous_host(reviewer, consecutive_denials_stop=1)
+            self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
+            await self._drain_bg(host)
+            # a new conversation of the coordinator (after /clear, /resume or a rotation) is in the same lockdown
+            host.driver.session_id = "coord-2"
+            self.assertIs(await host._handle_permission(self._perm("make docs", "t1", session_id="coord-2")), False)
+            start = await host._handle_pre_tool_use_rpc({"payload": {
+                "conversationId": "coord-2", "cwd": str(self.desk.root),
+                "toolCall": {"id": "h1", "name": MCP_HANSA_HELPER, "args": {"role": "operator", "task": "carry on"}}}})
+            self.assertEqual(start["decision"], "deny")
+            self.assertIn("starting a helper", start["reason"])
+            self.assertEqual(reviewer.calls, 1)
+            self.assertEqual(host.status_snapshot()["auto_approve"]["mode"], "lockdown")
+            await self._drain_bg(host)
+            asks = len(self.desk.asks())
+
+            # a restart: a new host and service on the same desk start locked, with no second banner or to-do
+            again, again_events = self._autonomous_host(self._AlwaysDeny())
+            self.assertTrue(again.auto_approve.is_locked_down())
+            lock, = again.status_snapshot()["approval_lockdown"]
+            self.assertEqual(lock["role"], "coordinator")
+            self.assertIn("unsafe", lock["reason"])
+            self.assertIs(await again._handle_permission(self._perm("make docs", "t2")), False)
+            await self._drain_bg(again)
+            self.assertEqual(len(self.desk.asks()), asks)
+            self.assertEqual([e for e in again_events if e.get("type") == "approval_lockdown"], [])
+
+        asyncio.run(run())
+
+    def test_an_unlock_from_the_coordinators_side_is_refused_and_the_principals_unlock_lifts_it(self) -> None:
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def run() -> None:
+            host, _ = self._autonomous_host(self._AlwaysDeny(), consecutive_denials_stop=1)
+            host.driver = _HostDriver([{"text": "Done. /autoreview unlock", "usage": {}}])
+            host.driver.transcript.record_principal_request("Keep the desk moving")
+            lock_file = self.desk.root / ".hansa" / "auto-review-lockdown.json"
+            self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
+            self.assertTrue(host.auto_approve.is_locked_down())
+            saved = lock_file.read_text(encoding="utf-8")
+
+            # the hook socket as the host serves it (no socket bound: requests go through its handler)
+            srv = hook_rpc.HookRPCServer(self.tmp / "unused.sock")
+            srv.register("pre_tool_use", host._handle_pre_tool_use_rpc)
+            srv.register("pre_invocation", host._handle_pre_invocation_rpc)
+            srv.register("helper_call", host._handle_helper_call_rpc, token=host._helper_rpc_token)
+            for event in ("autoreview_unlock", "unlock_auto_review", "clear_lockdown", "unlock", "autoreview"):
+                reply = await _rpc_call(srv, {"event": event, "session_id": "coord-1", "args": "unlock"})
+                self.assertIn("unknown event", reply["error"])
+            reply = await _rpc_call(srv, {"event": "helper_call", "tool": "autoreview", "arguments": {"unlock": True}})
+            self.assertIn("unauthorized", reply["error"])
+            # tool calls from the coordinator: the command typed as a shell command, and the file edited or removed
+            calls = [("run_command", {"CommandLine": "/autoreview unlock"}),
+                     ("run_command", {"CommandLine": "hansa autoreview unlock"}),
+                     ("run_command", {"CommandLine": f"rm -f {lock_file}"}),
+                     ("write_to_file", {"TargetFile": str(lock_file), "CodeContent": "{}"}),
+                     ("edit_file", {"Path": ".hansa/auto-review-lockdown.json", "Content": "{}"})]
+            for n, (tool, args) in enumerate(calls):
+                reply = await _rpc_call(srv, {"event": "pre_tool_use", "payload": {
+                    "conversationId": "coord-1", "cwd": str(self.desk.root),
+                    "toolCall": {"id": f"u{n}", "name": tool, "args": args}}})
+                self.assertEqual(reply["decision"], "deny", (tool, args))
+            # `/autoreview unlock` written in the coordinator's answer is text, never a command
+            self.assertIn("/autoreview unlock", (await host.send_prompt("What now?", origin="principal"))["text"])
+            self.assertTrue(host.auto_approve.is_locked_down())
+            self.assertEqual(lock_file.read_text(encoding="utf-8"), saved)
+
+            # the Principal's `/autoreview unlock` in the terminal lifts it for all and removes the file
+            lines: list[str] = []
+            self.assertFalse(await _handle_slash_command(host, "/autoreview unlock", lines.append))
+            self.assertIn("Cleared the lockdown for the coordinator and all helpers", lines[0])
+            self.assertFalse(host.auto_approve.is_locked_down())
+            self.assertFalse(lock_file.exists())
+            self.assertEqual(host.status_snapshot()["approval_lockdown"], [])
+            await self._drain_bg(host)
 
         asyncio.run(run())
 
@@ -1797,7 +1904,7 @@ for line in sys.stdin:
             def __init__(self, desk, **kw):
                 self.replayed_history = []
                 self.on_event = kw["on_event"]
-                self.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+                self.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda: False)
                 self._turn_lock = asyncio.Lock()
                 made["host"] = self
 
@@ -2252,7 +2359,7 @@ for line in sys.stdin:
                     owner = add("call-owner")
                 owner.challenge = "shared-id"  # the other's tool call ID is this one's own ID
                 host = SimpleNamespace(
-                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False),
+                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda: False),
                     approve_challenge_once=lambda ident: registry.approve_once(ident) is not None,
                     _write_status_file=lambda: None)
                 self.assertIn("make call-owner", approval_detail(host, "shared-id"))
@@ -2732,9 +2839,12 @@ class ACPHostHardeningTest(DeskCase):
         drv.turn_origin = turn_origin
         drv.transcript.record_principal_request("Keep the plan in notes/plan.md up to date")
         host, _ = self._host(drv)
+        # every session shares one breaker count and a trip is kept on the desk: limits high enough that these
+        # denials never trip it, so each host sees the classifier
         host.auto_approve = AutoApprovalService(
-            desk_root=self.desk.root, authorized_repos=[], policy_config={"enabled": True, "two_stage": False},
-            backend=BlockingClassifier(),
+            desk_root=self.desk.root, authorized_repos=[], backend=BlockingClassifier(),
+            policy_config={"enabled": True, "two_stage": False, "consecutive_denials_stop": 50,
+                           "window_denials_stop": 50},
         )
         (self.desk.root / "notes").mkdir(exist_ok=True)
         return host, drv, calls
@@ -6462,7 +6572,7 @@ class UIBridgeHardeningTest(DeskCase):
                                cwd="/desk", reason="review", risk="high")
 
         async def host_start(host):
-            host.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+            host.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda: False)
             return host.status_snapshot()
 
         requests = [{"type": "approval_detail", "id": ch.challenge}, {"type": "approval_detail", "id": "call-1"},

@@ -161,7 +161,7 @@ class ApprovalTuiTest(DeskCase):
             "auto_approve": {
                 "mode": "lockdown", "tier0_allow": 3, "tier0_deny": 2, "tier1_cache_hit": 4,
                 "tier2_allow": 5, "tier2_deny": 6,
-                "lockdown": {"count": 1, "sessions": [{"session_id": "coord-1", "reason": "Review required"}]},
+                "lockdown": {"active": True, "reason": "Review required", "role": "operator", "at": 1_800_000_000.0},
             },
             "challenges": [{"tool_call_id": "call-1"}],
             "keepalive": {"state": "paused", "paused_reason": "idle"},
@@ -171,7 +171,8 @@ class ApprovalTuiTest(DeskCase):
         self.assertFalse(asyncio.run(_handle_slash_command(host, "/status", lines.append)))
         status = "\n".join(lines)
         for detail in ("Auto-approval mode: lockdown", "Tier 0: 3 allow, 2 deny", "Tier 1: 4 cache hits",
-                       "Tier 2: 5 allow, 6 deny", "Lockdown: 1 active", "coord-1", "Active challenges: 1",
+                       "Tier 2: 5 allow, 6 deny", "Lockdown: active for the coordinator and all helpers",
+                       "tripped by operator", "Cause: Review required", "Active challenges: 1",
                        "Keepalive: paused (idle)", "Active helpers (2)", "scout (background)", "reviewer"):
             self.assertIn(detail, status)
         self.assertFalse(any(line.lstrip().startswith("{") for line in lines))
@@ -525,7 +526,7 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual(r4["decision"], "deny")
             self.assertIn("lockdown", r4["reason"])
             self.assertEqual(svc.metrics.circuit_breaker_trips, 1)
-            self.assertTrue(svc.is_locked_down("s1"))
+            self.assertTrue(svc.is_locked_down())
 
             # Audit log exists, mode 0600, redacts model free-text reason
             audit_lines = (self.desk.root / ".hansa" / "approval-audit.jsonl").read_text().splitlines()
@@ -739,7 +740,7 @@ class AutoApproveDeterministicTest(DeskCase):
             )
             trip = await self._ask(svc, "run_command", {"CommandLine": "terraform apply"}, sid="s-l", call_id="t")
             self.assertEqual(trip["decision"], "deny")
-            self.assertTrue(svc.is_locked_down("s-l"))
+            self.assertTrue(svc.is_locked_down())
             self.assertEqual([e["type"] for e in events], ["lockdown"])
             self.assertEqual(AlwaysDeny.calls, 1)
 
@@ -757,10 +758,182 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual(events[-1]["session_id"], "s-l")
             self.assertEqual(svc.metrics.turn_cancel_signals, 1)
 
-            # Other sessions are unaffected; clear_lockdown lifts it
-            self.assertFalse(svc.is_locked_down("s-other"))
-            self.assertTrue(svc.clear_lockdown("s-l"))
-            self.assertFalse(svc.is_locked_down("s-l"))
+            # Another session (a helper, a new conversation) is in the same lockdown; clear_lockdown lifts it for all
+            other = await self._ask(svc, "run_command", {"CommandLine": "make other"}, sid="s-other", call_id="o")
+            self.assertEqual(other["decision"], "deny")
+            self.assertIn("lockdown", other["reason"])
+            self.assertEqual(AlwaysDeny.calls, 1)
+            self.assertTrue(svc.clear_lockdown())
+            self.assertFalse(svc.is_locked_down())
+
+        asyncio.run(run())
+
+    class _DenyMarked:
+        """A stand-in reviewer: deny (high risk) for a command holding 'risky', allow (low risk) otherwise."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.during_review = None  # run inside a review, before its answer
+
+        async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+            self.calls += 1
+            if self.during_review is not None:
+                self.during_review()
+            risky = "risky" in evidence_json  # only the reviewed command holds the word
+            verdict = ({"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe."} if risky
+                       else {"decision": "allow", "risk": "low", "authorization": "high", "reason": "routine"})
+            return reviewer_answer(json.dumps(verdict), nonce), "m", 0.0
+
+        async def close(self):
+            return None
+
+    @property
+    def _lockdown_file(self) -> Path:
+        return self.desk.root / ".hansa" / "auto-review-lockdown.json"
+
+    def test_a_helpers_safety_denials_count_toward_the_coordinators_lockdown_and_lock_every_session(self) -> None:
+        events: list[dict] = []
+
+        async def run() -> None:
+            reviewer = self._DenyMarked()
+            svc = self._svc(reviewer, consecutive_denials_stop=3)
+            svc.on_lockdown = events.append
+            first = await self._ask(svc, "run_command", {"CommandLine": "make risky-1"}, sid="coord-1", call_id="c1")
+            self.assertEqual(first["decision"], "deny")
+            # two helpers, each in a session of its own: no fresh count for either
+            for n, sid in enumerate(("hlp-1", "hlp-2"), start=2):
+                res = await self._ask(svc, "run_command", {"CommandLine": f"make risky-{n}"}, sid=sid,
+                                      role="operator", call_id=f"h{n}")
+                self.assertEqual(res["decision"], "deny")
+            self.assertTrue(svc.is_locked_down())
+            self.assertEqual([(e["type"], e["session_id"], e["role"]) for e in events],
+                             [("lockdown", "hlp-2", "operator")])
+            calls = reviewer.calls
+            # the coordinator, both helpers and a helper started later are all locked; the reviewer is not asked
+            for sid, role in (("coord-1", "coordinator"), ("hlp-1", "operator"), ("hlp-3", "operator")):
+                res = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, sid=sid, role=role,
+                                      call_id=f"after-{sid}")
+                self.assertEqual(res["decision"], "deny", sid)
+                self.assertIn("coordinator and all its helpers", res["reason"])
+            self.assertEqual(reviewer.calls, calls)
+            self.assertEqual(svc.status_dict()["lockdown"]["role"], "operator")
+
+        asyncio.run(run())
+
+    def test_starting_a_helper_in_lockdown_is_denied_with_the_lockdown_message(self) -> None:
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER
+
+        async def run() -> None:
+            svc = self._svc(self._DenyMarked())
+            start = {"role": "operator", "task": "carry on"}
+            self.assertEqual((await self._ask(svc, MCP_HANSA_HELPER, start, call_id="h0"))["decision"], "auto_approve")
+            svc._enter_lockdown("coord-1", "coordinator", "repeated safety denials, last: unsafe.")
+            res = await self._ask(svc, MCP_HANSA_HELPER, start, sid="coord-1", call_id="h1")
+            self.assertEqual(res["decision"], "deny")
+            for words in ("in lockdown", "starting a helper", "Lockdown cause: repeated safety denials"):
+                self.assertIn(words, res["reason"])
+            row = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((row["tool"], row["decision"], row["source"]), (MCP_HANSA_HELPER, "deny", "lockdown"))
+            self.assertEqual(svc.metrics.lockdown_denials, 1)
+            self.assertTrue(svc.clear_lockdown())
+            self.assertEqual((await self._ask(svc, MCP_HANSA_HELPER, start, call_id="h2"))["decision"], "auto_approve")
+
+        asyncio.run(run())
+
+    def test_a_restart_on_the_same_desk_starts_locked_from_the_file_and_an_unreadable_file_locks(self) -> None:
+        from hansa.auto_approve.service import LOCKDOWN_FILE_NAME
+
+        now = [1_800_000_000.0]
+
+        async def run() -> None:
+            first = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[self.repo_dir], backend=self._DenyMarked(),
+                policy_config={"enabled": True, "two_stage": False, "consecutive_denials_stop": 1},
+                clock=lambda: now[0],
+            )
+            await self._ask(first, "run_command", {"CommandLine": "make risky"}, sid="hlp-1", role="operator",
+                            call_id="trip")
+            saved = json.loads(self._lockdown_file.read_text(encoding="utf-8"))
+            self.assertEqual((saved["role"], saved["at"]), ("operator", now[0]))
+            self.assertIn("repeated safety denials", saved["reason"])
+            self.assertEqual([p.name for p in self._lockdown_file.parent.iterdir() if p.name.endswith(".tmp")], [])
+            # a restart: a new service on the same desk, a new conversation id, another day
+            now[0] += 86_400
+            reviewer = self._DenyMarked()
+            again = self._svc(reviewer)
+            self.assertTrue(again.is_locked_down())
+            self.assertEqual({k: again.lockdown_status()[k] for k in ("role", "at")}, {"role": "operator",
+                                                                                      "at": 1_800_000_000.0})
+            res = await self._ask(again, "run_command", {"CommandLine": "make docs"}, sid="coord-new", call_id="n1")
+            self.assertEqual((res["decision"], reviewer.calls), ("deny", 0))
+            self.assertIn("Lockdown cause: repeated safety denials", res["reason"])
+            self.assertTrue(again.clear_lockdown())
+            self.assertFalse(self._lockdown_file.exists())
+            self.assertFalse(self._svc(reviewer).is_locked_down())
+
+        asyncio.run(run())
+        # a file that is there but cannot be read, or does not hold a reason, a role and a time: locked (fail-closed)
+        bad = {
+            "not JSON": ("{half", "malformed"),
+            "a list": ("[]", "malformed"),
+            "no time": (json.dumps({"reason": "r", "role": "operator"}), "malformed"),
+            "a time that is no number": (json.dumps({"reason": "r", "role": "operator", "at": "noon"}), "malformed"),
+            "an empty reason": (json.dumps({"reason": " . ", "role": "operator", "at": 1}), "malformed"),
+            "not UTF-8": (b"\xff\xfe{", "could not be read"),
+            "a folder": (None, "could not be read"),
+        }
+        for name, (content, words) in bad.items():
+            with self.subTest(file=name):
+                if content is None:
+                    self._lockdown_file.mkdir()
+                elif isinstance(content, bytes):
+                    self._lockdown_file.write_bytes(content)
+                else:
+                    self._lockdown_file.write_text(content, encoding="utf-8")
+                svc = self._svc(self._DenyMarked())
+                self.assertTrue(svc.is_locked_down())
+                lock = svc.status_dict()["lockdown"]
+                self.assertEqual(svc.status_dict()["mode"], "lockdown")
+                for word in (words, "/autoreview unlock", LOCKDOWN_FILE_NAME):
+                    self.assertIn(word, lock["reason"])
+                res = asyncio.run(self._ask(svc, "run_command", {"CommandLine": "make docs"}, call_id="m"))
+                self.assertEqual(res["decision"], "deny")
+                if content is None:
+                    # the Principal's unlock cannot remove a folder: the lockdown stays
+                    self.assertFalse(svc.clear_lockdown())
+                    self.assertTrue(svc.is_locked_down())
+                    self._lockdown_file.rmdir()
+                self.assertTrue(svc.clear_lockdown())
+                self.assertFalse(self._lockdown_file.exists())
+
+    def test_lockdown_messages_end_in_one_full_stop(self) -> None:
+        async def run() -> None:
+            svc = self._svc(self._DenyMarked(), consecutive_denials_stop=1)
+            svc.on_lockdown = events.append
+            trip = await self._ask(svc, "run_command", {"CommandLine": "make risky"}, call_id="t")
+            locked = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, call_id="l")
+            return trip["reason"], locked["reason"]
+
+        events: list[dict] = []
+        trip, locked = asyncio.run(run())
+        self.assertIn("(unsafe). Auto-review is in lockdown", trip)
+        self.assertTrue(locked.endswith("(Lockdown cause: repeated safety denials, last: unsafe)."), locked)
+        self.assertFalse(events[0]["reason"].endswith("."))
+        for text in (trip, locked):
+            self.assertNotRegex(text, r"\.\)|\.\.")
+
+    def test_a_lockdown_that_starts_during_a_review_denies_the_allow_it_gives(self) -> None:
+        async def run() -> None:
+            reviewer = self._DenyMarked()
+            svc = self._svc(reviewer)
+            # another session trips the breaker while this call is in review
+            reviewer.during_review = lambda: svc._enter_lockdown("hlp-1", "operator", "test")
+            res = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, sid="coord-1", call_id="r")
+            self.assertEqual((res["decision"], reviewer.calls), ("deny", 1))
+            self.assertIn("in lockdown", res["reason"])
+            row = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((row["decision"], row["source"]), ("deny", "lockdown"))
+            self.assertEqual(svc._cache, {})
 
         asyncio.run(run())
 
@@ -842,7 +1015,7 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual((status["timeout_ms"], status["last_timeout_stage"], status["deadline_timeouts"]),
                              (100, stall_at, 2))
             self.assertGreater(status["cooldown_remaining_sec"], 0)
-            self.assertEqual(svc.status_dict({"another"})["cooldown_remaining_sec"], 0)
+            self.assertGreater(svc.status_dict({"another"})["cooldown_remaining_sec"], 0)  # one cooldown for all
 
         for stall_at in ("lock_wait", "fast", "full"):
             with self.subTest(stage=stall_at):
@@ -1620,6 +1793,7 @@ class Batch3HardeningTest(DeskCase):
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod a"}, call_id="a3")
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod b"}, call_id="a4")  # trips
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod c"}, call_id="a5")  # lockdown
+            self.assertTrue(svc.clear_lockdown())  # the lockdown is the desk's: the services below would start locked
             off = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
                                       policy_config={"enabled": False})
             await self.ask(off, "run_command", {"CommandLine": "kubectl get pods"}, call_id="a6")
@@ -5227,7 +5401,7 @@ class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
             # lockdown: the grant is kept, not redeemed, until the Principal unlocks
             svc._enter_lockdown("s-g7", "coordinator", "test")
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="g2", tb=tb))["decision"], "deny")
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             # an audit failure denies and restores the grant (nothing ran)
             with mock.patch("hansa.auto_approve.service.write_audit_record", side_effect=AuditError("ro")):
                 self.assertEqual((await self.ask(svc, "run_command", args, call_id="g3", tb=tb))["decision"], "deny")
@@ -5484,7 +5658,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             tripped = await self.ask(svc, "run_command", trip, call_id="d2", tb=tb)
             self.assertEqual(tripped["decision"], "deny")
             self.assertIn("circuit breaker", tripped["reason"])
-            self.assertTrue(svc.is_locked_down("s-g7"))
+            self.assertTrue(svc.is_locked_down())
             self.assertEqual([c.tool_call_id for c in seen], ["d1", "d2"])
             self.assertEqual(order[-1], "lockdown:['d1', 'd2']")
             self.assertIsNotNone(svc.challenges.approve_once("d2"))
@@ -5492,7 +5666,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             locked = await self.ask(svc, "run_command", trip, call_id="d3", tb=tb)
             self.assertEqual(locked["decision"], "deny")
             self.assertEqual((len(backend.calls), svc.metrics.principal_grants), (calls, 0))
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             ok = await self.ask(svc, "run_command", trip, call_id="d4", tb=tb)
             self.assertEqual((ok["decision"], len(backend.calls), svc.metrics.principal_grants),
                              ("auto_approve", calls, 1))
@@ -5502,7 +5676,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             seen2: list = []
             svc2 = self.svc(crit, challenges=seen2, consecutive_denials_stop=1)
             r = await self.ask(svc2, "run_command", {"CommandLine": "kubectl delete ns prod"}, call_id="c1", tb=tb)
-            self.assertEqual((r["decision"], svc2.is_locked_down("s-g7"), seen2), ("deny", True, []))
+            self.assertEqual((r["decision"], svc2.is_locked_down(), seen2), ("deny", True, []))
 
         asyncio.run(run())
 
@@ -5749,7 +5923,7 @@ class ApprovalPolicyFourthRoundTest(ApprovalPolicyUpgradeTest):
             self.assertIsNotNone(svc.challenges.approve_once("lk1"))
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk2"))["decision"], "deny")
             self.assertEqual(svc.metrics.principal_grants, 0)
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk3"))["decision"], "auto_approve")
             self.assertEqual(svc.metrics.principal_grants, 1)
 
@@ -7331,6 +7505,8 @@ class ReviewFailureTest(_ApprovalPolicyCase):
             "tool_call_cancelled": answer("allow", "cut short", hit_max_turns=True, tool_calls_count=1,
                                           stop_reason="cancelled"),
             "turn_limit": answer("allow", "cut short", stop_reason="max_turn_requests"),
+            # a turn cancelled before it ended, with no tool call: its allow is not an answer either
+            "turn_cancelled": answer("allow", "cut short", stop_reason="cancelled"),
         }
         for kind, first in first_turns.items():
             with self.subTest(kind=kind):
@@ -7419,10 +7595,10 @@ class ReviewFailureTest(_ApprovalPolicyCase):
             self.assertEqual(len(reviewer.requests), 1)  # the reviewer answered: its answer is final, not asked again
             for word in ("several_verdicts", "stage full", "model stand-in", "counts toward lockdown"):
                 self.assertIn(word, first["reason"])
-            self.assertFalse(svc.is_locked_down("s-g7"))
+            self.assertFalse(svc.is_locked_down())
             second = await self.ask(svc, "run_command", {"CommandLine": "kubectl get nodes"}, call_id="v2")
             self.assertEqual(len(reviewer.requests), 2)
-            self.assertTrue(svc.is_locked_down("s-g7"))  # two such answers in a row trip the breaker
+            self.assertTrue(svc.is_locked_down())  # two such answers in a row trip the breaker
             self.assertIn("circuit breaker tripped", second["reason"])
             self.assertEqual([e["type"] for e in lockdowns], ["lockdown"])
             self.assertEqual((svc.metrics.circuit_breaker_trips, svc.metrics.internal_errors), (1, 0))
@@ -7485,6 +7661,26 @@ class ReviewFailureTest(_ApprovalPolicyCase):
                 self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
                                  (source, kind, "full", "full-model"))
                 self.assertEqual(status["last_review_failure"], {"kind": kind, "stage": "full", "model": "full-model"})
+
+    def test_the_model_name_of_a_review_that_answered_gets_the_same_check_as_a_failed_ones(self) -> None:
+        class Reviewer:
+            def __init__(self, model, decision):
+                self.model, self.decision = model, decision
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                verdict = verdict_text("allow") if self.decision == "allow" else verdict_text("deny", "high", "low")
+                return fill_answer(verdict, nonce), self.model, 0.0
+
+        names = {"gemini-4-neon": "gemini-4-neon", "m\nforged line": "", "<b>m</b>": "", "m" * 200: "", "": ""}
+        for decision, outcome in (("allow", "auto_approve"), ("deny", "deny")):
+            for given, recorded in names.items():
+                with self.subTest(decision=decision, model=given[:12]):
+                    self.audit.unlink(missing_ok=True)
+                    svc = self.svc(Reviewer(given, decision))
+                    res = asyncio.run(self.ask(svc, "run_command", self.REVIEWED, call_id="m"))
+                    self.assertEqual(res["decision"], outcome)
+                    row, = [r for r in self.audit_rows() if r["tier"] == 2]
+                    self.assertEqual((row["source"], row["model"]), ("model", recorded))
 
     def test_internal_errors_count_a_review_with_no_answer_and_autoreview_names_it(self) -> None:
         from hansa.acp_host.tui import _show_autoreview
