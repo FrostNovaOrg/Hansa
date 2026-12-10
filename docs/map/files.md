@@ -133,6 +133,7 @@
 
 ## `hansa/acp_host`
 - `hansa/acp_host/__init__.py`
+- `hansa/acp_host/agy_transcript.py`
 - `hansa/acp_host/asyncio_compat.py`
 - `hansa/acp_host/handoff.py`
 - `hansa/acp_host/helper_broker.py`

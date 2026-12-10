@@ -115,8 +115,12 @@ class ContextLifecycleManager:
         on_log: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
         session_id_fn: Callable[[], str] | None = None,
+        compact_hold_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.desk = desk
+        # true while idle compaction must not start (the host's session was reattached after a wedge and the
+        # principal has not yet finished a turn in it); never raises into the timer
+        self._compact_hold_fn = compact_hold_fn
         # RT-11: reads the live ACP session id, so a daily clear counts as committed once a new
         # session is installed (even if a later config/status step is cancelled or fails).
         self._session_id_fn = session_id_fn
@@ -190,10 +194,20 @@ class ContextLifecycleManager:
             and self.idle_since is not None
         )
 
+    def idle_compact_held(self) -> bool:
+        """Whether the host holds idle compaction back for now (see compact_hold_fn)."""
+        if self._compact_hold_fn is None:
+            return False
+        try:
+            return bool(self._compact_hold_fn())
+        except Exception:  # noqa: BLE001 - a failing check holds nothing back
+            return False
+
     def idle_compact_pending(self) -> bool:
         return (
             self.is_idle()
             and not self.tried_compact
+            and not self.idle_compact_held()
             and (idle_at := self.current_idle_at()) is not None
             and self.context_used >= idle_at
         )
@@ -397,7 +411,7 @@ class ContextLifecycleManager:
                 tokens_used=self.context_used,
                 idle_sec=idle_sec,
                 idle_at=idle_at,
-                tried_compact=self.tried_compact,
+                tried_compact=self.tried_compact or self.idle_compact_held(),
                 clear_status=clear_st,
             )
             if action == "clear" and clear_st is not None and clear_st.opened_ts is not None:

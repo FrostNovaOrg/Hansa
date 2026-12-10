@@ -73,6 +73,7 @@ from ..project_memory import (
 )
 from . import hook_shim
 from .asyncio_compat import LoopEvent, LoopLock
+from .agy_transcript import RECAP_EMPTY_WARNING, TAILER_BLIND_WARNING
 from .handoff import build_session_handoff
 from .helper_broker import MAX_BACKGROUND_HELPERS, HelperBroker, parse_max_turns
 from .hook_rpc import HookRPCServer, current_delivery, ensure_private_socket_dir
@@ -582,6 +583,13 @@ class AntigravityCoordinatorHost:
         self.continue_last = bool(continue_last)
         self.replayed_history: list[dict[str, str]] = []
         self.startup_handoff = False
+        # the session an automatic restart reattached, until a principal turn finishes in it: another automatic
+        # restart first opens a new session instead of reattaching it a second time (no loop); idle compaction waits
+        self._respawn_reattached_sid = ""
+        # > 0 while a respawn runs: a respawn nested in it (its recap turn wedged) opens a plain new session
+        self._respawn_depth = 0
+        # (what, session id) already warned about an agy transcript layout Hansa does not recognise
+        self._transcript_layout_warned: set[tuple[str, str]] = set()
         # Only an explicit --model / --effort overrides a resumed session's own (prompt-cache key).
         self._explicit_model_override = bool((model_override or "").strip())
         self._explicit_effort_override = bool((effort_override or "").strip())
@@ -1239,7 +1247,34 @@ class AntigravityCoordinatorHost:
                 self.keepalive.on_usage_update(used)
         elif etype in ("stall_warning", "stall_timeout", "upstream_error"):
             self._write_status_file()
+        elif etype == "transcript_unrecognised":
+            await self._warn_transcript_layout("error_tailer", str(event.get("session_id") or ""))
+            return
         await self._emit(event)
+
+    async def _warn_transcript_layout(self, what: str, session_id: str) -> None:
+        """Warn, at most once per session and kind, that agy's private transcript had lines but no record Hansa
+        recognises (`what`: "recap" for the handoff recap, "error_tailer" for the hidden-error tailer): in the
+        terminal (a system_log warning) and in the desk's event log."""
+        key = (what, session_id)
+        if key in self._transcript_layout_warned:
+            return
+        self._transcript_layout_warned.add(key)
+        template = RECAP_EMPTY_WARNING if what == "recap" else TAILER_BLIND_WARNING
+        text = template.format(sid=session_id or "?")
+        try:
+            self.desk.event("transcript_unrecognised", source=what, session=session_id, text=text)
+        except Exception:  # noqa: BLE001 - the terminal warning is still shown
+            pass
+        await self._emit({"type": "system_log", "level": "warn", "text": text})
+
+    async def _build_session_handoff(self, session_id: str, home: str = "") -> dict[str, Any]:
+        """build_session_handoff for session_id (under home, else its recorded home), warning once when its
+        transcript has lines but no message of a kind Hansa recognises."""
+        handoff = build_session_handoff(self.desk, home or self._session_recorded_home(session_id), session_id)
+        if handoff.get("layout_unrecognised"):
+            await self._warn_transcript_layout("recap", session_id)
+        return handoff
 
     async def _handle_pre_tool_use_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
         """Hook RPC entry: always answers `auto_approve` or a fail-closed `deny`, never raises."""
@@ -1822,14 +1857,7 @@ class AntigravityCoordinatorHost:
             self.helper_broker.schedule_warm_up()
 
             # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
-            self.lifecycle = ContextLifecycleManager(
-                self.desk,
-                clear_daily=self.clear_daily,
-                context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
-                on_compact=self.compact_with_memory_flush,
-                on_clear=self.clear_session_with_memory_flush,
-                on_log=self._log_in_background,
-            )
+            self.lifecycle = self._create_lifecycle()
             if self._enable_keepalive:
                 ka_cfg = self.policy.get("keepalive") if isinstance(self.policy.get("keepalive"), dict) else {}
                 self.keepalive = CacheKeepaliveManager(
@@ -1895,6 +1923,18 @@ class AntigravityCoordinatorHost:
             arm_transcript=self._arm_transcript,
         )
 
+    def _create_lifecycle(self) -> ContextLifecycleManager:
+        return ContextLifecycleManager(
+            self.desk,
+            clear_daily=self.clear_daily,
+            context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
+            on_compact=self.compact_with_memory_flush,
+            on_clear=self.clear_session_with_memory_flush,
+            on_log=self._log_in_background,
+            # no idle compaction in a session a wedge respawn reattached until a principal turn finishes in it
+            compact_hold_fn=self._in_session_reattached_by_respawn,
+        )
+
     def _create_helper_broker(self) -> HelperBroker:
         return HelperBroker(
             desk=self.desk,
@@ -1920,15 +1960,70 @@ class AntigravityCoordinatorHost:
             self.auto_approve.arm_transcript(transcript, cwd)
 
     async def _respawn_coordinator_driver(self) -> None:
+        """Replace the coordinator's agy (wedged, exited, past its turn deadline, a cancel it did not confirm, or one to
+        restart before the next prompt) and keep the conversation: reattach the session that was live
+        (history not shown again), else open a new session and send the old one's recap as a recap turn. The
+        terminal says which happened, or why neither did. A respawn nested in this one (its recap turn wedged)
+        opens a plain new session."""
         dropped = self._reset_steering("coordinator respawned")
+        self._respawn_depth += 1
         try:
-            await self._respawn_coordinator_driver_steps()
+            prev_sid, reattach_error = await self._respawn_coordinator_driver_steps()
+            if prev_sid and self._respawn_depth == 1:
+                await self._after_respawn(prev_sid, reattach_error)
         finally:
+            self._respawn_depth -= 1
             await self._report_dropped_steers(dropped, "coordinator respawned")
 
-    async def _respawn_coordinator_driver_steps(self) -> None:
+    async def _after_respawn(self, prev_sid: str, reattach_error: str) -> None:
+        """Say what the respawn did with the conversation of prev_sid; when it was not reattached, send its recap."""
+        drv = self.driver
+        sid = drv.session_id if drv is not None else ""
+        if not reattach_error:
+            await self._emit({"type": "system_log", "text": (
+                f"hansa: restarted the coordinator and reattached session {sid} (its history is not shown again); "
+                "as after any resume, nothing runs on your authority until you send your next prompt")})
+            return
+        lost = f"hansa: restarted the coordinator in a new session {sid}: could not reattach session {prev_sid} " \
+               f"({reattach_error})"
+        try:
+            handoff = await self._build_session_handoff(prev_sid)
+        except Exception as exc:  # noqa: BLE001 - the new session stands either way
+            handoff = {"ok": False, "reason": _describe_error(exc)}
+        if not handoff.get("ok") or not handoff.get("message_count"):
+            why = handoff.get("reason") or "its transcript holds no message Hansa recognises"
+            await self._emit({"type": "system_log", "level": "warn",
+                              "text": f"{lost}, and no recap could be built ({why}); the conversation was not carried over"})
+            return
+        n = int(handoff["message_count"])
+        await self._emit({"type": "system_log", "level": "warn",
+                          "text": f"{lost}; sending its recap ({n} message{'' if n == 1 else 's'}) as a recap turn"})
+        try:
+            await self._inject_session_handoff(handoff)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a recap turn that wedged has already been respawned
+            now = self.driver.session_id if self.driver is not None else ""
+            await self._emit({"type": "system_log", "level": "warn",
+                              "text": f"hansa: the recap of session {prev_sid} could not be delivered "
+                                      f"({_describe_error(exc)}); session {now or '(none)'} starts without it"})
+
+    async def _respawn_coordinator_driver_steps(self) -> tuple[str, str]:
+        """Replace the coordinator driver and open its session: (the session that was live, "" when it was
+        reattached else why not). The session is reattached only once per restart streak: one reattached by a
+        respawn that needs another automatic restart (for any reason) before a principal turn finishes in it, or a
+        respawn nested in another, opens a new one."""
         self._pending_post_compact_hard_rotate = False
         old = self.driver
+        prev_sid = (old.session_id if old is not None else "") or ""
+        prev_counts = (old.context_used, old.context_size) if old is not None else (0, 0)
+        reattach_error = ""
+        if prev_sid and self._respawn_depth > 1:
+            reattach_error = "its recap turn wedged too"
+        elif prev_sid and prev_sid == self._respawn_reattached_sid:
+            reattach_error = ("it was reattached after a restart and needed another one before a turn of yours "
+                              "finished in it")
+        self._respawn_reattached_sid = ""
         self.driver = None
         if old is not None:
             try:
@@ -1937,9 +2032,21 @@ class AntigravityCoordinatorHost:
                 pass
         replacement = self._create_coordinator_driver()
         self.driver = replacement
+        reattached = False
         try:
             await replacement.start()
-            await self._open_coordinator_session()
+            if prev_sid and not reattach_error:
+                try:
+                    # without replay, so its history is not shown again and none of it counts as the principal's
+                    # words (a fresh transcript, an unset turn origin); the live model and level are asked for
+                    await self._resume_driver_session(prev_sid, replay_history=False, startup=True)
+                    reattached = True
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - refused or failing: a new session
+                    reattach_error = _describe_error(exc) or type(exc).__name__
+            if not reattached:
+                await self._open_coordinator_session()
         except BaseException:
             # A06: a half-started replacement (its process up, session/new refused) is closed and dropped, so the
             # host never keeps a driver without a session
@@ -1949,16 +2056,25 @@ class AntigravityCoordinatorHost:
             except Exception:  # noqa: BLE001
                 pass
             raise
+        context_used = 0
+        if reattached:
+            self.replayed_history = []
+            # the same conversation: its context counts carry over, never its principal requests
+            replacement.context_used, replacement.context_size = prev_counts
+            context_used = replacement.context_used
+            self._respawn_reattached_sid = prev_sid
+            self._record_antigravity_session(prev_sid)
         self._usage_baseline = {}
         self._usage_is_cumulative = False
         if self.lifecycle is not None:
-            self.lifecycle.context_used = 0
+            self.lifecycle.context_used = context_used
             self.lifecycle.tried_compact = False
         if self.keepalive is not None:
             self.keepalive.on_session_reset()
         if self.auto_approve is not None:
             self.auto_approve.bump_mode_revision()
         self._drop_stale_bg_helper_results()
+        return prev_sid, reattach_error
 
     def _system_prompt_append(self) -> str:
         # card.md and notes/PROJECT.md are already loaded via <desk>/.agents/rules/;
@@ -2112,17 +2228,23 @@ class AntigravityCoordinatorHost:
         if t.lower() in ("last", "prev", "previous"):
             others = [sid for sid in mine if sid != current]
             return (others[0], "", []) if others else ("", "this desk has no earlier coordinator session", [])
+        # ids, prefixes and full ids match without regard to letter case; the id goes on as the list spells it
         if t in mine:
             return t, "", []
+        folded = t.lower()
+        exact = [sid for sid in mine if sid.lower() == folded]
+        if exact:
+            return exact[0], "", []
         if len(t) >= 6:
-            matches = [sid for sid in mine if sid.startswith(t)]
+            matches = [sid for sid in mine if sid.lower().startswith(folded)]
             if len(matches) == 1:
                 return matches[0], "", []
             if len(matches) > 1:
                 return "", f"{t!r} matches {len(matches)} sessions; give more of the id", matches
         if up.CONVERSATION_ID.fullmatch(t):
-            if any(r["id"] == t for r in self._desk_coordinator_sessions()):
-                return t, "", []
+            listed = next((r["id"] for r in self._desk_coordinator_sessions() if r["id"].lower() == folded), "")
+            if listed:
+                return listed, "", []
             return "", (f"{t} is not on this desk's coordinator session list; "
                         f"only this desk's coordinator sessions can be {verb}"), []
         return "", f"no coordinator session of this desk matches {t!r}", []
@@ -2215,7 +2337,7 @@ class AntigravityCoordinatorHost:
                 sid, error, candidates = await self._resolve_switch_target(target or "last", verb="handed off")
                 if error:
                     return {"ok": False, "error": error, "candidates": candidates}
-                handoff = build_session_handoff(self.desk, self._session_recorded_home(sid), sid)
+                handoff = await self._build_session_handoff(sid)
                 if not handoff["ok"]:
                     return {"ok": False, "error": handoff["reason"]}
                 # reset before the memory flush (as switch_session does): a wedged flush that respawns the driver
@@ -2357,13 +2479,15 @@ class AntigravityCoordinatorHost:
         """Return thought/reasoning levels advertised by the active `agy acp` session."""
         return self._config_option_choices("thought_level", "thinking_level")
 
-    async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str) -> dict[str, Any]:
+    async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str, *, origin: str = "") -> dict[str, Any]:
         """RT-3: every coordinator driver prompt runs through here. When its agy must be restarted it is, on every
         path (turn, keepalive ping, /compact, memory flush, post-clear status), and the error is re-raised with
         `respawned` set: a wedged process (it ignored session/cancel), an agy that exited, a turn past its deadline,
-        a cancel agy did not confirm. A turn a running /reconnect ended is left to it: it restarts agy itself."""
+        a cancel agy did not confirm. A turn a running /reconnect ended is left to it: it restarts agy itself.
+        `origin` is the origin the prompt was sent with ("" for /compact): only a finished "principal" prompt
+        clears the reattach guard."""
         try:
-            return await coro
+            res = await coro
         except ACPStallTimeoutError as exc:
             if exc.wedged and not getattr(exc, "respawned", False):
                 exc.respawned = True  # type: ignore[attr-defined]
@@ -2371,6 +2495,18 @@ class AntigravityCoordinatorHost:
                 if not ended_for_reconnect and not self._closed:
                     await self._restart_agy(self._restart_notice(exc, what))
             raise
+        if origin == "principal" and self._in_session_reattached_by_respawn():
+            # a principal turn finished in the session a respawn reattached: it works again, so a later automatic
+            # restart may reattach it and idle compaction may run in it. No other prompt (inbox, helper result,
+            # keepalive, memory flush, /compact) counts: restart, reattach, an inbox turn, restart again could cycle
+            self._respawn_reattached_sid = ""
+        return res
+
+    def _in_session_reattached_by_respawn(self) -> bool:
+        """The live session is one an automatic restart reattached and no principal turn has finished in it yet; idle
+        compaction waits until then."""
+        drv = self.driver
+        return bool(self._respawn_reattached_sid) and drv is not None and drv.session_id == self._respawn_reattached_sid
 
     @staticmethod
     def _restart_notice(exc: ACPStallTimeoutError, what: str) -> str:
@@ -2387,10 +2523,11 @@ class AntigravityCoordinatorHost:
             return (f"hansa: agy did not stop the coordinator {what} within {getattr(exc, 'grace_sec', 0):g}s of "
                     "the cancel; restarting agy...")
         return (f"hansa: coordinator ACP process wedged during {what} after {exc.elapsed_sec:.0f}s "
-                "(did not respond to cancel); respawning clean ACP session...")
+                "(did not respond to cancel); restarting agy...")
 
     async def _restart_agy(self, notice: str) -> None:
-        """Say why, then restart the coordinator's agy: a fresh process and session, as for a wedge. A restart, once
+        """Say why, then restart the coordinator's agy: a fresh process that reattaches the live session (else a new
+        session with its recap), see _respawn_coordinator_driver. Every automatic restart comes here. A restart, once
         begun, is finished even when its caller is cancelled meanwhile (one cut off halfway would leave the host
         without a coordinator). A failed restart is logged and leaves no driver (A06)."""
         await self._emit({"type": "system_log", "text": notice})
@@ -2449,7 +2586,7 @@ class AntigravityCoordinatorHost:
         try:
             while True:
                 try:
-                    return await self._guard_wedged(driver.prompt(text, origin=origin, **kwargs), what)
+                    return await self._guard_wedged(driver.prompt(text, origin=origin, **kwargs), what, origin=origin)
                 except Exception as exc:
                     delay = next(delays, None)
                     if delay is None or not _is_prompt_cancelling_error(exc) or not can_retry():
@@ -3340,7 +3477,7 @@ class AntigravityCoordinatorHost:
     async def _after_failed_reconnect_resume(self, prev_sid: str, prev_home: str, resume_error: str) -> bool:
         """Try the previous account's local history once the fresh session is ready."""
         try:
-            handoff = build_session_handoff(self.desk, prev_home or self._session_recorded_home(prev_sid), prev_sid)
+            handoff = await self._build_session_handoff(prev_sid, prev_home)
             if not handoff["ok"]:
                 return False
             await self._inject_session_handoff(handoff)

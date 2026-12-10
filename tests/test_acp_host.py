@@ -171,6 +171,10 @@ for line in sys.stdin:
              "options": [{"value": v, "name": v} for v in ("gemini-4-neon", "gemini-4-hydrogen", "default")]}]}})
     elif method == "session/prompt":
         sid = params["sessionId"]
+        if params["prompt"][0]["text"] == "EXIT-NOW":  # agy exits during the turn
+            sys.exit(3)
+        if params["prompt"][0]["text"] == "HANG-NOW":  # never answers, ignores session/cancel
+            continue
         update(sid, {"sessionUpdate": "usage_update", "used": 78000, "size": 1048576})
         update(sid, text("agent_message_chunk", "ECHO:" + params["prompt"][0]["text"]))
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
@@ -320,13 +324,18 @@ class LocalHandoffTest(DeskCase):
         self.assertEqual(self._build(max_messages=0, max_chars=0)["prompt"], "")
 
     def _host(self, **kwargs):
+        from unittest import mock
+
         from hansa.acp_host.runtime import AntigravityCoordinatorHost
 
         agent = self.tmp / "agy_mock.py"
         agent.write_text(MOCK_RESUME_AGENT)
         events = []
-        host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_notify_follower=False,
-                                          agy_command_override=[sys.executable, str(agent)], **kwargs)
+        # the host is never started here: its socket paths are only computed, never bound, so a long temporary
+        # folder (no short socket folder for this account) must not stop the test
+        with mock.patch.object(notify, "private_socket_dir", lambda max_filename_bytes=20: str(self.tmp / "sock")):
+            host = AntigravityCoordinatorHost(self.desk, on_event=events.append, enable_notify_follower=False,
+                                              agy_command_override=[sys.executable, str(agent)], **kwargs)
         host.env = {**os.environ, "HOME": str(self.tmp / "new-home")}
         host.driver = host._create_coordinator_driver()
         # the origin each coordinator prompt is sent with (the driver's own is untrusted again once a turn ended)
@@ -403,6 +412,561 @@ class LocalHandoffTest(DeskCase):
                 self.assertTrue(any("账号" in e.get("text", "") and "自动" in e["text"] for e in events))
                 self.assertTrue(host._inbox_retry_event.is_set())
                 self.assertEqual(host._inbox_retry_paused_reason, "")
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------- a wedge respawn keeps the conversation
+    known = "0a0a0a0a-1111-4222-8333-444455556666"  # the one session the mock agent reattaches
+
+    async def _wedge(self, host):
+        """One wedged coordinator prompt through the host's guard: it respawns and re-raises the stall."""
+        async def stalled():
+            raise _stall(wedged=True)
+
+        with self.assertRaises(session_driver.ACPStallTimeoutError) as caught:
+            await host._guard_wedged(stalled(), "turn")
+        self.assertTrue(caught.exception.respawned)
+
+    def _logs(self, events):
+        return [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+
+    async def _until(self, cond, limit: float = 10.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + limit
+        while not cond():
+            if loop.time() > deadline:
+                self.fail("condition not met in time")
+            await asyncio.sleep(0.01)
+
+    def _layout_warnings(self, events):
+        return [t for t in self._logs(events) if "format may have changed" in t]
+
+    def test_wedge_respawn_reattaches_the_live_session_without_showing_its_history(self):
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self.assertEqual(host.driver.session_id, self.known)
+                await host.driver.prompt("ship the release", origin="principal")
+                self.assertEqual(host.driver.transcript.principal_requests, ["ship the release"])
+                old = host.driver
+                events.clear()
+                await self._wedge(host)
+                self.assertIsNot(host.driver, old)
+                self.assertEqual(host.driver.session_id, self.known)
+                self.assertTrue(any("reattached session " + self.known in t for t in self._logs(events)), events)
+                # the history is not shown again, and nothing of it counts as the principal's words
+                self.assertFalse([e for e in events if e["type"] in ("session_resumed", "session_handoff")])
+                self.assertEqual(host.replayed_history, [])
+                self.assertEqual(host.driver.transcript.principal_requests, [])
+                # nothing was sent on the reattached session: the next turn waits for the principal's words
+                self.assertEqual(host.prompt_origins, [])
+                self.assertEqual(host.driver.turn_origin, UNSET_TURN_ORIGIN)
+                self.assertEqual(host._desk_coordinator_sessions()[0]["id"], self.known)
+                self.assertEqual(self._layout_warnings(events), [])
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_wedge_respawn_that_cannot_reattach_sends_the_recap_in_a_new_session(self):
+        from hansa.acp_host.runtime import RECAP_ORIGIN
+
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                sid = host.driver.session_id  # the mock agent refuses to reattach it
+                await host.driver.prompt("plan the release", origin="principal")
+                self._write([{"type": "USER_INPUT", "text": "Plan the release"},
+                             {"type": "PLANNER_RESPONSE", "text": "Drafted the plan"}], sid)
+                events.clear()
+                await self._wedge(host)
+                self.assertNotEqual(host.driver.session_id, sid)
+                handoff, = [e for e in events if e["type"] == "session_handoff"]
+                self.assertEqual(handoff["from_session_id"], sid)
+                self.assertEqual(handoff["to_session_id"], host.driver.session_id)
+                self.assertEqual([m["text"] for m in handoff["replayed_messages"]],
+                                 ["Plan the release", "Drafted the plan"])
+                # sent as one recap turn: an untrusted origin (the one it was sent with), no principal request
+                self.assertEqual(host.prompt_origins, [RECAP_ORIGIN])
+                self.assertEqual(host.driver.transcript.principal_requests, [])
+                self.assertTrue(any("could not reattach session " + sid in t and "recap" in t
+                                    for t in self._logs(events)), events)
+                self.assertIn(host.driver.session_id, [r["id"] for r in host._desk_coordinator_sessions()])
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_wedge_respawn_without_reattach_or_recap_says_why(self):
+        cases = {
+            "missing": ("transcript not found", None),
+            "unreadable": ("transcript unreadable", [{"type": "USER_INPUT", "text": "hidden"}]),
+            "no message": ("no message Hansa recognises", [{"type": "TELEMETRY", "n": 1}, {"kind": "step"}]),
+        }
+
+        async def run(case, reason, records):
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                sid = host.driver.session_id
+                if records is not None:
+                    path = self._write(records, sid)
+                    if case == "unreadable":
+                        path.chmod(0)
+                events.clear()
+                await self._wedge(host)
+                self.assertNotEqual(host.driver.session_id, sid)
+                self.assertFalse([e for e in events if e["type"] == "session_handoff"])
+                self.assertEqual(host.prompt_origins, [])  # nothing was sent
+                said = [t for t in self._logs(events) if "could not reattach session " + sid in t]
+                self.assertEqual(len(said), 1, events)
+                self.assertIn("no recap could be built", said[0])
+                self.assertIn(reason, said[0])
+                self.assertEqual(len(self._layout_warnings(events)), 1 if case == "no message" else 0)
+            finally:
+                await host.driver.close()
+
+        for case, (reason, records) in cases.items():
+            with self.subTest(case=case):
+                asyncio.run(run(case, reason, records))
+
+    def test_a_reattached_session_that_wedges_again_before_a_turn_finishes_gets_a_new_session(self):
+        from unittest import mock
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self._write([{"type": "USER_INPUT", "text": "Keep the plan"}], self.known)
+                with mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await self._wedge(host)
+                    self.assertEqual(host.driver.session_id, self.known)
+                    # a prompt finishes in the reattached session: a later wedge may reattach it again
+                    await host._guard_wedged(host.driver.prompt("status", origin="principal"), "turn",
+                                             origin="principal")
+                    await self._wedge(host)
+                    self.assertEqual(host.driver.session_id, self.known)
+                    self.assertEqual(resume.await_count, 2)
+                    events.clear()
+                    await self._wedge(host)  # again before any prompt finished in it: no second reattach
+                    self.assertEqual(resume.await_count, 2)
+                self.assertNotEqual(host.driver.session_id, self.known)
+                handoff, = [e for e in events if e["type"] == "session_handoff"]
+                self.assertEqual(handoff["from_session_id"], self.known)
+                self.assertTrue(any("needed another one before a turn of yours finished" in t for t in self._logs(events)), events)
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    restart_reasons = ("wedge", "exited", "deadline", "exited between turns")
+
+    async def _restart_for(self, host, reason):
+        """One automatic restart of the coordinator's agy for `reason`, through the host's own paths: a wedged
+        prompt, agy exiting during a turn, a turn past its deadline, agy found exited before the next prompt."""
+        if reason == "wedge":
+            await self._wedge(host)
+            return
+        if reason == "exited between turns":
+            proc = host.driver._proc
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=10)
+            await host.send_prompt("inbox note", origin="hansa_untrusted")  # restarted before it, then it runs
+            return
+        host.policy = {**host.policy, "watchdog": {"turn_deadline_sec": 0.5}}
+        host._cancel_grace_sec = 0.2
+        try:
+            with self.assertRaises(session_driver.ACPTurnEndedError) as caught:
+                await asyncio.wait_for(host.send_prompt("EXIT-NOW" if reason == "exited" else "HANG-NOW",
+                                                        origin="hansa_untrusted"), timeout=20)
+        finally:
+            host.policy = {k: v for k, v in host.policy.items() if k != "watchdog"}
+            host._cancel_grace_sec = 10.0
+        self.assertEqual(caught.exception.reason, reason)
+        self.assertTrue(caught.exception.respawned)
+
+    def test_a_reattached_session_restarted_again_for_any_reason_before_a_principal_turn_gets_a_fresh_session(self):
+        from unittest import mock
+
+        async def run(reason):
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                with mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await self._restart_for(host, reason)
+                    self.assertEqual(host.driver.session_id, self.known)  # the first restart reattaches
+                    self.assertEqual(resume.await_count, 1)
+                    self.assertTrue(any("reattached session " + self.known in t for t in self._logs(events)), events)
+                    events.clear()
+                    await self._restart_for(host, reason)  # again, before a principal turn finished in it
+                    self.assertEqual(resume.await_count, 1)  # no second reattach
+                self.assertTrue(host.driver.session_id)
+                self.assertNotEqual(host.driver.session_id, self.known)
+                self.assertTrue(any("could not reattach session " + self.known in t
+                                    and "needed another one before a turn of yours" in t
+                                    for t in self._logs(events)), events)
+                self.assertNotIn("principal", host.prompt_origins)
+            finally:
+                if host.driver is not None:
+                    await host.driver.close()
+
+        for reason in self.restart_reasons:
+            with self.subTest(reason=reason):
+                asyncio.run(run(reason))
+
+    def test_after_a_principal_turn_in_a_reattached_session_any_automatic_restart_reattaches_it_again(self):
+        from unittest import mock
+
+        async def run(reason):
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                with mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await self._restart_for(host, reason)
+                    self.assertEqual(host.driver.session_id, self.known)
+                    self.assertTrue(host._in_session_reattached_by_respawn())
+                    await host.send_prompt("go on", origin="principal")
+                    self.assertFalse(host._in_session_reattached_by_respawn())
+                    events.clear()
+                    await self._restart_for(host, reason)
+                    self.assertEqual(resume.await_count, 2)
+                self.assertEqual(host.driver.session_id, self.known)
+                self.assertTrue(any("reattached session " + self.known in t for t in self._logs(events)), events)
+                self.assertFalse([t for t in self._logs(events) if "could not reattach" in t])
+            finally:
+                if host.driver is not None:
+                    await host.driver.close()
+
+        for reason in self.restart_reasons:
+            with self.subTest(reason=reason):
+                asyncio.run(run(reason))
+
+    def test_a_compaction_that_wedges_cannot_cycle_through_reattach_and_non_principal_turns(self):
+        """Compaction wedges, the session is reattached, an inbox turn finishes: idle compaction does not start in
+        it again and a second wedge opens a new session; only a finished principal turn re-arms both."""
+        from unittest import mock
+
+        compacts = []
+
+        async def wedging_compact(drv, **kw):
+            compacts.append(drv.session_id)
+            raise _stall(wedged=True)
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            host.policy = {**host.policy, "context": {"idle_compact_tokens": 1000},
+                           "memory": {"enabled": False}}
+            host.lifecycle = host._create_lifecycle()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                with mock.patch.object(session_driver.ACPProcessDriver, "compact", wedging_compact), \
+                        mock.patch.object(lifecycle, "IDLE_COMPACT_SEC", 0.0), \
+                        mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await host.send_prompt("status", origin="principal")
+                    await host.lifecycle._check_now()  # idle and over the threshold: compaction wedges
+                    await self._until(lambda: host.lifecycle._action_task is None and host.driver is not None)
+                    self.assertEqual(compacts, [self.known])
+                    self.assertEqual(resume.await_count, 1)
+                    self.assertEqual(host.driver.session_id, self.known)  # reattached
+                    self.assertGreaterEqual(host.lifecycle.context_used, 1000)
+                    # turns that are not the principal's finish in it: idle compaction stays off
+                    for origin in ("hansa_untrusted", "hansa_keepalive"):
+                        await host.send_prompt("inbox note", origin=origin)
+                        await host.lifecycle._check_now()
+                        self.assertFalse(host.lifecycle.idle_compact_pending())
+                    self.assertEqual(host.prompt_origins, ["principal", "hansa_untrusted", "hansa_keepalive"])
+                    self.assertTrue(host._in_session_reattached_by_respawn())
+                    self.assertEqual(compacts, [self.known])
+                    # and a second wedge opens a new session instead of reattaching it again
+                    await self._wedge(host)
+                    self.assertEqual(resume.await_count, 1)
+                    self.assertNotEqual(host.driver.session_id, self.known)
+
+                # a principal turn finishing in a reattached session re-arms both
+                host2, _ = self._host(resume_session_id=self.known)
+                host2.env["HOME"] = str(self.tmp / "old-home")
+                host2.policy = host.policy
+                host2.lifecycle = host2._create_lifecycle()
+                await host2.driver.start()
+                try:
+                    await host2._open_coordinator_session()
+                    await self._wedge(host2)
+                    self.assertEqual(host2.driver.session_id, self.known)
+                    with mock.patch.object(session_driver.ACPProcessDriver, "compact", wedging_compact), \
+                            mock.patch.object(lifecycle, "IDLE_COMPACT_SEC", 0.0):
+                        await host2.send_prompt("go on", origin="principal")
+                        # cleared from the origin the prompt was sent with: the driver's own is unset once it ended
+                        self.assertEqual(host2.prompt_origins, ["principal"])
+                        self.assertEqual(host2.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)
+                        self.assertFalse(host2._in_session_reattached_by_respawn())
+                        await host2.lifecycle._check_now()
+                        await self._until(lambda: host2.lifecycle._action_task is None and host2.driver is not None)
+                    self.assertEqual(compacts, [self.known, self.known])
+                    self.assertEqual(host2.driver.session_id, self.known)  # reattached again after the principal spoke
+                finally:
+                    if host2.driver is not None:
+                        await host2.driver.close()
+                    await host2.lifecycle.aclose()
+            finally:
+                if host.driver is not None:
+                    await host.driver.close()
+                await host.lifecycle.aclose()
+
+        asyncio.run(run())
+
+    def test_helper_results_of_the_interrupted_turn_arrive_as_untrusted_turns_after_a_reattach(self):
+        from hansa.acp_host.runtime import BackgroundHelperResult
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                # launched by the turn that wedged, in the session that is reattached
+                host._bg_helper_results.append(BackgroundHelperResult(
+                    run_id="r-1", role="scout", launch_session_id=self.known, text="scout found the flaky test"))
+                await self._wedge(host)
+                self.assertEqual(host.driver.session_id, self.known)
+                self.assertEqual([r.run_id for r in host._bg_helper_results], ["r-1"])  # kept: same session
+                events.clear()
+                await host._deliver_bg_helper_result()
+                self.assertEqual(list(host._bg_helper_results), [])
+                self.assertEqual(host.prompt_origins, ["hansa_untrusted"])  # the origin it was sent with
+                self.assertEqual(host.driver.transcript.principal_requests, [])
+                self.assertTrue(any("ECHO:" in str(e.get("text")) and "scout found the flaky test" in str(e["text"])
+                                    for e in events), events)
+                # and a helper result is not the principal's turn: the reattach guard stays
+                self.assertTrue(host._in_session_reattached_by_respawn())
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_wedge_respawn_without_a_previous_session_opens_a_new_one_as_before(self):
+        from unittest import mock
+
+        async def run():
+            host, events = self._host()
+            await host.driver.start()
+            try:
+                self.assertEqual(host.driver.session_id, "")
+                with mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await self._wedge(host)
+                resume.assert_not_awaited()
+                self.assertTrue(host.driver.session_id)
+                self.assertFalse([e for e in events if e["type"] == "session_handoff"])
+                self.assertFalse([t for t in self._logs(events) if "restarted the coordinator" in t])
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_a_wedged_recap_turn_opens_a_plain_new_session_without_a_loop(self):
+        from unittest import mock
+
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                sid = host.driver.session_id
+                self._write([{"type": "USER_INPUT", "text": "Plan the release"}], sid)
+                calls = []
+
+                async def wedging_recap(text, **kw):
+                    calls.append(kw.get("origin"))
+                    if len(calls) == 1:
+                        # the session the recap went to has a transcript too: a nested respawn that sent recaps
+                        # or reattached would show here as a second recap turn or a second reattach attempt
+                        self._write([{"type": "USER_INPUT", "text": "Recap session"}], host.driver.session_id)
+                    return await host._guard_wedged(_raise(_stall(wedged=True)), "handoff")
+
+                async def _raise(exc):
+                    raise exc
+
+                with mock.patch.object(host, "_driver_prompt", side_effect=wedging_recap), \
+                        mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    events.clear()
+                    await self._wedge(host)
+                self.assertEqual(len(calls), 1)  # one recap turn, and its own respawn sends none
+                self.assertEqual(resume.await_count, 1)  # only the outer respawn tried to reattach
+                self.assertTrue(host.driver.session_id)
+                self.assertNotEqual(host.driver.session_id, sid)
+                self.assertFalse([e for e in events if e["type"] == "session_handoff"])
+                self.assertTrue(any("could not be delivered" in t for t in self._logs(events)), events)
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------- an unrecognised agy transcript layout
+
+    def test_recap_warns_once_when_the_transcript_has_lines_but_no_known_message(self):
+        async def run():
+            self._write([{"type": "TELEMETRY", "n": 1}, {"kind": "step", "text": "omit"}])
+            self.assertTrue(self._build()["layout_unrecognised"])
+            self.assertEqual(self._build()["message_count"], 0)
+            host, events = self._host()
+            for _ in range(2):
+                await host._build_session_handoff(self.sid, str(self.tmp / "old-home"))
+            warned = self._layout_warnings(events)
+            self.assertEqual(len(warned), 1, events)
+            self.assertIn("recap comes back empty", warned[0])
+            logged = [json.loads(line) for line in self.desk.events_path.read_text().splitlines()]
+            self.assertEqual([e["source"] for e in logged if e.get("event") == "transcript_unrecognised"], ["recap"])
+            # a normal transcript, an empty one and one with only filtered messages warn nothing
+            other = "deadbeef-0000-4000-8000-000000000002"
+            for records in ([{"type": "USER_INPUT", "text": "hi"}, {"type": "PLANNER_RESPONSE", "text": "ok"}], [],
+                            [{"role": "user", "text": "[hansa cache-keepalive] Reply with a dot"}]):
+                self._write(records, other)
+                built = build_session_handoff(self.desk, self.tmp / "old-home", other)
+                self.assertFalse(built["layout_unrecognised"], records)
+                await host._build_session_handoff(other, str(self.tmp / "old-home"))
+            self.assertEqual(len(self._layout_warnings(events)), 1)
+
+        from hansa.acp_host.handoff import build_session_handoff
+
+        asyncio.run(run())
+
+    def test_error_tailer_warns_once_when_a_finished_turn_leaves_no_known_record(self):
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            host.driver = host._create_coordinator_driver()  # its error tailer reads under that home
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                sid = host.driver.session_id
+                path = self._write([{"type": "TELEMETRY", "n": 1}], sid)
+                await host.driver.prompt("one", origin="principal", inspect_transcript_errors=True)
+                with path.open("a") as fh:
+                    fh.write(json.dumps({"type": "TELEMETRY", "n": 2}) + "\n")
+                await host.driver.prompt("two", origin="principal", inspect_transcript_errors=True)
+                await self._until(lambda: self._layout_warnings(events))
+                warned = self._layout_warnings(events)
+                self.assertEqual(len(warned), 1, events)
+                self.assertIn(sid, warned[0])
+                self.assertIn("quota errors are not noticed", warned[0])
+                self.assertFalse([e for e in events if e.get("type") == "transcript_unrecognised"])
+                # a session whose transcript has a record of a kind Hansa knows warns nothing, later lines included
+                await host.driver.close_session()
+                await host._new_coordinator_session()
+                sid2 = host.driver.session_id
+                path2 = self._write([{"type": "USER_INPUT", "text": "hi"}, {"type": "PLANNER_RESPONSE", "text": "ok"}],
+                                    sid2)
+                await host.driver.prompt("three", origin="principal", inspect_transcript_errors=True)
+                with path2.open("a") as fh:
+                    fh.write(json.dumps({"type": "TELEMETRY", "n": 3}) + "\n")
+                await host.driver.prompt("four", origin="principal", inspect_transcript_errors=True)
+                # an error record is a known kind too
+                await host.driver.close_session()
+                await host._new_coordinator_session()
+                self._write([{"type": "ERROR_MESSAGE", "error": "quota"}], host.driver.session_id)
+                await host.driver.prompt("five", origin="principal", inspect_transcript_errors=True)
+                await asyncio.sleep(0.05)  # a scheduled warning would be out by now
+                self.assertEqual(len(self._layout_warnings(events)), 1, events)
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_a_cancellation_while_the_tailer_warning_goes_out_keeps_the_turns_result(self):
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            host.driver = host._create_coordinator_driver()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self._write([{"type": "TELEMETRY", "n": 1}], host.driver.session_id)
+                seen = []
+                turn = None
+
+                async def observer(event):
+                    if event.get("type") == "transcript_unrecognised":
+                        seen.append(event)
+                        turn.cancel()  # a cancellation arrives while the warning goes out
+                        await asyncio.sleep(0)
+
+                host.driver._on_event = observer
+                turn = asyncio.create_task(host.driver.prompt("one", origin="principal", inspect_transcript_errors=True))
+                result = await asyncio.wait_for(asyncio.shield(turn), timeout=15)
+                self.assertIn("ECHO:one", result["text"])
+                await self._until(lambda: seen)
+                self.assertFalse(turn.cancelled())
+                self.assertEqual(seen[0]["source"], "error_tailer")
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    # ------------------------------------------------------------- session ids without regard to case
+
+    def test_resume_and_handoff_accept_listed_ids_in_upper_case(self):
+        from unittest import mock
+
+        from hansa.acp_host.tui import _handle_slash_command
+        from hansa.desk import write_json
+
+        async def run():
+            self._write([{"type": "USER_MESSAGE", "message": "Plan the review"}])
+            write_json(self.desk.state_dir / "antigravity-sessions.json",
+                       [{"id": self.sid, "home": str(self.tmp / "old-home"), "at": 10},
+                        {"id": self.known, "home": str(self.tmp / "new-home"), "at": 5}])
+            host, events = self._host()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self.assertEqual(await host._resolve_switch_target(self.sid[:8].upper()), (self.sid, "", []))
+                self.assertEqual(await host._resolve_switch_target(self.known.upper()), (self.known, "", []))
+                unlisted = "FFFFFFFF-0000-4000-8000-000000000009"
+                self.assertIn("not on this desk's coordinator session list",
+                              (await host._resolve_switch_target(unlisted))[1])
+                # a session on the desk's list but archived: /resume does not list it, its full id still resolves
+                archived = "abcdef01-2345-4678-9abc-def012345678"
+                write_json(self.desk.state_dir / "antigravity-sessions.json",
+                           [{"id": self.sid, "home": str(self.tmp / "old-home"), "at": 10},
+                            {"id": self.known, "home": str(self.tmp / "new-home"), "at": 5},
+                            {"id": archived, "home": str(self.tmp / "new-home"), "at": 1}])
+
+                async def with_archived(**kw):
+                    return [{"session_id": archived, "archived": True}]
+
+                with mock.patch.object(host.driver, "list_sessions", side_effect=with_archived):
+                    self.assertNotIn(archived, [r["session_id"] for r in await host.list_resumable_sessions()])
+                    self.assertEqual(await host._resolve_switch_target(archived.upper()), (archived, "", []))
+                    self.assertEqual((await host._resolve_switch_target(archived[:8].upper()))[0], "")
+                lines = []
+                await _handle_slash_command(host, "/resume " + self.known.upper(), lines.append)
+                self.assertEqual(host.driver.session_id, self.known, lines)
+                await _handle_slash_command(host, "/handoff " + self.sid.upper(), lines.append)
+                handoff, = [e for e in events if e["type"] == "session_handoff"]
+                self.assertEqual(handoff["from_session_id"], self.sid)
+                result = await host.handoff_from_session(self.sid[:6].upper())
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["from_session_id"], self.sid)
             finally:
                 await host.driver.close()
 
