@@ -199,11 +199,7 @@ class CoordAntigravityTest(DeskCase):
             self.assertNotIn("@notes/PROJECT.md", content)
 
     def test_prepare_antigravity_desk_writes_rules_memory_and_hooks(self) -> None:
-        info = coord_antigravity.prepare_antigravity_desk(
-            self.desk,
-            hook_rpc_socket="/tmp/fake-rpc.sock",
-            enable_memory=True,
-        )
+        info = coord_antigravity.prepare_antigravity_desk(self.desk, enable_memory=True)
         rules_dir = self.desk.root / ".agents" / "rules"
         self.assertTrue((rules_dir / "hansa-project.md").is_file())
         self.assertIn("@[Project Rules](../../notes/PROJECT.md)", (rules_dir / "hansa-project.md").read_text())
@@ -218,26 +214,17 @@ class CoordAntigravityTest(DeskCase):
         hook_sec = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["timeout"]
         self.assertEqual(service_ms, DEFAULT_TIMEOUT_MS)
         self.assertEqual((service_ms / 1000, RPC_TIMEOUT_SEC, hook_sec), (45, 55, 65))
-        pre_cmd = hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
-        self.assertIn("/tmp/fake-rpc.sock", pre_cmd)
-        # Fallback expansion must never override an existing HANSA_HOOK_RPC_SOCKET in the env (P0-4)
-        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-", pre_cmd)
+        # no socket path in the shared file: each agy finds its own host's socket in its environment
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET", json.dumps(hooks))
         # Concise delta prompt replaces duplicate 32 KB card.md injection (P0-6)
         self.assertLess(len(info["card_append_prompt"].encode("utf-8")), 4000)
         self.assertIn("hansa_helper", info["card_append_prompt"])
         self.assertIn("hansa_memory", info["card_append_prompt"])
 
-        # Without hook_rpc_socket, command inherits HANSA_HOOK_RPC_SOCKET purely from subprocess env
-        info_env = coord_antigravity.prepare_antigravity_desk(self.desk, hook_rpc_socket="", enable_memory=True)
-        hooks_env = json.loads(Path(info_env["hooks_path"]).read_text(encoding="utf-8"))
-        pre_cmd_env = hooks_env["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"]
-        self.assertNotIn("HANSA_HOOK_RPC_SOCKET=", pre_cmd_env)
-
     def test_render_hooks_json_wires_pre_invocation_steering_beside_project_memory(self) -> None:
         """g22: hansa-auto-approve steers through a flat, fail-open PreInvocation hook (PostToolUse never honours
         injectSteps); project-memory's grouped PostToolUse stays as it was."""
-        hooks = coord_antigravity.render_hooks_json(
-            desk_root=self.desk.root, hook_rpc_socket="/tmp/fake rpc.sock", python_exe="/usr/bin/python3")
+        hooks = coord_antigravity.render_hooks_json(desk_root=self.desk.root, launcher="/opt/my hansa/bin/hansa")
         aa = hooks["hansa-auto-approve"]
         self.assertEqual(set(aa), {"PreToolUse", "PreInvocation"})
         self.assertNotIn("PostToolUse", aa)
@@ -246,9 +233,7 @@ class CoordAntigravityTest(DeskCase):
         inv = aa["PreInvocation"][0]
         self.assertEqual(set(inv), {"type", "command", "timeout"})
         self.assertEqual((inv["type"], inv["timeout"]), ("command", 5))
-        self.assertTrue(inv["command"].endswith(" pre-invocation"))
-        self.assertIn("hook_shim.py", inv["command"])
-        self.assertIn("${HANSA_HOOK_RPC_SOCKET:-'/tmp/fake rpc.sock'}", inv["command"])
+        self.assertEqual(inv["command"], "'/opt/my hansa/bin/hansa' agy-hook policy pre-invocation")
         self.assertNotIn("post-tool-use", inv["command"])
         pre = aa["PreToolUse"][0]["hooks"][0]
         self.assertEqual(aa["PreToolUse"][0]["matcher"], "*")
@@ -260,8 +245,7 @@ class CoordAntigravityTest(DeskCase):
         mem_post = mem["PostToolUse"]
         self.assertEqual(len(mem_post), 1)
         self.assertEqual(mem_post[0]["matcher"], "*")
-        self.assertIn("agy_hook.py", mem_post[0]["hooks"][0]["command"])
-        self.assertTrue(mem_post[0]["hooks"][0]["command"].endswith(" post-tool-use"))
+        self.assertEqual(mem_post[0]["hooks"][0]["command"], "'/opt/my hansa/bin/hansa' agy-hook memory post-tool-use")
         self.assertNotIn("HANSA_HOOK_RPC_SOCKET", mem_post[0]["hooks"][0]["command"])
         for flat in ("SessionStart", "Stop"):
             self.assertEqual(set(mem[flat][0]), {"type", "command", "timeout"}, flat)
@@ -274,14 +258,213 @@ class CoordAntigravityTest(DeskCase):
         self.assertTrue(bare_inv.endswith(" pre-invocation"))
 
     def test_written_hooks_json_has_no_steering_post_tool_use(self) -> None:
-        info = coord_antigravity.prepare_antigravity_desk(self.desk, hook_rpc_socket="", enable_memory=True)
+        info = coord_antigravity.prepare_antigravity_desk(self.desk, enable_memory=True)
         text = Path(info["hooks_path"]).read_text(encoding="utf-8")
         hooks = json.loads(text)
         self.assertEqual(hooks["hansa-auto-approve"]["PreInvocation"][0]["timeout"], 5)
         shim_posts = [h for group in hooks.values() for entry in group.get("PostToolUse", [])
-                      for h in entry.get("hooks", []) if "hook_shim.py" in h["command"]]
+                      for h in entry.get("hooks", []) if " agy-hook policy " in h["command"]]
         self.assertEqual(shim_posts, [])
         self.assertEqual(text.count("pre-invocation"), 1)
+
+    def _hooks_path(self) -> Path:
+        return self.desk.root / ".agents" / "hooks.json"
+
+    def _principal_group(self) -> dict:
+        return {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "my-audit",
+                                                                     "timeout": 3}]}],
+                "Stop": [{"type": "command", "command": "my-notify", "timeout": 2}]}
+
+    def test_a_start_writes_only_hansas_hook_groups_and_keeps_the_principals(self) -> None:
+        path = self._hooks_path()
+        path.parent.mkdir(parents=True)
+        mine = self._principal_group()
+        # a stale hansa group from an older start, and the principal's own group before and after it
+        path.write_text(json.dumps({"my-audit": mine, "hansa-auto-approve": {"PreToolUse": []},
+                                    "hansa-project-memory": {"Stop": []}, "my-other": {"Stop": []}}),
+                        encoding="utf-8")
+        coord_antigravity.prepare_antigravity_desk(self.desk, enable_memory=False)
+        hooks = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(list(hooks), ["my-audit", "hansa-auto-approve", "my-other"])
+        self.assertEqual(hooks["my-audit"], mine)
+        self.assertEqual(hooks["my-other"], {"Stop": []})
+        self.assertEqual(hooks["hansa-auto-approve"],
+                         coord_antigravity.render_hooks_json(desk_root=self.desk.root, enable_memory=False)
+                         ["hansa-auto-approve"])
+        coord_antigravity.prepare_antigravity_desk(self.desk, enable_memory=True)
+        hooks = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(list(hooks), ["my-audit", "hansa-auto-approve", "my-other", "hansa-project-memory"])
+        self.assertEqual(hooks["my-audit"], mine)
+
+    def test_a_hooks_file_hansa_cannot_read_stops_the_start_and_is_left_as_it_was(self) -> None:
+        path = self._hooks_path()
+        rules = self.desk.root / ".agents" / "rules"
+        cases = (
+            ("{not json", "not valid JSON"),
+            ('{"a": {"Stop": NaN}}', "not valid JSON"),
+            ('[{"PreToolUse": []}]', "not a JSON object"),
+            ('{"mine": [{"type": "command", "command": "x"}]}', '"mine"'),
+            ('{"mine": {"Stop": {"type": "command"}}}', '"mine"'),
+        )
+        for text, words in cases:
+            with self.subTest(text=text):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                with self.assertRaises(SystemExit) as caught:
+                    coord_antigravity.prepare_antigravity_desk(self.desk)
+                message = str(caught.exception.code)
+                self.assertIn(words, message)
+                self.assertIn(str(path), message)
+                self.assertIn("did not start", message)
+                self.assertIn("Fix the file", message)
+                self.assertIn("Nothing was written", message)
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+                self.assertFalse(rules.exists())  # stopped before any rule file was written
+                self.assertEqual(list(path.parent.iterdir()), [path])  # and no copy beside it
+                # every way of starting the host builds one: it stops there, before anything runs
+                with self.assertRaises(SystemExit) as host:
+                    self._follower_off_host()
+                self.assertIn(str(path), str(host.exception.code))
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_only_hansas_rule_files_are_written_and_its_extra_card_parts_removed(self) -> None:
+        rules = self.desk.root / ".agents" / "rules"
+        rules.mkdir(parents=True)
+        own = {"my-rule.md": "mine\n", "hansa-card-partner.md": "a partner's rule\n",
+               "hansa-card-part1.md.bak": "kept\n", "hansa-card-part02.md": "not one of hansa's names\n"}
+        for name, text in own.items():
+            (rules / name).write_text(text, encoding="utf-8")
+        (rules / "hansa-card-part99.md").write_text("an old part\n", encoding="utf-8")
+        old = {name: (rules / name).stat().st_mtime_ns for name in own}
+        info = coord_antigravity.prepare_antigravity_desk(self.desk)
+        parts = [f for f in info["rules_files"] if f.startswith("hansa-card-part")]
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertEqual(sorted(p.name for p in rules.iterdir()), sorted([*own, *info["rules_files"]]))
+        self.assertFalse((rules / "hansa-card-part99.md").exists())
+        for name, text in own.items():
+            self.assertEqual((rules / name).read_text(encoding="utf-8"), text, name)
+            self.assertEqual((rules / name).stat().st_mtime_ns, old[name], name)
+
+    def test_hooks_run_through_the_checkouts_bin_hansa_as_a_hidden_command(self) -> None:
+        import subprocess
+
+        from hansa import cli
+
+        info = coord_antigravity.prepare_antigravity_desk(self.desk)
+        text = Path(info["hooks_path"]).read_text(encoding="utf-8")
+        hooks = json.loads(text)
+        launcher = str(REPO_ROOT / "bin" / "hansa")
+        commands = [hooks["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"],
+                    hooks["hansa-auto-approve"]["PreInvocation"][0]["command"],
+                    hooks["hansa-project-memory"]["SessionStart"][0]["command"],
+                    hooks["hansa-project-memory"]["PostToolUse"][0]["hooks"][0]["command"],
+                    hooks["hansa-project-memory"]["Stop"][0]["command"]]
+        for command in commands:
+            self.assertEqual(command.split()[:2], [launcher, "agy-hook"], command)
+        # nothing in the file names the Python that ran hansa, a module path or a socket
+        self.assertNotIn(sys.executable, text)
+        self.assertNotIn(".py", text)
+        self.assertNotIn("SOCKET", text)
+        # one of hansa's hidden commands (so the policy floor refuses it to agents), and a hook's (not refused to agy)
+        self.assertIn("agy-hook", cli.HIDDEN_COMMANDS)
+        self.assertIn("agy-hook", cli.HOOK_COMMANDS)
+        # run as agy runs it, with no host to answer: the policy hook still denies, project memory does nothing
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HANSA_") and not hansa.session_var(k)}
+        env.update(HANSA_PYTHON=sys.executable, PROJECT_MEMORY_HOME=str(self.tmp / "memory-home"))
+        payloads = ('{"toolCall": {"name": "run_command"}}', '{"conversationId": "c"}', "{}", "{}", "{}")
+        for command, payload in zip(commands, payloads):
+            r = subprocess.run(["/bin/sh", "-c", command], input=payload, capture_output=True, text=True, env=env,
+                               cwd=self.desk.root, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            if command.endswith(" pre-tool-use"):
+                self.assertEqual(out["decision"], "deny")
+                self.assertIn("HANSA_HOOK_RPC_SOCKET", out["reason"])
+            else:
+                self.assertEqual(out, {}, command)
+
+    def test_hansas_hook_groups_leave_with_the_last_host_and_stay_after_a_crash(self) -> None:
+        import asyncio
+        import subprocess
+
+        from hansa.acp_host import runtime
+
+        path = self._hooks_path()
+        path.parent.mkdir(parents=True)
+        mine = self._principal_group()
+        path.write_text(json.dumps({"my-audit": mine}), encoding="utf-8")
+
+        def groups() -> list:
+            return list(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else []
+
+        # two hosts on the desk (a coordinator and a one-off beside it): the first to exit keeps the groups
+        first = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        second = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        self.assertFalse(coord_antigravity.release_antigravity_desk(self.desk, first))
+        self.assertEqual(groups(), ["my-audit", "hansa-auto-approve", "hansa-project-memory"])
+        self.assertTrue(coord_antigravity.release_antigravity_desk(self.desk, second))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"my-audit": mine})
+
+        # a crashed host's groups stay until the next start, which writes them again and drops its record
+        crashed = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(timeout=60)
+        users_path = self.desk.state_dir / coord_antigravity.HOOK_USERS_FILE
+        users_path.write_text(json.dumps({"users": [{"id": crashed, "pid": gone.pid, "start": "gone"}]}),
+                              encoding="utf-8")
+        self.assertIn("hansa-auto-approve", groups())
+        nxt = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        self.assertEqual([u["id"] for u in json.loads(users_path.read_text(encoding="utf-8"))["users"]], [nxt])
+        self.assertTrue(coord_antigravity.release_antigravity_desk(self.desk, nxt))
+        self.assertEqual(groups(), ["my-audit"])
+        self.assertFalse(users_path.exists())
+
+        # a desk where only hansa's groups were: the file goes with them
+        path.unlink()
+        only = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        self.assertTrue(coord_antigravity.release_antigravity_desk(self.desk, only))
+        self.assertFalse(path.exists())
+
+        # the host: a start that fails after the files were written takes hansa's groups out as it closes
+        path.write_text(json.dumps({"my-audit": mine}), encoding="utf-8")
+        seen = {}
+
+        class RefusedServer:
+            def __init__(self, *_a, **_k) -> None:
+                pass
+
+            def register(self, *_a, **_k) -> None:
+                pass
+
+            async def start(self) -> None:
+                seen["groups"] = groups()
+                raise OSError("refused")
+
+            async def close(self) -> None:
+                pass
+
+        # no socket is bound here (the RPC server is a stand-in, the inbox is never reached): a socket path in the
+        # desk's own folder, however long the machine's temporary folder makes it
+        in_desk = mock.patch.object(runtime.AntigravityCoordinatorHost, "_safe_unix_socket_path",
+                                    staticmethod(lambda state_dir, filename: state_dir / filename))
+        with in_desk:
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk, enable_notify_follower=False, enable_keepalive=False, write_status_file=False,
+                agy_command_override=[sys.executable, "-c", "pass"])
+        with mock.patch.object(runtime, "HookRPCServer", RefusedServer), self.assertRaises(OSError):
+            asyncio.run(host.start())
+        self.assertEqual(seen["groups"], ["my-audit", "hansa-auto-approve", "hansa-project-memory"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"my-audit": mine})
+
+        # and a normal quit (close() after a start) does the same, once
+        with in_desk:
+            host = self._follower_off_host()
+        host._hooks_user = coord_antigravity.prepare_antigravity_desk(self.desk)["hooks_user"]
+        self.assertIn("hansa-auto-approve", groups())
+        asyncio.run(host.close())
+        self.assertEqual(groups(), ["my-audit"])
+        self.assertEqual(host._hooks_user, "")
+        self.assertEqual(host.close_errors, [])
 
     def test_bin_hansa_prefers_local_venv_and_hansa_python(self) -> None:
         """P0-1: bin/hansa prefers HANSA_PYTHON, then $HERE/.venv/bin/python3, before system python3."""

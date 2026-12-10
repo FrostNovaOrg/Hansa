@@ -101,6 +101,16 @@ Built-in TUI/CLI slash commands:
 - `/paste-image` — save the clipboard's PNG image as a private (0600) attachment under the desk's state folder. pi-tui inserts its path at the editor cursor. The plain CLI prints the path. It uses `pngpaste` or `osascript` on macOS and `wl-paste` or `xclip` on Linux.
 - `/status` / `/cancel` / `/quit`
 
+### What the coordinator writes under `.agents/`
+
+Each start writes Hansa's own files in the desk's `.agents/` folder, and nothing else there:
+
+- **Rules.** `.agents/rules/hansa-card-part1.md`, `hansa-card-part2.md` and so on hold the coordinator card. `hansa-project.md` imports `notes/PROJECT.md`. A start removes card parts beyond the current count. Other rule files, including your own, stay as they are.
+- **Hooks.** `.agents/hooks.json` gets two hook groups: `hansa-auto-approve` (the policy hook and steering) and `hansa-project-memory`. A start writes or replaces only these two groups. Every other group in the file stays as it was. The file may be reformatted.
+- **Commands.** Each hook runs the checkout's `bin/hansa agy-hook ...`, which is a hidden command that agents are refused. `bin/hansa` finds its Python itself, so rebuilding the virtual environment does not leave the file stale. The file names no socket. Each `agy` finds its coordinator's socket in its own environment. With no socket or no answer, the policy hook denies the tool call.
+- **On exit.** When the coordinator exits, Hansa takes its two groups out of `hooks.json` again, so a plain `agy` session in the desk is not refused every tool call. This covers a normal quit, `/quit` and a start that fails after the files were written. Your groups stay. If nothing else is left in the file, Hansa removes it. While another coordinator (such as `hansa coordinator -p`) still runs on the desk, the groups stay until the last one exits. After a crash they stay until the next start writes them again.
+- **A file Hansa cannot read.** If `hooks.json` is not valid JSON or not a JSON object, the coordinator does not start. It also does not start if one of your groups is not an object of hook event lists. It prints the file's path and what is wrong, and writes nothing. Fix the file, or move it out of `.agents/`, then start again.
+
 ### pi-tui queue, steering and live progress
 
 - **Pending queue panel.** Prompts waiting for a turn appear in a numbered panel above the editor. The panel shows one-line previews of the first 5 queued prompts and a count of any others. `/queue` opens a scrollable picker for the entire queue. Press Enter to move the selected prompt to the front and interrupt the current turn, `t` to move it to the front, `e` to edit it, `d` to drop it or Esc to close the picker. A prompt enters the transcript when its own turn starts, so the transcript follows execution order. Inbox, system and keepalive turns never appear as the Principal's words.

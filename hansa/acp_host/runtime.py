@@ -54,6 +54,8 @@ from ..coord_antigravity import (
     one_off_refusal,
     policy_path,
     prepare_antigravity_desk,
+    read_hooks_file,
+    release_antigravity_desk,
     resolve_antigravity_bin,
     save_ui_busy_submit_mode,
     split_antigravity_model_spec,
@@ -551,6 +553,10 @@ class AntigravityCoordinatorHost:
         self._last_policy_bytes = self._policy_file_bytes()
         # Every way of starting the host builds one: a policy file it would misread stops it here, before anything runs
         self.policy = checked_coordinator_policy(desk)
+        # and so does a .agents/hooks.json hansa cannot merge its own hook groups into (it is left as it is)
+        read_hooks_file(desk)
+        # this host's record as a user of hansa's hook groups (prepare_antigravity_desk), taken out as it closes
+        self._hooks_user = ""
         if not isinstance(self.policy.get("ui"), dict):
             self.policy["ui"] = {}
         mode = self.policy["ui"].get("busy_submit_mode", "steer")
@@ -1647,15 +1653,15 @@ class AntigravityCoordinatorHost:
         # policy["context"] thresholds (idle_compact_tokens / working_compact_tokens / hard_rotate_tokens)
         # directly from live ACP usage_update telemetry instead.
 
-        # Do NOT hardcode per-PID hook_rpc_socket in shared .agents/hooks.json; each agy acp
-        # subprocess receives its own HANSA_HOOK_RPC_SOCKET via self.env so concurrent `-p`
-        # invocations never clobber a running interactive coordinator's RPC socket.
+        # No per-process socket path in the shared .agents/hooks.json: each agy acp subprocess receives its own
+        # HANSA_HOOK_RPC_SOCKET via self.env, so concurrent `-p` invocations never clobber a running interactive
+        # coordinator's RPC socket. hansa's hook groups are merged beside the principal's and taken out on close().
         prep = prepare_antigravity_desk(
             self.desk,
-            hook_rpc_socket="",
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
             hook_timeout_sec=int(shim_timeout_sec) + 10,
         )
+        self._hooks_user = str(prep.get("hooks_user") or "")
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
 
         try:
@@ -3455,6 +3461,14 @@ class AntigravityCoordinatorHost:
                 await step()
             except BaseException as exc:  # noqa: BLE001 - CancelledError included: finish closing first
                 self.close_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        # after every agy of this host has stopped: hansa's hook groups out of .agents/hooks.json unless another
+        # running host still uses them (a normal quit, /quit, or a start that failed after the files were written)
+        if self._hooks_user:
+            user, self._hooks_user = self._hooks_user, ""
+            try:
+                release_antigravity_desk(self.desk, user)
+            except Exception as exc:  # noqa: BLE001 - reported with the other steps; the next start rewrites them
+                self.close_errors.append(f"hook groups: {type(exc).__name__}: {exc}")
         if self._write_status_file_enabled:
             if self.inbox_bridge is not None and not self.inbox_bridge.empty() and not self._last_turn_failed:
                 self._record_turn("unknown")
