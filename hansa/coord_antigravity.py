@@ -285,6 +285,10 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
             for sfield in ("base_url", "api_key_env"):
                 if not isinstance(http.get(sfield, ""), str):
                     problems.append(f"auto_approve.http.{sfield} must be a string")
+            key_env = http.get("api_key_env", "")
+            if isinstance(key_env, str) and key_env and agent_env_kept(key_env):
+                problems.append(f"auto_approve.http.api_key_env names {key_env}, which every agent's environment "
+                                "keeps; name a variable of the key's own")
             for mfield in ("fast_model", "full_model"):
                 val = http.get(mfield)
                 if val is not None and not isinstance(val, str):
@@ -777,6 +781,39 @@ def one_off_refusal() -> str:
             "of their own.")
 
 
+# What the agents' environment keeps of the caller's, by name: the coordinator's agy, its helpers' and its reviewing
+# model's start from coordinator_antigravity_env, and every command they run inherits it. hansa passes on no other
+# name of its own environment (a key or token such as GITHUB_TOKEN, OPENAI_API_KEY, AWS_SECRET_ACCESS_KEY, the http
+# reviewer's own key, which that reviewer reads in hansa's own process: auto_approve/backends.py). Two ways around
+# this list are not hansa's to close: a proxy variable is passed on as it is, credentials written into its URL
+# included, and an agent's shell reads its own startup file (~/.zshenv, say) and has what that file exports. hansa
+# then sets its own names on top (PATH's first folder, HOME, HANSA_ROLE, HANSA_DESK, PROJECT_MEMORY_HOME, the hook
+# socket, ...).
+# Left out on purpose: what changes how a reading command behaves (RIPGREP_CONFIG_PATH, GREP_OPTIONS) or what a
+# program loads as it starts (PYTHONPATH, NODE_OPTIONS, BASH_ENV, LD_PRELOAD, DYLD_*): Tier 0 approves reads on
+# what the command says, so nothing outside it may change what it does.
+AGENT_ENV_NAMES = frozenset({
+    # a shell and its programs: where they look, as whom, in which language, terminal, temporary folder and zone
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "TZ",
+    # the network as the caller's shell reaches it: its proxies, in either case, and the certificates it trusts
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    # hansa's own commands run from the agents' shells: where hansa keeps its private sockets
+    # (notify.private_socket_dir) and its state (the desks list), and the Python bin/hansa runs them with
+    "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_PYTHON",
+    # paths, not secrets, hansa reads when an agent runs hansa doctor, hansa ping or hansa cost: the claude program
+    # (HANSA_CLAUDE) and its login folder (CLAUDE_CONFIG_DIR), the agy program (HANSA_ANTIGRAVITY_BIN) and the folder
+    # of tmux's socket (TMUX_TMPDIR)
+    "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR", "HANSA_ANTIGRAVITY_BIN", "TMUX_TMPDIR",
+})
+AGENT_ENV_PREFIXES = ("LC_",)  # the locale's parts, as LANG
+
+
+def agent_env_kept(name: str) -> bool:
+    """Whether the agents' environment keeps this variable of the caller's (AGENT_ENV_NAMES, LC_*)."""
+    return name in AGENT_ENV_NAMES or name.startswith(AGENT_ENV_PREFIXES)
+
+
 def coordinator_antigravity_env(
     desk: Desk,
     provider: dict[str, Any],
@@ -784,15 +821,10 @@ def coordinator_antigravity_env(
     base_env: dict[str, str] | None = None,
     policy: dict[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Construct clean subprocess env for the Antigravity ACP coordinator (no leaked session tokens)."""
+    """The environment of the Antigravity coordinator's agy, its helpers' and its reviewing model's: the caller's
+    variables this keeps by name (agent_env_kept; never a session's, an ANTHROPIC_* or a key), then hansa's own."""
     src = base_env if base_env is not None else os.environ
-    env = {
-        k: v
-        for k, v in without_session(src).items()
-        if not k.startswith("ANTHROPIC_")
-        and not k.startswith("HANSA_MOD_")
-        and k != "AGY_CLI_AUTO_COMPACT_OVERRIDE"
-    }
+    env = {k: v for k, v in without_session(src).items() if agent_env_kept(k)}
     env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + os.pathsep + env.get("PATH", "")
     env["HANSA_ROLE"] = "coordinator"
     # hansa's own mark of this session, set whatever the launch's options (no follower, a reconnect, a helper's or

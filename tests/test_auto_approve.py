@@ -6359,6 +6359,132 @@ class PushPublishSharedRulesTest(_ApprovalPolicyCase):
                     self.assertEqual(self.cmd(command).decision, "review")
 
 
+class EnvironmentPrintFloorTest(_ApprovalPolicyCase):
+    """Tier 0 refuses a command that prints the environment (env, printenv, export -p, declare -x/-p, set with no
+    arguments, ps e, /proc/<pid>/environ, npm run env) for every role on every kind of turn: chained, wrapped,
+    substituted and in a shell's script. env counts only where a command runs; a word `env` that names something,
+    plain quoted text and a command that uses one variable are judged as before."""
+
+    FORMS = (
+        "env", "printenv", "printenv GITHUB_TOKEN", "export -p", "export", "declare -x", "declare -p",
+        "declare -p HOME", "typeset -x", "set", "cat /proc/self/environ", "cat /proc/1234/environ",
+        "tr '\\0' '\\n' < /proc/self/environ", "ps e", "ps eww", "ps auxeww", "ps -p 1 e", "ps -E -o command",
+    )
+    WRAPPED = (
+        "ls && env", "true; printenv | grep KEY", "git status\nprintenv", "nice -n 5 env", "timeout 5 printenv",
+        "xargs env < /dev/null", "nohup env > out.txt", "/usr/bin/env", "/usr/bin/printenv HOME", "env -i",
+        "env -u HOME", "env -uS", "FOO=1 env", "PRINTENV", "find . -exec printenv \\;",
+        "git -c core.pager=printenv log", "command export -p", "builtin set", "eval set", "eval 'export -p'",
+        "if true; then set; fi", "{ set; }", "(declare -x)", "FOO=1 export", "bash -c set", "sh -lc 'export -p'",
+        "sh -c 'env'", "bash -c \"printenv\"", "echo $(printenv)", "echo \"$(env)\"", "echo `export -p`",
+        "'env'", "\"printenv\"", "p\\rintenv", "pri''ntenv HOME", "$'printenv'", "cd /proc/self && cat environ",
+        "python3 -c \"print(open('/proc/self/environ').read())\"", "cat /proc/*/environ", "hansa status; env",
+    )
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted", "system")
+
+    def assert_env_deny(self, command: str, **kw) -> None:
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw))
+        self.assertIn("prints the environment", v.reason, (command, kw))
+
+    def test_each_printing_form_is_refused_for_every_role_and_turn(self) -> None:
+        for command in self.FORMS:
+            for role in self.ROLES:
+                for origin in self.TURNS:
+                    with self.subTest(command=command, role=role, origin=origin):
+                        self.assert_env_deny(command, role=role, origin=origin)
+
+    def test_chained_wrapped_substituted_and_quoted_forms_are_refused(self) -> None:
+        for command in self.WRAPPED:
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+
+    def test_a_working_folder_under_proc_counts_for_environ(self) -> None:
+        self.assert_env_deny("cat environ", cwd=Path("/proc/self"))
+
+    def test_each_form_is_refused_without_asking_the_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            n = 0
+            for command in (*self.FORMS, "sh -c 'printenv'", "ls && env"):
+                for role in ("coordinator", "operator"):
+                    n += 1
+                    res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"env{n}", role=role)
+                    self.assertEqual(res["decision"], "deny", (command, role))
+                    self.assertIn("prints the environment", res["reason"], (command, role))
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+    def test_one_variable_and_ordinary_uses_are_judged_as_before(self) -> None:
+        for command in (
+            'echo "$HOME"', 'cd "$TMPDIR"', "ls \"$TMPDIR\"", "env FOO=1 make test", "env -u FOO python3 -m unittest",
+            "env -S 'make test'", "export FOO=bar", "export PATH", "declare -x FOO=1", "declare -i n=1",
+            "set -euo pipefail", "set -- a b", "ps aux", "ps -ef", "ps -o pid,user,etime -p 1", "ps axo pid,etime",
+            "cat /proc/cpuinfo", "ls /proc", "echo set up", "git grep export", "npm run env-check",
+            "hansa add lane-a 'check that printenv is refused'",
+        ):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role)
+                    self.assertNotIn("prints the environment", v.reason)
+        # a reading command's patterns are not commands
+        for command in ("grep -rn printenv notes", "rg 'export -p' notes", "grep -rn 'declare -x' notes"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+
+    def test_env_where_a_command_runs_is_refused(self) -> None:
+        """env where the shell runs it: in a command substitution (also in a hansa command's double-quoted text), as
+        the command of a wrapper, find -exec or a shell's script; and npm's own env script."""
+        from hansa.auto_approve import policy
+
+        for command in (
+            'hansa add "text $(printenv) more"', 'hansa add "$(env)"', "echo `env`", "xargs env",
+            "find . -exec env \\;", "bash -c 'env'", "npm run env", "npm --silent run env", "exec env", "eval env",
+            "time make env", "env -S 'env -0'", "watch -n 1 env", "timeout 5 nice env", "diff <(env) notes/a",
+            "echo done > notes/out.txt; env", "ls | xargs -0 env",
+        ):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+        # sudo is refused earlier by the destructive-command rule; the environment reading refuses it as well
+        v = self.cmd("sudo env")
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        self.assertEqual(policy._env_print_refusal("sudo env", self.desk.root), policy.ENV_PRINT_REASON)
+
+    def test_a_word_env_that_runs_nothing_is_judged_as_before(self) -> None:
+        """A word `env` that names a folder, a target, a branch, a pattern, a setting or task text, and the
+        builtins' function listings: each command gets the verdict it gets with the environment check switched off,
+        for a coordinator and a helper."""
+        from hansa.auto_approve import policy
+
+        commands = (
+            "cd env", "mkdir env", "python3 -m venv env", "uv venv env", "make env", "git checkout env",
+            "git grep -n env", "git log --grep env", "git log -S env", "git diff -- env", "pytest -k env",
+            "ps aux | grep env", "pip list | grep -i env", "hansa status | grep env",
+            "declare -f", "declare -F", "typeset -f",
+            'hansa lane set L env "PIP_CACHE_DIR=$HOME/x"', 'cd D && hansa lane set L env "A=1"',
+            '/full/path/to/bin/hansa lane set L env "A=1"',
+            'hansa add lane-a "Set up the env\nenv\nthen run the tests"',
+            'hansa add lane-a "env is the first word of this line\nand this line ends with env\nkeep $HOME"',
+            "hansa add lane-a 'env\nthis line ends with env'",
+            "echo done > env", "command -v env", "echo 'use `env` to see it'",
+        )
+        for command in commands:
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role)
+                    with unittest.mock.patch.object(policy, "_env_print_refusal", return_value=""):
+                        before = self.cmd(command, role=role)
+                    self.assertNotIn("prints the environment", v.reason)
+                    self.assertEqual((v.decision, v.reason, v.challengeable),
+                                     (before.decision, before.reason, before.challengeable))
+
+
 class UntrustedReleaseQuotedWordsTest(_ApprovalPolicyCase):
     """On a [hansa] turn a `hansa release` inside a chained or wrapped command is refused as the shell reads it:
     quotes and backslashes inside the two words do not hide them."""
