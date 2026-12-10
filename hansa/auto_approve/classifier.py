@@ -17,6 +17,9 @@ and changed for Hansa. See THIRD_PARTY_NOTICES.md.
     Stage 2 independently allows too, with the higher risk and the lower authorization of the two stages
     (re-checked against the risk x authorization matrix). Stage 2 is therefore a confirmation gate on
     escalated risk, not a one-way second chance to allow.
+    In the re-review, Stage 2's deny stands as it is, and its allow may overturn Stage 1's ask or deny, but on the
+    higher risk of the two stages and Stage 2's own authorization (re-checked against the same matrix): Stage 2
+    can never lower the risk Stage 1 saw, so a Stage-1 `critical` ask always ends as a deny.
   - Unresolved `ask` in the final stage maps strictly to `deny` with actionable guidance.
 - Pinned verdict (`new_review_nonce`, `build_stage_prompt`, `parse_review_decision`): every review request carries
   a one-time random value (the nonce), made after the evidence was put together and told to the reviewer after the
@@ -454,14 +457,30 @@ def needs_full_review(first: ReviewDecision) -> bool:
     """Whether a Stage-1 (fast) decision goes on to the independent Stage-2 (full) review.
 
     - allow on low risk: final at Stage 1.
-    - allow on medium/high risk: Stage 2 must confirm it.
-    - ask: Stage 2 decides.
-    - deny: Stage 2 re-reviews independently, except a critical-risk deny, which is final."""
+    - allow on medium/high risk: Stage 2 must confirm it (`combine_confirmation`).
+    - ask: Stage 2 decides (`combine_rereview`).
+    - deny: Stage 2 re-reviews independently (`combine_rereview`), except a critical-risk deny, which is final.
+
+    Stage 2 may overturn a Stage-1 ask or deny, but never lowers the risk Stage 1 saw: its allow is re-checked on
+    the higher risk of the two stages."""
     if first.decision == "allow":
         return first.risk != "low"
     if first.decision == "deny" and first.risk == "critical":
         return False
     return True
+
+
+def _combined_allow(risk: RiskLevel, auth: AuthLevel, reason: str) -> ReviewDecision:
+    """An allow on the two stages' combined risk and authorization, re-checked against the code-enforced risk x
+    authorization matrix: one that fails it becomes `ask` (a deny in the final stage)."""
+    if risk == "critical" or (risk == "high" and auth != "high") or auth == "unknown":
+        return ReviewDecision(
+            decision="ask",
+            risk=risk,
+            authorization=auth,
+            reason="Review stages together did not satisfy the risk and authorization requirements.",
+        )
+    return ReviewDecision(decision="allow", risk=risk, authorization=auth, reason=reason)
 
 
 def combine_confirmation(first: ReviewDecision, second: ReviewDecision) -> ReviewDecision:
@@ -473,14 +492,19 @@ def combine_confirmation(first: ReviewDecision, second: ReviewDecision) -> Revie
         return second
     risk = max(first.risk, second.risk, key=lambda r: _RISK_ORDER[r])
     auth = min(first.authorization, second.authorization, key=lambda a: _AUTH_ORDER[a])
-    if risk == "critical" or (risk == "high" and auth != "high") or auth == "unknown":
-        return ReviewDecision(
-            decision="ask",
-            risk=risk,  # type: ignore[arg-type]
-            authorization=auth,  # type: ignore[arg-type]
-            reason="Review stages together did not satisfy the risk and authorization requirements.",
-        )
-    return ReviewDecision(decision="allow", risk=risk, authorization=auth, reason=second.reason)  # type: ignore[arg-type]
+    return _combined_allow(risk, auth, second.reason)  # type: ignore[arg-type]
+
+
+def combine_rereview(first: ReviewDecision, second: ReviewDecision) -> ReviewDecision:
+    """Final decision when Stage 2 re-reviews a Stage-1 `ask` or non-critical `deny`.
+
+    Stage 2 decides: its deny stands as it is, and its allow may overturn Stage 1. Such an allow carries the higher
+    risk of the two stages, never a lower one than Stage 1 saw, and Stage 2's own authorization, re-checked against
+    the code-enforced risk x authorization matrix."""
+    if second.decision != "allow":
+        return second
+    risk = max(first.risk, second.risk, key=lambda r: _RISK_ORDER[r])
+    return _combined_allow(risk, second.authorization, second.reason)  # type: ignore[arg-type]
 
 
 async def classify_approval(
@@ -496,7 +520,8 @@ async def classify_approval(
     `(raw_text, model_name, cost_usd)`. Every request (each stage, and each new attempt of a stage) gets a nonce
     of its own, and its answer is read only against that nonce.
     With `two_stage=True`, Stage 2 (`full`) runs when `needs_full_review(stage1)` (ask, non-critical deny, or an
-    allow on medium/high risk, which Stage 2 must confirm) and never sees Stage 1's output. With
+    allow on medium/high risk, which Stage 2 must confirm) and never sees Stage 1's output; the code combines
+    the two (`combine_confirmation`, `combine_rereview`), and the verdict records the combined risk. With
     `two_stage=False` one full-stage review decides.
 
     A stage that ends without an accepted verdict raises ReviewFailure, naming its kind, the stage and the model.
@@ -545,7 +570,8 @@ async def classify_approval(
         second_dec, model_used = await invoke("full")
         stage_reached = "full"
         final_dec = (
-            combine_confirmation(first_dec, second_dec) if first_dec.decision == "allow" else second_dec
+            combine_confirmation(first_dec, second_dec) if first_dec.decision == "allow"
+            else combine_rereview(first_dec, second_dec)
         )
 
     if final_dec.decision == "allow":

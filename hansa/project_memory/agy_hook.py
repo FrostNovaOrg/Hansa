@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import sys
@@ -14,9 +13,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from hansa import session_value
-from hansa.project_memory.project import get_data_root, load_config, prompt_cwd_for, resolve_project
-from hansa.project_memory.prompts import build_checkpoint_reason, build_session_start_context
-from hansa.project_memory.store import index_stats, read_index
+from hansa.project_memory.project import load_config, prompt_cwd_for, resolve_project
+from hansa.project_memory.prompts import build_checkpoint_reason, build_session_start_context, escape_memory_text
+from hansa.project_memory.store import IndexReadError, append_log, index_stats, read_index, truncate_utf8
 from hansa.project_memory.trigger import (
     evaluate_stop,
     prune_stale_runtime,
@@ -36,18 +35,8 @@ def _memory_mode() -> str:
 
 
 def _log_error(event: str, exc: BaseException) -> None:
-    if _memory_mode() != "full":
-        return  # readonly/off sessions never write files
-    try:
-        log_dir = get_data_root() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "hook.log"
-        ts = dt.datetime.now(dt.timezone.utc).isoformat()
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(f"[{ts}] event={event} error={exc}\n{tb}\n")
-    except Exception:
-        pass
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    append_log("hook.log", f"event={event} error={exc}\n{tb}")
 
 
 def _read_stdin_json() -> Dict[str, Any]:
@@ -95,15 +84,19 @@ def handle_session_start(payload: Dict[str, Any]) -> Dict[str, Any]:
     conv_id = _extract_conv_id(payload)
     if mode == "full":
         record_active_conversation(project.key, conv_id)
-    index_text = read_index(project)
-    stats = index_stats(project, cfg)
-    msg = build_session_start_context(
-        project,
-        index_text,
-        stats,
-        max_bytes=int(cfg.get("max_session_start_bytes", 16384)),
-        prompt_cwd=prompt_cwd_for(project, _extract_cwd(payload)),
-    )
+    max_bytes = int(cfg["max_session_start_bytes"])
+    try:
+        index_text = read_index(project)
+    except IndexReadError as exc:
+        msg, _ = truncate_utf8(escape_memory_text(exc.strerror), max_bytes)
+    else:
+        msg = build_session_start_context(
+            project,
+            index_text,
+            index_stats(project, cfg, index_text=index_text),
+            max_bytes=max_bytes,
+            prompt_cwd=prompt_cwd_for(project, _extract_cwd(payload)),
+        )
     return {
         "injectSteps": [
             {
