@@ -8529,6 +8529,235 @@ class BackgroundHelperTest(DeskCase):
         asyncio.run(run())
 
 
+class FailedDeliveryTurnTest(DeskCase):
+    """An inbox batch or a background helper's result whose delivery turn fails goes back to the front of its queue
+    only when nothing of that turn ran (the prompt never reached agy, or agy started no tool call). Otherwise it is
+    not delivered again, and the host's log, which the terminal shows, names it."""
+
+    POST = "[hansa] lane b finished\x1b[31m the task\nsecond line of the post"
+    SHOWN = "[hansa] lane b finished the task"  # its first line as the terminal shows it
+    KINDS = ("inbox", "helper result")
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+
+        # the host only names its socket paths here, it never binds them: a short folder name whatever TMPDIR is
+        short = mock.patch.object(notify, "private_socket_dir",
+                                  lambda max_filename_bytes=20: f"/tmp/hansa-{os.getuid()}")
+        short.start()
+        self.addCleanup(short.stop)
+
+    def _host(self, replies):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        events: list = []
+        host = AntigravityCoordinatorHost(
+            self.desk, on_event=events.append, enable_notify_follower=False, write_status_file=False,
+            enable_keepalive=False, inbox_retry_base_sec=30.0)
+        driver = _HostDriver(replies)
+        driver.close = mock.AsyncMock()
+        host.driver = driver
+        host._respawn_coordinator_driver = mock.AsyncMock()  # a wedge's respawn, not under test here
+        return host, driver, events
+
+    def _queue(self, host, kind: str) -> None:
+        from hansa.acp_host.runtime import BackgroundHelperResult
+
+        if kind == "inbox":
+            host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            host.inbox_bridge.put_nowait(inbox_bridge.InboxMessage(self.POST))
+        else:
+            host._bg_helper_results.append(BackgroundHelperResult(
+                run_id="run-7", role="scout", launch_session_id="coord-1", text=self.POST))
+
+    @staticmethod
+    def _pending(host, kind: str) -> int:
+        return host.inbox_bridge.pending_count if kind == "inbox" else len(host._bg_helper_results)
+
+    @staticmethod
+    def _logs(events) -> list[str]:
+        return [e["text"] for e in events if e.get("type") == "system_log"]
+
+    @staticmethod
+    async def _until(cond, limit: float = 10.0) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + limit
+        while not cond():
+            if loop.time() > end:
+                raise AssertionError("condition not reached in time")
+            await asyncio.sleep(0.01)
+
+    @staticmethod
+    def _tool_call_then(host, outcome):
+        """A scripted reply: agy starts one tool call (the driver's tool_call event), then `outcome` happens."""
+
+        async def reply():
+            await host._handle_driver_event({
+                "type": "tool_call", "session_id": "coord-1", "role": "coordinator", "tool_call_id": "tc-1",
+                "name": "run_command", "title": "hansa add", "args": {}, "status": "in_progress"})
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if outcome == "hang":
+                await asyncio.Future()
+            return outcome
+
+        return reply
+
+    async def _fail_once(self, kind: str, replies, prepare=None):
+        """Run the delivery loop until the first failed delivery has been handled; (host, driver, events)."""
+        host, driver, events = self._host(replies if not callable(replies) else None)
+        if callable(replies):
+            driver.replies = replies(host)
+        if prepare is not None:
+            prepare(host)
+        self._queue(host, kind)
+        host._inbox_retry_event.set()
+        task = asyncio.create_task(host._inbox_delivery_loop())
+        try:
+            await self._until(lambda: any(t.startswith(("hansa: inbox delivery paused", "hansa: inbox turn error"))
+                                          for t in self._logs(events)))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return host, driver, events
+
+    def _assert_requeued(self, host, driver, events, kind: str) -> None:
+        self.assertEqual(self._pending(host, kind), 1)
+        self.assertFalse([t for t in self._logs(events) if "not delivered again" in t])
+
+    def _assert_delivered_once(self, host, driver, events, kind: str, how: str) -> None:
+        self.assertEqual(self._pending(host, kind), 0)
+        self.assertEqual(len([p for p in driver.prompts if p[1] == "hansa_untrusted"]), 1)
+        notes = [e for e in events if e.get("type") == "system_log" and "not delivered again" in e["text"]]
+        self.assertEqual(len(notes), 1)
+        note = notes[0]["text"]
+        self.assertEqual(notes[0].get("level"), "warn")
+        for word in (self.SHOWN, "delivered once", how):
+            self.assertIn(word, note)
+        self.assertNotIn("\x1b", note)
+        self.assertNotIn("second line", note)
+        if kind != "inbox":
+            self.assertIn("run_id=run-7", note)
+            self.assertIn("scout", note)
+        # the pause or back-off notice no longer claims the item is kept or retried
+        self.assertFalse([t for t in self._logs(events) if "preserved" in t or "Retrying" in t])
+
+    def test_a_prompt_that_never_reaches_agy_is_requeued(self) -> None:
+        def no_session(host) -> None:
+            host.driver.is_running = False
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(self._fail_once(kind, [], no_session))
+                self.assertEqual(driver.prompts, [])
+                self._assert_requeued(host, driver, events, kind)
+
+    def test_a_failure_before_any_tool_call_is_requeued(self) -> None:
+        cases = {
+            "quota": lambda host: [RuntimeError("429 quota exceeded")],
+            "stall": lambda host: [_stall(wedged=False), _stall(wedged=False)],
+        }
+        for kind in self.KINDS:
+            for name, replies in cases.items():
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(self._fail_once(kind, replies))
+                    self._assert_requeued(host, driver, events, kind)
+                    if name == "quota":
+                        self.assertEqual(host._inbox_retry_paused_reason, "rate_limit")
+                        self.assertTrue([t for t in self._logs(events) if "preserved" in t and "/login" in t])
+
+    def test_a_failure_after_a_tool_call_started_is_not_requeued(self) -> None:
+        def stalled(tool_calls: int, wedged: bool):
+            return session_driver.ACPStallTimeoutError(
+                "stalled", elapsed_sec=40.0, tool_calls_started=tool_calls, context_used=0, wedged=wedged)
+
+        cases = {
+            "error": lambda host: [self._tool_call_then(host, RuntimeError("connection reset"))],
+            "quota": lambda host: [self._tool_call_then(host, RuntimeError("429 quota exceeded"))],
+            "stall seen by the driver only": lambda host: [stalled(2, False)],
+            "wedge": lambda host: [self._tool_call_then(host, stalled(1, True))],
+        }
+        for kind in self.KINDS:
+            for name, replies in cases.items():
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(self._fail_once(kind, replies))
+                    self._assert_delivered_once(host, driver, events, kind, "tool call")
+                    if name == "quota":  # the account pause holds as before, for the items behind it
+                        self.assertEqual(host._inbox_retry_paused_reason, "rate_limit")
+
+    def test_a_failure_after_the_turn_finished_is_not_requeued(self) -> None:
+        from unittest import mock
+
+        def compaction_fails(host) -> None:
+            host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True))
+            host._enforce_working_context_budget_unlocked = mock.AsyncMock(
+                side_effect=RuntimeError("compaction failed"))
+
+        def rotation_fails(host) -> None:
+            host.lifecycle = mock.Mock(hard_rotate_tokens=mock.Mock(return_value=100),
+                                       needs_working_compact=mock.Mock(return_value=False))
+            host.driver.context_used = 500
+            host._pending_post_compact_hard_rotate = True
+            host._clear_session_unlocked = mock.AsyncMock(side_effect=RuntimeError("status prompt failed"))
+
+        for kind in self.KINDS:
+            for name, prepare in (("compaction", compaction_fails), ("rotation", rotation_fails)):
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(
+                        self._fail_once(kind, [{"text": "done", "usage": {}}], prepare))
+                    self._assert_delivered_once(host, driver, events, kind, "its turn finished")
+
+    def test_a_cancel_after_a_tool_call_started_is_not_requeued(self) -> None:
+        async def run(kind: str):
+            host, driver, events = self._host(None)
+            driver.replies = [self._tool_call_then(host, "hang")]
+            self._queue(host, kind)
+            host._inbox_retry_event.set()
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await self._until(lambda: any(e.get("type") == "tool_call" for e in events))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return host, driver, events
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(run(kind))
+                self._assert_delivered_once(host, driver, events, kind, "cancelled after 1 tool call")
+
+    def test_a_cancel_before_agy_got_the_prompt_is_requeued(self) -> None:
+        async def run(kind: str):
+            host, driver, events = self._host(None)
+            shown = asyncio.Event()
+
+            async def observe(event):
+                events.append(event)
+                if event.get("type") == "inbox_received":
+                    shown.set()
+                    await asyncio.Future()  # the host closes while the post is being shown
+
+            host._on_event = observe
+            self._queue(host, kind)
+            host._inbox_retry_event.set()
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await asyncio.wait_for(shown.wait(), 10)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return host, driver, events
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(run(kind))
+                self.assertEqual(driver.prompts, [])
+                self._assert_requeued(host, driver, events, kind)
+
+
 class _SteerDriver(_HostDriver):
     """_HostDriver plus the session-reset calls the host makes on /clear and respawn."""
 
