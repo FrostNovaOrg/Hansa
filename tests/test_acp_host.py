@@ -461,6 +461,8 @@ class LocalHandoffTest(DeskCase):
                 self.assertFalse([e for e in events if e["type"] in ("session_resumed", "session_handoff")])
                 self.assertEqual(host.replayed_history, [])
                 self.assertEqual(host.driver.transcript.principal_requests, [])
+                # nothing was sent on the reattached session: the next turn waits for the principal's words
+                self.assertEqual(host.prompt_origins, [])
                 self.assertEqual(host.driver.turn_origin, UNSET_TURN_ORIGIN)
                 self.assertEqual(host._desk_coordinator_sessions()[0]["id"], self.known)
                 self.assertEqual(self._layout_warnings(events), [])
@@ -490,8 +492,8 @@ class LocalHandoffTest(DeskCase):
                 self.assertEqual(handoff["to_session_id"], host.driver.session_id)
                 self.assertEqual([m["text"] for m in handoff["replayed_messages"]],
                                  ["Plan the release", "Drafted the plan"])
-                # sent as a recap turn: an untrusted origin, no principal request
-                self.assertEqual(host.driver.turn_origin, RECAP_ORIGIN)
+                # sent as one recap turn: an untrusted origin (the one it was sent with), no principal request
+                self.assertEqual(host.prompt_origins, [RECAP_ORIGIN])
                 self.assertEqual(host.driver.transcript.principal_requests, [])
                 self.assertTrue(any("could not reattach session " + sid in t and "recap" in t
                                     for t in self._logs(events)), events)
@@ -502,8 +504,6 @@ class LocalHandoffTest(DeskCase):
         asyncio.run(run())
 
     def test_wedge_respawn_without_reattach_or_recap_says_why(self):
-        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
-
         cases = {
             "missing": ("transcript not found", None),
             "unreadable": ("transcript unreadable", [{"type": "USER_INPUT", "text": "hidden"}]),
@@ -525,7 +525,7 @@ class LocalHandoffTest(DeskCase):
                 await self._wedge(host)
                 self.assertNotEqual(host.driver.session_id, sid)
                 self.assertFalse([e for e in events if e["type"] == "session_handoff"])
-                self.assertEqual(host.driver.turn_origin, UNSET_TURN_ORIGIN)  # nothing was sent
+                self.assertEqual(host.prompt_origins, [])  # nothing was sent
                 said = [t for t in self._logs(events) if "could not reattach session " + sid in t]
                 self.assertEqual(len(said), 1, events)
                 self.assertIn("no recap could be built", said[0])
@@ -604,6 +604,8 @@ class LocalHandoffTest(DeskCase):
                         await host.send_prompt("inbox note", origin=origin)
                         await host.lifecycle._check_now()
                         self.assertFalse(host.lifecycle.idle_compact_pending())
+                    self.assertEqual(host.prompt_origins, ["principal", "hansa_untrusted", "hansa_keepalive"])
+                    self.assertTrue(host._in_session_reattached_by_respawn())
                     self.assertEqual(compacts, [self.known])
                     # and a second wedge opens a new session instead of reattaching it again
                     await self._wedge(host)
@@ -623,6 +625,10 @@ class LocalHandoffTest(DeskCase):
                     with mock.patch.object(session_driver.ACPProcessDriver, "compact", wedging_compact), \
                             mock.patch.object(lifecycle, "IDLE_COMPACT_SEC", 0.0):
                         await host2.send_prompt("go on", origin="principal")
+                        # cleared from the origin the prompt was sent with: the driver's own is unset once it ended
+                        self.assertEqual(host2.prompt_origins, ["principal"])
+                        self.assertEqual(host2.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)
+                        self.assertFalse(host2._in_session_reattached_by_respawn())
                         await host2.lifecycle._check_now()
                         await self._until(lambda: host2.lifecycle._action_task is None and host2.driver is not None)
                     self.assertEqual(compacts, [self.known, self.known])
@@ -656,7 +662,7 @@ class LocalHandoffTest(DeskCase):
                 events.clear()
                 await host._deliver_bg_helper_result()
                 self.assertEqual(list(host._bg_helper_results), [])
-                self.assertEqual(host.driver.turn_origin, "hansa_untrusted")
+                self.assertEqual(host.prompt_origins, ["hansa_untrusted"])  # the origin it was sent with
                 self.assertEqual(host.driver.transcript.principal_requests, [])
                 self.assertTrue(any("ECHO:" in str(e.get("text")) and "scout found the flaky test" in str(e["text"])
                                     for e in events), events)
