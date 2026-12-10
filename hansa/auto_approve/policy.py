@@ -977,8 +977,36 @@ def _expand_home(word: str, homes: list[Path]) -> list[str]:
 
 def _globstar(comp: str) -> bool:
     """Whether one component of a glob is `**` (or more stars): zsh, macOS's default shell, and bash with globstar
-    match it to any number of folders, none included, so it is read so here."""
+    match it to any number of folders, none included, so it is read so here. zsh's `***` also follows links into
+    the folders it goes through; that is not followed here, so a word holding one is never approved (`_odd_glob`)."""
     return len(comp) > 1 and not comp.strip("*")
+
+
+def _odd_glob(command: str) -> bool:
+    """Whether a shell command holds, outside quotes and not escaped, a glob form Python's fnmatch reads otherwise
+    than bash and zsh do: a bracket expression negated with `^` (`[^x]`: fnmatch reads the characters `^` and `x`),
+    a character class, equivalence class or collating symbol (`[[:alpha:]]`, `[=a=]`, `[.a.]`, which fnmatch does
+    not know), or zsh's `***`, which follows links. For those forms the floor's root match and expansion may find
+    less than the shell does, so the command is never approved here (fail closed). Quoted, they are the program's own
+    pattern (`grep '[^x]' FILE`) and do not count."""
+    quote = ""
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif quote == '"':
+            quote = "" if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "[" and command[i + 1:i + 2] in ("^", ":", "=", "."):
+            return True
+        elif command.startswith("***", i):
+            return True
+        i += 1
+    return False
 
 
 def _globstar_reaches(comps_p: list[str], comps_r: list[str]) -> bool:
@@ -1070,7 +1098,9 @@ def _glob_including_hidden(pattern: str) -> list[str]:
     """Expand an absolute glob, including dotfiles, on Python 3.9 as well. A `..` in it is left to the system, which
     resolves each link before it (`_glob_forms`). A `**` component stands for any number of folders, none included
     (`_globstar`: zsh's and bash's globstar reading), gone down into without following links; a last `**` for every
-    path below too. Component by component, in a loop: raises _GlobTooWide as soon as more than _MAX_GLOB_MATCHES
+    path below too. A `**` that is not the last part also matches each link to a folder it meets, without going into
+    it, so `a/**/x` still finds `a/link/x` as the one-level reading (`**` as `*`) does. Component by component, in a
+    loop: raises _GlobTooWide as soon as more than _MAX_GLOB_MATCHES
     folders would be listed, or more than _MAX_GLOB_MATCHES paths matched at one component."""
     comps = pattern.split(os.sep)
     first = next((k for k, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
@@ -1105,7 +1135,11 @@ def _glob_including_hidden(pattern: str) -> list[str]:
                                 below = entry.is_dir(follow_symlinks=False)
                                 if below:
                                     stack.append(entry.path)
-                                if below or last:
+                                # a link to a folder is a match too, not gone down into: what follows the `**`
+                                # is looked for through it (bash without globstar, `sh -c` and zsh's `***/` do go
+                                # through it), and each match is checked where it really points
+                                linked = not below and not last and entry.is_symlink() and entry.is_dir()
+                                if below or last or linked:
                                     found.append(entry.path)
                                     counted(found)
                     except OSError:
@@ -1151,8 +1185,14 @@ NUL_REASON = "command holds a NUL byte, which no shell command needs and which h
 # A glob whose expansion goes past _MAX_GLOB_MATCHES folders listed or paths matched (`_GlobTooWide`): what lies past
 # that is not looked at, so it may reach a protected path. Refused on the hard floor, never approved unchecked.
 GLOB_TOO_WIDE = (
-    "a glob that reaches too many folders to check them all for protected paths; name a narrower path or fewer "
-    "folders"
+    "a glob that reaches too many files or folders to check them all for protected paths; name a narrower path or "
+    "fewer files or folders"
+)
+# A glob word whose matches Python's fnmatch would read differently from the shell, so neither the protected-root
+# match nor the expansion here can be trusted to find all the shell finds (`_odd_glob`): never approved by Tier 0.
+ODD_GLOB = (
+    "a glob form the floor cannot match as the shell does (a `[^...]` or `[[:class:]]` bracket expression, or "
+    "zsh's link-following `***`)"
 )
 
 
@@ -1579,6 +1619,8 @@ def _reader_scope(
         return scope
     if any(brace for _glob, brace in marks):
         scope.unclear = scope.unclear or "brace expansion in an argument"
+    if _odd_glob(command):
+        scope.unclear = scope.unclear or ODD_GLOB
     set_values = [p for s in sets for p in dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])) if p]
     if any(_unknown_tilde(part) for w in args for part in _word_parts(w)) or any(map(_unknown_tilde, set_values)):
         scope.unclear = scope.unclear or TILDE_READ
@@ -4002,11 +4044,13 @@ def _evaluate_tier0(
                 if desk_pin_refusal(_c, cwd=_ccwd, desk_root=desk_root):
                     return Tier0Verdict("deny", f"Read-only helper ({norm_role}) works on this desk only. "
                                                 + DESK_MISMATCH_REASON)
-                if scope is not None and scope.unclear:
+                unclear = scope.unclear if scope is not None and scope.unclear else (
+                    ODD_GLOB if _odd_glob(_c) else "")
+                if unclear:
                     return Tier0Verdict(
                         "deny",
                         f"Read-only helper ({norm_role}) runs only reading commands whose paths can be checked "
-                        f"({scope.unclear}).",
+                        f"({unclear}).",
                     )
                 if scope is not None and scope.outside:
                     return Tier0Verdict(
@@ -4149,6 +4193,10 @@ def _evaluate_tier0(
                 verdicts.append(Tier0Verdict("auto_approve", "Matched configured allow_command_prefixes."))
                 continue
             verdicts.append(Tier0Verdict("review", "Shell command with side effects requires classifier review."))
+        if any(v.decision == "auto_approve" for v in verdicts) and any(_odd_glob(c) for c, _ccwd, _s in scoped):
+            # a glob the floor cannot match as the shell does: never approved here (hansa's allow-list and an
+            # allow_command_prefixes entry included); a deny above still wins
+            verdicts.append(Tier0Verdict("review", f"Command with {ODD_GLOB} requires review."))
         for want in ("deny", "review"):
             for v in verdicts:
                 if v.decision == want:

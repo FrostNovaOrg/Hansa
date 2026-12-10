@@ -5062,17 +5062,85 @@ class GlobDepthAndWidthTest(_RecursiveReadCase):
             # more matches than the floor looks at: reading, recursive, or any other command naming them
             for command in ("ls *", "ls -d f*", "wc -l *", "grep -r token *", "cat **", "cp * /tmp/elsewhere",
                             "echo f*"):
-                self.assert_floor_for_all("run_command", {"CommandLine": command}, "too many folders", cwd=many)
+                self.assert_floor_for_all("run_command", {"CommandLine": command}, "too many files or folders",
+                                          cwd=many)
             # more folders to list than it looks at, though nothing matches
             with self.assertRaises(policy._GlobTooWide):
                 policy._glob_including_hidden(str(many / "**" / "none"))
             # within the bound, judged as before
             self.assertEqual(len(policy._glob_including_hidden(str(many / "f[0-3]"))), 4)
             self.assertEqual(self.cmd("ls -d f[0-3]", cwd=many).decision, "auto_approve")
-        self.assertEqual(policy.GLOB_TOO_WIDE.count("too many folders"), 1)
+        # plain files count as well as folders, and the reason says so
+        logs = self.desk.root / "notes" / "logs"
+        logs.mkdir()
+        for n in range(6):
+            (logs / f"{n}.log").write_text("x\n", encoding="utf-8")
+        with unittest.mock.patch.object(policy, "_MAX_GLOB_MATCHES", 4):
+            self.assert_floor_for_all("run_command", {"CommandLine": "wc -l *.log"}, "too many files or folders",
+                                      cwd=logs)
+        self.assertEqual(self.cmd("wc -l *.log", role="scout", cwd=logs).decision, "auto_approve")
         for command in ("ls *", "ls -d f*", "grep -r token *"):
             with self.subTest(command=command):
                 self.assertEqual(self.cmd(command, role="scout", cwd=many).decision, "auto_approve")
+
+    def test_a_double_star_before_more_parts_matches_links_to_folders_and_checks_where_they_point(self) -> None:
+        from hansa.auto_approve import policy
+
+        # a link at the first level below the glob's fixed part, into the desk's secrets/, and one to a clean folder
+        (self.flat / "to-secrets").symlink_to(self.desk.root / "secrets")
+        (self.flat / "to-two").symlink_to(self.flat / "one" / "two")
+        found = policy._glob_including_hidden(str(self.flat / "**" / "key.txt"))
+        self.assertEqual(found, [str(self.flat / "to-secrets" / "key.txt")])
+        # at least what the one-level reading (`**` as `*`) finds, here through both links
+        self.assertEqual(sorted(policy._glob_including_hidden(str(self.flat / "**" / "y.md"))),
+                         [str(self.flat / "one" / "two" / "y.md"), str(self.flat / "to-two" / "y.md")])
+        # the links are matched, not gone down into: a folder below a linked folder is not searched through it
+        (self.flat / "one" / "two" / "three").mkdir()
+        (self.flat / "one" / "two" / "three" / "z.md").write_text("token\n", encoding="utf-8")
+        self.assertEqual(policy._glob_including_hidden(str(self.flat / "**" / "z.md")),
+                         [str(self.flat / "one" / "two" / "three" / "z.md")])
+        self.assertEqual(policy._glob_including_hidden(str(self.flat / "**" / "none")), [])
+        # through a command, also with the reader that refuses `/proc/*/environ`-like words switched off, so the
+        # refusal does not depend on it
+        commands = ("cat **/key.txt", "grep token **/key.txt", "wc -c **/key.txt")
+        with unittest.mock.patch.object(policy, "_proc_environ_read", return_value=False):
+            for command in commands:
+                self.assert_floor_for_all("run_command", {"CommandLine": command}, "protected path", cwd=self.flat)
+        for command in commands:  # with that reader on, still the floor (by whichever reason comes first)
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, cwd=self.flat)
+        with unittest.mock.patch.object(policy, "_proc_environ_read", return_value=False):
+            for role in self.ROLES:
+                with self.subTest(role=role):
+                    v = self.cmd("cat **/y.md", role=role, cwd=self.flat)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def test_a_glob_the_floor_cannot_match_as_the_shell_does_is_never_approved(self) -> None:
+        from hansa.auto_approve import policy
+
+        # fnmatch reads `[^x]` as `^` or `x` and does not know `[[:alpha:]]`; zsh's `***` follows links
+        for command in ("cat [^x]*", "ls [[:alpha:]]*", "grep token [[:lower:]]*", "wc -l n[^o]*", "cat ***",
+                        "ls -d [[=a=]]*", "hansa status [^x]", "cat \"a\"[^x]*"):
+            for role, want in (("coordinator", "review"), ("operator", "review"), ("scout", "deny"),
+                               ("reviewer", "deny")):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=self.flat)
+                    self.assertEqual(v.decision, want, v.reason)
+                    self.assertIn(policy.ODD_GLOB, v.reason)
+        # not even an allow_command_prefixes entry approves one
+        v = self.cmd("make [^x]*", cwd=self.flat, allow_command_prefixes=["make"])
+        self.assertEqual(v.decision, "review", v.reason)
+        self.assertEqual(self.cmd("make all", cwd=self.flat, allow_command_prefixes=["make"]).decision,
+                         "auto_approve")
+        # quoted or escaped, it is the program's own pattern; `[!x]` and plain classes are read as the shell does
+        two = self.flat / "one" / "two"
+        for command in ("grep '[^x]' y.md", "grep \"[[:alpha:]]\" y.md", "grep \\[^x] y.md", "cat [!x]*.md",
+                        "cat [x-z].md", "ls -d [y]*"):
+            for role in ("coordinator", "scout"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role, cwd=two)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        self.assertFalse(policy._odd_glob("grep '[^x]' f"))
+        self.assertTrue(policy._odd_glob("cat a/[^x]/b"))
 
 
 class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
@@ -8170,6 +8238,35 @@ class SubstitutionReadingTest(_ApprovalPolicyCase):
                 v = self.cmd(command)
                 self.assertEqual(v.decision, "deny", v.reason)
                 self.assertIn("lane repository or worktree", v.reason)
+
+    def test_the_lane_guard_also_reads_early_closing_text_loosely(self) -> None:
+        from hansa.auto_approve import policy
+
+        lane = self.desk.root / "worktrees" / "a"
+        lane.mkdir(parents=True)
+        lane_trees = [self.repo_dir, self.desk.root / "worktrees"]
+        # a shell ends the comment at the line break, so `touch` runs inside the substitution; split as the reader
+        # splits it, the `)` in the comment ends the substitution and the touch line is one quoted word
+        command = "echo $(true # ) '\ntouch worktrees/a/x\n#'\n)"
+        unsure: list = []
+        tokens = policy._shell_tokens(command, [], unsure)
+        self.assertEqual((unsure, [w for w, _ in tokens][2]), (["a comment"], "\ntouch worktrees/a/x\n#"))
+        self.assertTrue(policy._lane_shell_write(command, self.desk.root, lane_trees=lane_trees, homes=[Path.home()]))
+        for role in ("coordinator", "operator"):
+            with self.subTest(role=role):
+                v = self.cmd(command, role=role)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False), v.reason)
+                self.assertIn("lane repository or worktree", v.reason)
+        # the split reading alone does not see it: the loose reading is what refuses it
+        split_only = policy._shell_tokens
+        with unittest.mock.patch.object(policy, "_shell_tokens", lambda text, subs=None, unsure=None:
+                                        split_only(text, subs)):
+            self.assertFalse(policy._lane_shell_write(command, self.desk.root, lane_trees=lane_trees,
+                                                      homes=[Path.home()]))
+        # the same text naming no lane is not refused by the guard
+        elsewhere = command.replace("worktrees/a/x", "/tmp/elsewhere-x")
+        self.assertFalse(policy._lane_shell_write(elsewhere, self.desk.root, lane_trees=lane_trees,
+                                                  homes=[Path.home()]))
 
 
 class CoordinatorStartFloorTest(_ApprovalPolicyCase):
