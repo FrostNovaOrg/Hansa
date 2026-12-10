@@ -36,6 +36,7 @@ from typing import Any, Callable
 from .. import plugin
 from ..auto_approve.challenges import escape_hidden_chars, find_challenge, principal_args_view
 from ..auto_approve.evidence import REDACT_MAX_DEPTH, redact_secrets_text
+from ..coord_antigravity import read_hooks_file
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
 from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async, checked_coordinator_policy
@@ -1254,6 +1255,7 @@ def launch_tui(
     """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
     # the host's own policy check, made before any frontend opens: a refusal is a few lines on this terminal
     checked_coordinator_policy(desk)
+    read_hooks_file(desk)  # and a .agents/hooks.json the host could not merge its hook groups into
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     forced_pi = pref in ("pi", "pi-tui")

@@ -3013,6 +3013,8 @@ def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
     # start here, before the desk is prepared or the start recorded, so hansa up has no refused start to replay
     from .acp_host.runtime import checked_coordinator_policy
     checked_coordinator_policy(desk)
+    # and so does a .agents/hooks.json the host could not merge its hook groups into
+    coord_antigravity.read_hooks_file(desk)
     return opts
 
 

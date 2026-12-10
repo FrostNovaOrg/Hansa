@@ -107,9 +107,19 @@ Each start writes Hansa's own files in the desk's `.agents/` folder, and nothing
 
 - **Rules.** `.agents/rules/hansa-card-part1.md`, `hansa-card-part2.md` and so on hold the coordinator card. `hansa-project.md` imports `notes/PROJECT.md`. A start removes card parts beyond the current count. Other rule files, including your own, stay as they are.
 - **Hooks.** `.agents/hooks.json` gets two hook groups: `hansa-auto-approve` (the policy hook and steering) and `hansa-project-memory`. A start writes or replaces only these two groups. Every other group in the file stays as it was. The file may be reformatted.
+- **Memory.** With project memory on, a start also creates the `.agents/memory/` folder.
 - **Commands.** Each hook runs the checkout's `bin/hansa agy-hook ...`, which is a hidden command that agents are refused. `bin/hansa` finds its Python itself, so rebuilding the virtual environment does not leave the file stale. The file names no socket. Each `agy` finds its coordinator's socket in its own environment. With no socket or no answer, the policy hook denies the tool call.
-- **On exit.** When the coordinator exits, Hansa takes its two groups out of `hooks.json` again, so a plain `agy` session in the desk is not refused every tool call. This covers a normal quit, `/quit` and a start that fails after the files were written. Your groups stay. If nothing else is left in the file, Hansa removes it. While another coordinator (such as `hansa coordinator -p`) still runs on the desk, the groups stay until the last one exits. After a crash they stay until the next start writes them again.
-- **A file Hansa cannot read.** If `hooks.json` is not valid JSON or not a JSON object, the coordinator does not start. It also does not start if one of your groups is not an object of hook event lists. It prints the file's path and what is wrong, and writes nothing. Fix the file, or move it out of `.agents/`, then start again.
+- **Hook check at start.** Before any `agy` starts, Hansa runs the policy hook's command once. It runs with no socket and a sample tool call, and it must print a deny. If it prints nothing, allows the call, fails, or gives no answer within 30 seconds, the coordinator does not start. Typical causes are a missing Python, an import error, or a `bin/hansa` that is no longer executable. Hansa prints the command and what it did, and writes none of its files under `.agents/`. The check usually takes about a tenth of a second.
+- **On exit.** When the coordinator exits, Hansa takes its two groups out of `hooks.json` again, so a plain `agy` session in the desk is not refused every tool call. This covers a normal quit, `/quit` and a start that fails after the files were written. Your groups stay. If nothing else is left in the file, Hansa removes it. While another coordinator (such as `hansa coordinator -p`) still runs on the desk, the groups stay until the last one exits. After a crash they stay until the next start writes them again. They also stay when stopping the coordinator's, a helper's or the reviewing model's `agy` fails at exit, because that `agy` may still be running and needs its hooks. The next start writes them again.
+- **A file Hansa cannot read.** An empty `hooks.json`, or one holding only whitespace, counts as a file with no groups. The coordinator does not start if `hooks.json` is any of the following:
+  - a folder;
+  - not UTF-8 text;
+  - not valid JSON;
+  - not a JSON object;
+  - a file that gives a name twice in one object, such as a repeated group (a rewrite would keep only the last);
+  - a file where one of your groups is not an object of hook event lists.
+
+  `hansa coordinator` checks this before it records the start, and the TUI before any frontend opens. Hansa prints the file's path and what is wrong, and writes none of its files under `.agents/`. Fix the file, or move it out of `.agents/`, then start again.
 
 ### pi-tui queue, steering and live progress
 

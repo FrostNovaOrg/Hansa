@@ -446,6 +446,10 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON constant {name}")  # NaN / Infinity: not a settings file hansa wrote
 
 
+# close() steps that stop an agy process: when one of them fails, hansa's hook groups stay for it
+AGY_CLOSE_STEPS = ("coordinator driver", "helper broker", "classifier")
+
+
 def checked_coordinator_policy(desk: Desk) -> dict[str, Any]:
     """The desk's coordinator policy (antigravity-coordinator.json merged over the defaults); a missing file is
     the defaults. A file that is not valid JSON, not a JSON object, or holds a value the host or the command
@@ -1660,6 +1664,7 @@ class AntigravityCoordinatorHost:
             self.desk,
             enable_memory=bool(self.policy.get("memory", {}).get("enabled", True)),
             hook_timeout_sec=int(shim_timeout_sec) + 10,
+            hook_env=self.env,  # the policy hook is checked in the agents' environment (its socket left out)
         )
         self._hooks_user = str(prep.get("hooks_user") or "")
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
@@ -3462,8 +3467,14 @@ class AntigravityCoordinatorHost:
             except BaseException as exc:  # noqa: BLE001 - CancelledError included: finish closing first
                 self.close_errors.append(f"{name}: {type(exc).__name__}: {exc}")
         # after every agy of this host has stopped: hansa's hook groups out of .agents/hooks.json unless another
-        # running host still uses them (a normal quit, /quit, or a start that failed after the files were written)
-        if self._hooks_user:
+        # running host still uses them (a normal quit, /quit, or a start that failed after the files were written).
+        # When closing an agy failed (the coordinator's, a helper's or the reviewing model's), one may still run:
+        # the groups and this host's record stay (it counts as gone once this process ends), so it keeps its hooks;
+        # the next start rewrites them.
+        agy_left = [e for e in self.close_errors if e.split(":", 1)[0] in AGY_CLOSE_STEPS]
+        if self._hooks_user and agy_left:
+            self.close_errors.append("hook groups: kept in .agents/hooks.json, as an agy process may still run")
+        elif self._hooks_user:
             user, self._hooks_user = self._hooks_user, ""
             try:
                 release_antigravity_desk(self.desk, user)

@@ -610,6 +610,26 @@ class HooksFileError(SystemExit):
     """<desk>/.agents/hooks.json is there but not in the form hansa merges its groups into: the start stops."""
 
 
+class HookCheckError(SystemExit):
+    """The policy hook hansa writes did not deny a sample tool call when run with no socket: the start stops."""
+
+
+class _RepeatedName(ValueError):
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
+def _pairs_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """json's object_pairs_hook: an object, refusing a name given twice (a rewrite would keep only the last)."""
+    out: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in out:
+            raise _RepeatedName(name)
+        out[name] = value
+    return out
+
+
 def hook_launcher() -> str:
     """The command every hook in hooks.json starts: this checkout's bin/hansa, which finds its Python itself (the
     checkout's .venv or HANSA_PYTHON), so a rebuilt virtual environment leaves the file as it was."""
@@ -690,16 +710,26 @@ def render_hooks_json(
 
 
 def _hooks_problem(path: Path) -> tuple[dict[str, Any], str]:
-    """The groups of a hooks.json ({} when there is none) and '' , or {} and why hansa cannot merge into it: not
-    readable, not JSON, not a JSON object, or a group of someone else's that is not an object of event lists."""
+    """The groups of a hooks.json ({} when there is none, or when it is empty or only whitespace) and '', or {} and
+    why hansa cannot merge into it: a folder, unreadable, not UTF-8, not JSON, not a JSON object, a name given twice
+    in one object, or a group of someone else's that is not an object of event lists."""
+    if path.is_dir():
+        return {}, "it is a folder, not a file"
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}, ""
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError:
+        return {}, "it is not UTF-8 text"
+    except OSError as exc:
         return {}, f"it cannot be read ({type(exc).__name__})"
+    if not text.strip():
+        return {}, ""  # an empty file: no groups yet
     try:
-        data = json.loads(text, parse_constant=_reject_json_constant)
+        data = json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_pairs_once)
+    except _RepeatedName as exc:
+        return {}, (f"the name {json.dumps(exc.name, ensure_ascii=False)} is given more than once in one object "
+                    "(a repeated group or event), and a rewrite would keep only the last")
     except ValueError:
         return {}, "it is not valid JSON"
     if not isinstance(data, dict):
@@ -724,9 +754,55 @@ def read_hooks_file(desk: Desk) -> dict[str, Any]:
             f"  hansa writes only its own groups ({', '.join(HOOK_GROUPS)}) into this file and keeps every other "
             "group; each group must be a JSON object of hook event lists.",
             "  Fix the file, or move it out of .agents/ and add its groups back later; then start again. "
-            "Nothing was written.",
+            "hansa wrote none of its files under .agents/.",
         ]))
     return data
+
+
+# the sample tool call the start-time hook check sends; with no socket the policy hook must deny it
+HOOK_CHECK_REQUEST = {"conversationId": "hansa-hook-check", "toolCall": {"name": "run_command",
+                                                                         "args": {"CommandLine": "true"}}}
+HOOK_CHECK_TIMEOUT_SEC = 30.0
+
+
+def check_policy_hook(command: str, *, cwd: Path, env: dict[str, str] | None = None) -> None:
+    """Run the policy hook's command (as hooks.json holds it) once, as agy would through /bin/sh, with no socket and a
+    sample tool call; it must print a deny. A hook that exits silently, fails, hangs or allows (no usable Python, an
+    import error, a launcher that lost its exec bit) raises HookCheckError, whose message names the command and what
+    it did: a start with such a hook would leave every tool call to what agy does with a broken hook."""
+    import subprocess
+
+    run_env = without_session(dict(os.environ if env is None else env))
+    run_env.pop("HANSA_HOOK_RPC_SOCKET", None)
+    run_env.pop("HANSA_CLASSIFIER_BYPASS", None)  # the shim's own reason to deny; the check wants the no-socket one
+    what = ""
+    try:
+        r = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(HOOK_CHECK_REQUEST), capture_output=True,
+                           text=True, errors="replace", env=run_env, cwd=str(cwd), timeout=HOOK_CHECK_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        what = f"it gave no answer within {HOOK_CHECK_TIMEOUT_SEC:g} seconds"
+    except OSError as exc:
+        what = f"it could not be run ({type(exc).__name__}: {exc})"
+    else:
+        try:
+            answer = json.loads(r.stdout)
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict) and answer.get("decision") == "deny":
+            return
+        out = " ".join(r.stdout.split())[:200] or "nothing"
+        err = " ".join(r.stderr.split())[-300:]
+        what = f"it exited with status {r.returncode} and printed {out}" + (f" (stderr: {err})" if err else "")
+    raise HookCheckError("\n".join([
+        "hansa: the Antigravity coordinator did not start: its policy hook did not deny a sample tool call when "
+        "run with no socket, so it could not be trusted to stop a tool call either.",
+        f"  command: {command}",
+        f"  {what}.",
+        "  The command is this checkout's bin/hansa; it runs HANSA_PYTHON when set, else the checkout's "
+        ".venv/bin/python3, else python3 on PATH. Check that bin/hansa is executable and that this Python runs it "
+        "(bin/hansa agy-hook policy pre-tool-use < /dev/null must print a deny); then start again. "
+        "hansa wrote none of its files under .agents/.",
+    ]))
 
 
 def _merged_hooks(existing: dict[str, Any], ours: dict[str, Any]) -> dict[str, Any]:
@@ -830,15 +906,26 @@ def prepare_antigravity_desk(
     launcher: str | None = None,
     enable_memory: bool = True,
     hook_timeout_sec: int = 65,
+    hook_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Prepare <desk>/.agents/{rules,memory,hooks.json} for an Antigravity ACP coordinator run.
 
     Writes only hansa's own files and groups: its rule files (the card's parts, with parts beyond the current count
     removed, and hansa-project.md) and its hook groups (HOOK_GROUPS) merged into hooks.json beside the principal's.
-    A hooks.json hansa cannot merge into stops the start (HooksFileError) before anything is written. The host is
-    recorded as a user of the groups ("hooks_user"); release_antigravity_desk takes them out again as it exits."""
+    A hooks.json hansa cannot merge into stops the start (HooksFileError) before anything is written, and so does a
+    policy hook that does not deny a sample call with no socket (HookCheckError, check_policy_hook, run in hook_env:
+    the agents' environment). The host is recorded as a user of the groups ("hooks_user");
+    release_antigravity_desk takes them out again as it exits."""
     assert_not_cross_account_root(desk)
     read_hooks_file(desk)  # before anything is written
+    hooks_data = render_hooks_json(
+        desk_root=desk.root,
+        launcher=launcher,
+        enable_memory=enable_memory,
+        hook_timeout_sec=hook_timeout_sec,
+    )
+    check_policy_hook(hooks_data["hansa-auto-approve"]["PreToolUse"][0]["hooks"][0]["command"], cwd=desk.root,
+                      env=hook_env)
 
     agents_dir = desk.root / ".agents"
     rules_dir = agents_dir / "rules"
@@ -866,12 +953,6 @@ def prepare_antigravity_desk(
     if enable_memory:
         (agents_dir / "memory").mkdir(parents=True, exist_ok=True)
 
-    hooks_data = render_hooks_json(
-        desk_root=desk.root,
-        launcher=launcher,
-        enable_memory=enable_memory,
-        hook_timeout_sec=hook_timeout_sec,
-    )
     hooks_path = agents_dir / "hooks.json"
     from .run_processes import proc_start
 
