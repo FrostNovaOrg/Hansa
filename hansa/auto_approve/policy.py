@@ -107,7 +107,7 @@ import shlex
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 from .. import helper_bash
 from ..desk import answer_name
@@ -1895,11 +1895,76 @@ _PRINTENV_PROGRAMS = frozenset({"printenv", "gprintenv"})
 _ENV_PROGRAMS = frozenset({"env", "genv"})
 _ENV_VALUE_SHORT = "uCPa"  # env's short options that take a value (-u NAME, -C DIR, -P PATH, -a NAME)
 _ENV_VALUE_LONG = ("--unset", "--chdir", "--argv0")
-# Programs that run a command they are given: every word after one is read as a command that may run (their own
-# options and arguments are not told apart from it). find runs one only after -exec, -execdir, -ok or -okdir;
-# busybox runs the applet its first word names.
+# Programs that run a command they are given. Behind one, the program it runs counts, found after the wrapper's own
+# options and arguments (`_WRAPPER_OPTIONS`); where those cannot be read with certainty (an option not listed there,
+# or a wrapper with no entry: time, whose forms differ between the shell's keyword and the programs, and watch, which
+# hands its words to a shell as one text), every word after the wrapper is read as a command that may run. find runs
+# one only after -exec, -execdir, -ok or -okdir; busybox runs the applet its first word names.
 _COMMAND_WRAPPERS = frozenset({"sudo", "doas", "nice", "nohup", "timeout", "gtimeout", "stdbuf", "ionice", "setsid",
                                "time", "xargs", "env", "genv", "watch", "chroot", "flock", "caffeinate", "busybox"})
+
+
+class _WrapperOptions(NamedTuple):
+    """A wrapper's own options as getopt reads them, up to the first word that is not one: short option letters
+    that take no value, short letters that take one (the rest of the word, else the next word), short letters whose
+    value can only be attached (`-hHOST`, xargs' `-i{}`), long options without and with a value (`--name VALUE` or
+    `--name=VALUE`), and how many words the wrapper takes before the program (timeout's duration, chroot's folder,
+    flock's lock file)."""
+    flags: str = ""
+    valued: str = ""
+    attached: str = ""
+    long_flags: frozenset[str] = frozenset()
+    long_valued: frozenset[str] = frozenset()
+    operands: int = 0
+
+
+_HELP = frozenset({"--help", "--version"})
+_TIMEOUT_OPTIONS = _WrapperOptions(
+    flags="fpv", valued="ks", long_flags=_HELP | {"--foreground", "--preserve-status", "--verbose"},
+    long_valued=frozenset({"--kill-after", "--signal"}), operands=1)
+_ENV_OPTIONS = _WrapperOptions(
+    flags="0iv", valued="uCPaS",
+    long_flags=_HELP | {"--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal",
+                        "--default-signal", "--ignore-signal"},
+    long_valued=frozenset({"--unset", "--chdir", "--split-string", "--argv0"}))
+# `--host` is left out of sudo's: whether it takes the next word is not certain, so it reads every word
+_WRAPPER_OPTIONS: dict[str, _WrapperOptions] = {
+    "sudo": _WrapperOptions(
+        flags="AbBEeHiKklnNPSsVv", valued="aCcDgpRrTtUu", attached="h",
+        long_flags=_HELP | {"--askpass", "--background", "--bell", "--preserve-env", "--edit", "--set-home",
+                            "--login", "--remove-timestamp", "--reset-timestamp", "--list", "--non-interactive",
+                            "--preserve-groups", "--stdin", "--shell", "--validate", "--no-update"},
+        long_valued=frozenset({"--auth-type", "--close-from", "--chdir", "--group", "--prompt", "--chroot", "--role",
+                               "--type", "--command-timeout", "--other-user", "--user", "--login-class"})),
+    "doas": _WrapperOptions(flags="Lns", valued="aCu"),
+    "nice": _WrapperOptions(valued="n", long_flags=_HELP, long_valued=frozenset({"--adjustment"})),
+    "nohup": _WrapperOptions(long_flags=_HELP),
+    "timeout": _TIMEOUT_OPTIONS,
+    "gtimeout": _TIMEOUT_OPTIONS,
+    "stdbuf": _WrapperOptions(valued="ioe", long_flags=_HELP, long_valued=frozenset({"--input", "--output", "--error"})),
+    "ionice": _WrapperOptions(flags="t", valued="cnpPu", long_flags=_HELP | {"--ignore"},
+                              long_valued=frozenset({"--class", "--classdata", "--pid", "--pgid", "--uid"})),
+    "setsid": _WrapperOptions(flags="cfw", long_flags=_HELP | {"--ctty", "--fork", "--wait"}),
+    "chroot": _WrapperOptions(valued="ugG", long_flags=_HELP | {"--skip-chdir"},
+                              long_valued=frozenset({"--userspec", "--groups"}), operands=1),
+    "flock": _WrapperOptions(
+        flags="sexnoFu", valued="wE",
+        long_flags=_HELP | {"--shared", "--exclusive", "--unlock", "--nonblock", "--nb", "--close", "--no-fork",
+                            "--verbose"},
+        long_valued=frozenset({"--wait", "--timeout", "--conflict-exit-code"}), operands=1),
+    "caffeinate": _WrapperOptions(flags="dimsu", valued="tw"),
+    "busybox": _WrapperOptions(),
+    "xargs": _WrapperOptions(
+        flags="0oprtx", valued="adEILnPsJRS", attached="eil",
+        long_flags=_HELP | {"--null", "--no-run-if-empty", "--verbose", "--interactive", "--open-tty", "--exit",
+                            "--show-limits", "--eof", "--replace", "--max-lines"},
+        long_valued=frozenset({"--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+                               "--process-slot-var"})),
+    "env": _ENV_OPTIONS,
+    "genv": _ENV_OPTIONS,
+}
+# Wrappers that take NAME=value assignments between their options and the program
+_ASSIGNING_WRAPPERS = frozenset({"sudo", "env", "genv"})
 _FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 # npm's run command and its aliases: `npm run env` runs npm's own env script, which prints the environment
 _NPM_RUN = frozenset({"run", "run-script", "rum", "urn"})
@@ -1911,16 +1976,21 @@ _PS_VALUE_LONG = frozenset({"--format", "--sort", "--pid", "--ppid", "--sid", "-
 # Shell builtins that print the environment; a builtin runs only as a command's own word, never behind a program
 # (sudo or env cannot run one), so they are read only where the shell runs a command (`_command_word_at`).
 _PRINTING_BUILTINS = frozenset({"set", "export", "declare", "typeset"})
-# Shell keywords a command word can follow
+# Shell keywords a command word can follow; `function NAME` comes before a function's body as well
 _COMMAND_KEYWORDS = frozenset({"!", "{", "if", "then", "else", "elif", "while", "until", "do", "coproc"})
 # Builtins that run the word after them, after their own options: command (not with -v or -V, which only look a name
-# up), builtin, exec (`exec -a NAME`) and time. eval runs its words as a script (`_segment_prints`).
+# up), builtin, exec (`exec -a NAME`) and time. eval runs its words as a script, and trap its action
+# (`_segment_prints`).
 _RUNNING_BUILTINS = frozenset({"command", "builtin", "exec", "time"})
 _SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"})
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=.*", re.DOTALL)
 # A redirection operator as `_shell_tokens` gives it (a descriptor number before it dropped): the word after it is
 # the redirection's target, not a command, and the command goes on after that word.
 _REDIRECT_OP_RE = re.compile(r"<<<|<<|<>|<&|>&|>>|>\||&>>|&>|<|>")
+# The shell's operators, longest first: a run of operator characters is split into them from the left, as the shell
+# reads it (`true;>x` is `;` then `>`, `a&&>x` is `&&` then `>`).
+_SHELL_OPERATORS = ("&>>", "<<<", ";;&", "&&", "||", ";;", ";&", "|&", "<<", "<>", "<&", ">&", ">>", ">|", "&>",
+                    ";", "|", "&", "(", ")", "<", ">")
 
 
 def _env_runs(args: list[str]) -> tuple[bool, list[str]]:
@@ -2009,11 +2079,14 @@ def _builtin_prints(name: str, args: list[str]) -> bool:
 
 def _command_word_at(words: list[str]) -> tuple[int, bool]:
     """(the index of the word the shell runs as the command of one command's words, -1 when it runs none; whether
-    `time` came before it). NAME=value assignments, shell keywords and the builtins that run the next word
-    (`_RUNNING_BUILTINS`, with their own options) come before it; `command -v NAME` only looks NAME up."""
+    `time` came before it). NAME=value assignments, shell keywords, `function NAME` and the builtins that run the
+    next word (`_RUNNING_BUILTINS`, with their own options) come before it; `command -v NAME` only looks NAME up."""
     k, owner, timed = 0, "", False
     while k < len(words):
         w = words[k]
+        if w == "function" and not owner:
+            k += 2  # `function NAME { ...`: the body's first command follows the name (and `{`)
+            continue
         if owner and w == "--":
             owner, k = "", k + 1
             continue
@@ -2052,6 +2125,94 @@ def _shell_script(args: list[str]) -> str | None:
     return args[j] if runs and j < len(args) else None
 
 
+def _wrapper_program_at(prog: str, args: list[str]) -> tuple[int | None, list[str]]:
+    """(the index in `args` of the program a wrapper (`_COMMAND_WRAPPERS`) runs, -1 when it runs none, None when its
+    options cannot be read with certainty (`_WRAPPER_OPTIONS`); the command text it runs as a script: flock's
+    `-c TEXT` after its lock file). Options end at `--` or at the first word that is not one, as getopt reads a
+    wrapper's options; nice also takes its old `-N` form, and sudo and env NAME=value assignments after them."""
+    spec = _WRAPPER_OPTIONS.get(prog)
+    if spec is None:
+        return None, []
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            i += 1
+            break
+        if prog == "nice" and re.fullmatch(r"--?\d+", w):
+            i += 1
+            continue
+        if w.startswith("--"):
+            name, eq, _ = w.partition("=")
+            if name in spec.long_valued:
+                i += 1 if eq else 2
+            elif name in spec.long_flags:
+                i += 1
+            else:
+                return None, []
+            continue
+        if w.startswith("-") and len(w) > 1:
+            step = 1
+            for pos, ch in enumerate(w[1:]):
+                if ch in spec.valued:
+                    step = 2 if pos == len(w) - 2 else 1  # the value is the next word, or the rest of this one
+                    break
+                if ch in spec.attached:
+                    break  # its value, if any, is the rest of this word
+                if ch not in spec.flags:
+                    return None, []
+            i += step
+            continue
+        if prog in ("env", "genv") and w == "-":
+            i += 1
+            continue
+        break
+    if prog in _ASSIGNING_WRAPPERS:
+        while i < len(args) and _ASSIGNMENT_RE.fullmatch(args[i]):
+            i += 1
+    i += spec.operands
+    if prog == "flock" and i < len(args) and args[i] in ("-c", "--command"):
+        return -1, args[i + 1:i + 2]
+    return (i if i < len(args) else -1), []
+
+
+def _run_positions(words: list[str], k: int) -> tuple[list[int], list[str]]:
+    """(the indexes of the words of one command that run as programs, starting from its command word `k`; the
+    command texts its wrappers run as scripts). Behind a wrapper, the program it runs (`_wrapper_program_at`), and
+    so on through wrappers in a row; every word after a wrapper whose options cannot be read with certainty, after
+    find's first -exec (-execdir, -ok, -okdir), and after the shell's `time`."""
+    positions: list[int] = []
+    scripts: list[str] = []
+    p = k
+    while 0 <= p < len(words):
+        positions.append(p)
+        prog, args = os.path.basename(words[p]).lower(), words[p + 1:]
+        if prog in _COMMAND_WRAPPERS:
+            at, texts = _wrapper_program_at(prog, args)
+            scripts.extend(texts)
+            if at is None:
+                positions.extend(range(p + 1, len(words)))
+                break
+            p = p + 1 + at if at >= 0 else -1
+            continue
+        if prog == "find":
+            runs = next((j for j in range(p + 1, len(words)) if words[j].lower() in _FIND_RUNS), None)
+            if runs is not None:
+                positions.extend(range(runs + 1, len(words)))
+        break
+    return positions, scripts
+
+
+def _trap_action(args: list[str]) -> str | None:
+    """The command text `trap` runs with these arguments: its first word after its options (`trap 'cmd' EXIT`)."""
+    j = 0
+    while j < len(args) and args[j].startswith("-") and len(args[j]) > 1:
+        j += 1
+        if args[j - 1] == "--":
+            break
+    return args[j] if j < len(args) else None
+
+
 def _npm_runs_env(args: list[str]) -> bool:
     """Whether npm with these arguments runs its own `env` script (`npm run env`), which prints the environment."""
     for j, w in enumerate(args):
@@ -2061,15 +2222,18 @@ def _npm_runs_env(args: list[str]) -> bool:
     return False
 
 
-def _segment_prints(words: list[str], *, loose: bool = False) -> tuple[bool, list[str]]:
+def _segment_prints(
+    words: list[str], *, loose: bool = False, here_strings: Iterable[str] = (),
+) -> tuple[bool, list[str]]:
     """(whether one command's words print the environment, the command texts it runs as scripts: a shell's `-c`
-    script, eval's words, `env -S` text).
+    script, the command's here-strings when a shell program reads them (`bash <<< TEXT`), eval's words, trap's
+    action, `env -S` text and flock's `-c` text).
 
     printenv, and ps with its environment option, count at any word (with each `=` also read as a word break for
-    printenv, as for a push). env, a shell's script and `npm run env` count only where a command runs: the command
-    word (`_command_word_at`) and, after a command-running wrapper (`_COMMAND_WRAPPERS`, `time`, find's -exec),
-    every word after it. A printing builtin counts as the command word. `loose`: the words of a text the shell
-    cannot split, where every word counts as a command word (fail closed)."""
+    printenv, as for a push). env, a shell program and `npm run env` count only where a command runs: the command
+    word (`_command_word_at`) and, behind a command-running wrapper, the program it runs (`_run_positions`). A
+    printing builtin counts as the command word. `loose`: the words of a text the shell cannot split, where every
+    word counts as a command word (fail closed)."""
     variants = [words]
     if any("=" in w for w in words):
         variants.append([part for w in words for part in w.split("=") if part])
@@ -2090,14 +2254,15 @@ def _segment_prints(words: list[str], *, loose: bool = False) -> tuple[bool, lis
             return True, []
         if name == "eval":
             scripts.append(" ".join(words[k + 1:]))
-        prog = os.path.basename(words[k]).lower()
-        positions = (k,)
-        if timed or prog in _COMMAND_WRAPPERS:
+        elif name == "trap":
+            action = _trap_action(words[k + 1:])
+            if action is not None:
+                scripts.append(action)
+        if timed:
             positions = range(k, len(words))
-        elif prog == "find":
-            runs = next((j for j in range(k + 1, len(words)) if words[j].lower() in _FIND_RUNS), None)
-            if runs is not None:
-                positions = (k, *range(runs + 1, len(words)))
+        else:
+            positions, texts = _run_positions(words, k)
+            scripts.extend(texts)
     for i in positions:
         prog, args = os.path.basename(words[i]).lower(), words[i + 1:]
         if prog in _ENV_PROGRAMS:
@@ -2109,33 +2274,52 @@ def _segment_prints(words: list[str], *, loose: bool = False) -> tuple[bool, lis
             script = _shell_script(args)
             if script is not None:
                 scripts.append(script)
+            scripts.extend(here_strings)  # a shell reads a here-string fed to it as a script
         elif prog == "npm" and _npm_runs_env(args):
             return True, []
     return False, scripts
 
 
-def _run_segments(text: str, tokens: list[tuple[str, bool]] | None) -> tuple[list[list[str]], list[str]]:
-    """(the words of each command of one shell text, the targets of its redirections). A redirection's target is
-    not a command (`echo x > env`) and the command goes on after it; any other operator (`;`, `|`, `&&`, `(`,
-    a process substitution's `<(`) starts a new command. A text the shell cannot split is one command of loosely
-    split words."""
+def _split_operators(run: str) -> list[str]:
+    """One run of operator characters as `_shell_tokens` gives it, split into the shell's operators from the left,
+    longest first (`_SHELL_OPERATORS`): `;>` is a separator and a redirection, `<(` a redirection sign and `(`."""
+    out: list[str] = []
+    i = 0
+    while i < len(run):
+        op = next((o for o in _SHELL_OPERATORS if run.startswith(o, i)), run[i])
+        out.append(op)
+        i += len(op)
+    return out
+
+
+def _run_segments(
+    text: str, tokens: list[tuple[str, bool]] | None,
+) -> tuple[list[tuple[list[str], list[str]]], list[str]]:
+    """(each command of one shell text: its words and its here-strings' texts; the targets of its redirections).
+    A redirection's target is not a command (`echo x > env`) and the command goes on after it; any other operator
+    (`;`, `|`, `&&`, `(`, a process substitution's `<(`) starts a new command. Operators written together are told
+    apart first (`_split_operators`), so `true;>x env` is a new command whose first word is a redirection target.
+    A text the shell cannot split is one command of loosely split words."""
     if tokens is None:
-        return [_fallback_words(text)], []
-    segments: list[list[str]] = [[]]
+        return [(_fallback_words(text), [])], []
+    segments: list[tuple[list[str], list[str]]] = [([], [])]
     targets: list[str] = []
-    target_next = False
+    target_op = ""
     for word, is_op in tokens:
         if is_op:
-            target_next = bool(_REDIRECT_OP_RE.fullmatch(word))
-            if not target_next:
-                segments.append([])
+            for op in _split_operators(word):
+                target_op = op if _REDIRECT_OP_RE.fullmatch(op) else ""
+                if not target_op:
+                    segments.append(([], []))
             continue
-        if target_next:
+        if target_op:
             targets.append(word)
-            target_next = False
+            if target_op == "<<<":
+                segments[-1][1].append(word)
+            target_op = ""
             continue
-        segments[-1].append(word)
-    return [seg for seg in segments if seg], targets
+        segments[-1][0].append(word)
+    return [seg for seg in segments if seg[0]], targets
 
 
 def _backtick_bodies(text: str) -> list[str]:
@@ -2203,8 +2387,9 @@ def _env_print_refusal(command: str, cwd: Path) -> str:
 
     Each command of a chain, pipe or list is read on its own words, quotes and backslashes removed
     (`_segment_prints`), and so is the text the shell runs inside it: the body of a command substitution (`$(...)`,
-    also in double quotes, and backticks outside single quotes), a shell's `-c` script, eval's words and `env -S`
-    text. Other quoted text is data, never read as commands (`hansa add "...env..."`). A plain hansa command's words
+    also in double quotes, and backticks outside single quotes), a shell's `-c` script, a here-string fed to a shell
+    program (`bash <<< TEXT`), eval's words, trap's action, `env -S` text and flock's `-c` text. Other quoted text
+    (a here-string fed to any other program included) is data, never read as commands (`hansa add "...env..."`). A plain hansa command's words
     are hansa's own, and a plain reading command's are patterns and file names (`grep printenv notes/`): those are
     not programs, though a path to /proc/<pid>/environ still counts. Text nested deeper than `_COMMAND_NESTING`
     levels is refused (`NESTING_REASON`)."""
@@ -2227,11 +2412,11 @@ def _env_print_refusal(command: str, cwd: Path) -> str:
                 deeper.extend(_backtick_bodies(text))
                 segments, targets = _run_segments(text, tokens)
                 all_words.extend(targets)
-                for seg in segments:
+                for seg, here_strings in segments:
                     all_words.extend(seg)
                     if reads_only:
                         continue
-                    prints, scripts = _segment_prints(seg, loose=tokens is None)
+                    prints, scripts = _segment_prints(seg, loose=tokens is None, here_strings=here_strings)
                     if prints:
                         return ENV_PRINT_REASON
                     deeper.extend(scripts)

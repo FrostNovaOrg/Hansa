@@ -6474,6 +6474,13 @@ class EnvironmentPrintFloorTest(_ApprovalPolicyCase):
             "hansa add lane-a 'env\nthis line ends with env'",
             "echo done > env", "command -v env", "echo 'use `env` to see it'",
         )
+        self.assert_judged_as_before(commands)
+
+    def assert_judged_as_before(self, commands) -> None:
+        """Each command gets the verdict it gets with the environment check switched off, for a coordinator and a
+        helper."""
+        from hansa.auto_approve import policy
+
         for command in commands:
             for role in ("coordinator", "operator"):
                 with self.subTest(command=command, role=role):
@@ -6483,6 +6490,76 @@ class EnvironmentPrintFloorTest(_ApprovalPolicyCase):
                     self.assertNotIn("prints the environment", v.reason)
                     self.assertEqual((v.decision, v.reason, v.challengeable),
                                      (before.decision, before.reason, before.challengeable))
+
+    def assert_floor_refuses(self, *commands: str) -> None:
+        """The environment reading refuses each command, and the whole floor denies it without a challenge (some,
+        such as sudo, are refused by an earlier rule as well)."""
+        from hansa.auto_approve import policy
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(policy._env_print_refusal(command, self.desk.root), policy.ENV_PRINT_REASON)
+                v = self.cmd(command)
+                self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_a_here_string_fed_to_a_shell_program_is_read_as_a_script(self) -> None:
+        for command in ("bash <<< env", "sh <<< 'printenv'", "zsh <<< 'export -p'", "bash<<<env",
+                        "true; dash <<< \"set\"", "/bin/sh <<< 'true; env'"):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+
+    def test_a_here_string_fed_to_another_program_and_a_redirection_target_are_data(self) -> None:
+        self.assert_judged_as_before(("cat <<< env", "grep -c x <<< 'export -p'", "echo done > env",
+                                      "wc -l < env", "make <<< env"))
+
+    def test_a_separator_written_against_a_redirection_starts_a_new_command(self) -> None:
+        for command in ("true;>x env", "a&&>x env", "(>x env)", "x|<y env", "a||>x env", "true;>>x env"):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+
+    def test_traps_action_is_read_as_a_script(self) -> None:
+        for command in ("trap 'env' EXIT", "trap -- 'printenv' INT", "trap 'cleanup; export -p' EXIT"):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+        self.assert_judged_as_before(("trap - EXIT", "trap 'rm -f notes/tmp' EXIT", "trap -p"))
+
+    def test_a_function_declared_with_the_keyword_has_its_body_read(self) -> None:
+        for command in ("function f { env; }; f", "function f { true; export -p; }", "function f() { env; }"):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+        self.assert_judged_as_before(("function env { make; }",))
+
+    def test_behind_a_wrapper_only_the_program_it_runs_counts(self) -> None:
+        self.assert_judged_as_before((
+            "xargs grep env", "timeout 60 pytest -k env", "nice -n 5 make env", "xargs -0 -n 1 grep -l env",
+            "timeout -s KILL 5 make env", "nice make env", "nohup make env > out.txt", "env FOO=1 pytest -k env",
+            "stdbuf -oL grep env", "setsid make env",
+        ))
+
+    def test_a_wrapper_whose_options_are_not_certain_reads_every_word(self) -> None:
+        from hansa.auto_approve import policy
+
+        for command in ("xargs --unknown-option grep env", "nice -Q make env", "timeout --whatever 5 make env",
+                        "watch make env", "time make env"):
+            with self.subTest(command=command):
+                self.assertEqual(policy._env_print_refusal(command, self.desk.root), policy.ENV_PRINT_REASON)
+
+    def test_a_wrapper_running_env_is_still_refused(self) -> None:
+        self.assert_floor_refuses(
+            "xargs env", "timeout 3 env", "nice -n 5 env", "sudo -u x env", "xargs -I{} env", "nice --10 env",
+            "timeout --signal=KILL 3 env", "sudo FOO=1 env", "sudo -u x bash <<< env", "env -i FOO=1 env",
+            "nohup nice -n 5 env",
+        )
+
+    def test_each_wrapper_running_env_is_refused(self) -> None:
+        self.assert_floor_refuses(
+            "doas -u root env", "stdbuf -oL env", "ionice -c 3 env", "setsid -f env", "chroot / env",
+            "flock notes/lock env", "flock -n notes/lock -c env", "caffeinate -i env", "busybox env",
+        )
 
 
 class UntrustedReleaseQuotedWordsTest(_ApprovalPolicyCase):
