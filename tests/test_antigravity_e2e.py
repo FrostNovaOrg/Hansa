@@ -918,7 +918,7 @@ for line in sys.stdin:
 
     def test_antigravity_up_plugin_status_and_explain_integration(self) -> None:
         """P0-7: Antigravity coordinator records start for hansa up, avoids false mod warnings & Claude thresholds."""
-        from hansa import plugin, up, views
+        from hansa import coord_antigravity, plugin, up, views
 
         self._configure_ag_coordinator()
         plan = cli.coordinator_desk(self.desk, os.getuid(), talk=True)
@@ -945,6 +945,10 @@ for line in sys.stdin:
 
         rec = up.read_coordinator(self.desk)
         self.assertEqual(rec.get("coordinator_kind"), "antigravity")
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {
+            **rec["session"], "updated_at": time.time(),
+            "context_limits": coord_antigravity.DEFAULT_POLICY["context"],
+        })
         rplan = up.restart_plan(self.desk, rec)
         self.assertIn("--plain", rplan["cmd"])
         self.assertIn("--clear-daily", rplan["cmd"])

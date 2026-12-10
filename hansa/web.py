@@ -276,16 +276,18 @@ def _save_settings(desk: Desk, body: dict) -> dict:
         problems = desk.save_settings(new, by="page", rev=rev, dry=True)
         if not problems:
             problems = alert_push.save(desk, new, writes, removes)
+        if not problems:
+            saved = desk.settings()
     if problems:
         return _settings_problems(problems)
-    for name in desk.settings()["lanes"]:
+    for name in saved["lanes"]:
         brief = desk.lanes_dir / name / "brief.md"
         brief.parent.mkdir(parents=True, exist_ok=True)
         brief.touch(exist_ok=True)
     warnings = lane_warnings(new)
     # A minutes box of the coordinator alert emptied on the page leaves its key out: say which default applies now
     emptied = _emptied_minutes(on_disk, new)
-    reach = _coordinator_reach(desk, on_disk)
+    reach = _coordinator_reach(desk, on_disk, saved)
     return {"ok": True, "problems": [], **({"lane_warnings": warnings} if warnings else {}),
             **({"coordinator_alert_defaults": emptied} if emptied else {}),
             **({"coordinator_reach": reach} if reach else {})}
@@ -320,31 +322,43 @@ def _antigravity_status(desk: Desk) -> dict:
     }}
 
 
-def _coordinator_reach(desk: Desk, before: dict) -> dict:
+def _coordinator_reach(desk: Desk, before: dict, s: dict) -> dict:
     """For the page's note after a save that changed the coordinator's or the helpers' settings, its provider's or the
-    working threshold: when they reach the
-    desk's coordinator session (plugin.reach: session, model, effort), whether the page's coordinator model (its
-    provider's when left blank) moved with this save (moved), and whether the helper definitions hold the helpers'
-    new values (cli.helpers_state: helpers, why). {} when no such setting changed; never raises (the save is made)."""
-    from . import plugin
+    compaction thresholds. For Antigravity the page uses the session kind and whether the running host's provider
+    entry changed model or effort. For Claude Code it uses plugin.reach and the state of the helper definitions."""
+    from . import notify, plugin
     from .cli import helpers_state
     try:
-        s = desk.settings()
-        keys = ("coordinator", "helpers_model", "helpers_effort", "providers")
+        changed_providers = s.get("providers") != before.get("providers")
+        changed_settings = changed_providers or any(s.get(k) != before.get(k)
+                                                    for k in ("coordinator", "helpers_model", "helpers_effort"))
+        changed_limits = s.get("coordinator_compact") != before.get("coordinator_compact")
+        if not changed_limits and not changed_settings:
+            return {}
         st = plugin.status(desk)
-        if not st and _antigravity_coordinator(s):
-            st = {"kind": "antigravity"}
-        ag = (st or {}).get("kind") == "antigravity"
-        changed_limits = (s.get("coordinator_compact") != before.get("coordinator_compact") if ag else
-                          compact_settings(s)["working_at"] != compact_settings(before)["working_at"])
-        if not changed_limits and all(s.get(k) == before.get(k) for k in keys):
+        live = notify.live_antigravity_status(desk) if changed_providers else None
+        recorded_ag = (st or {}).get("kind") == "antigravity"
+        if live or recorded_ag or _antigravity_coordinator(s) or _antigravity_coordinator(before):
+            reach = {"session": "antigravity"}
+            provider = (live or {}).get("provider")
+            if not provider and recorded_ag and st.get("running"):
+                provider = st.get("provider")
+            if isinstance(provider, str):
+                old_entry, entry = before["providers"].get(provider), s["providers"].get(provider)
+                if isinstance(old_entry, dict) and isinstance(entry, dict) and any(
+                    (old_entry.get(key) or "") != (entry.get(key) or "") for key in ("model", "effort")
+                ):
+                    reach["provider_model_effort_changed"] = True
+            return reach
+        if not changed_settings and compact_settings(s)["working_at"] == compact_settings(before)["working_at"]:
             return {}
         r = plugin.reach(s, st)
-        was = plugin.reach(before, None)
+        was = plugin.page_coordinator(before)
+        moved = (r["provider"], r["page_model"]) != (was["provider"], was["model"])
         h = helpers_state(desk, s)
         return {"session": r["session"], "model": r["model"], "effort": r["effort"],
                 "model_why": r.get("model_why", ""),
-                "moved": (r["provider"], r["page_model"]) != (was["provider"], was["page_model"]),
+                "moved": moved,
                 "helpers": h["state"], "why": h["why"]}
     except Exception:  # noqa: BLE001 - the page says what is true in every case
         return {}

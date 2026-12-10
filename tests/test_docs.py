@@ -299,10 +299,11 @@ class DocsTest(unittest.TestCase):
     def test_coordinator_guide_covers_live_web_settings_and_resume(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         sync = guide.split("### Live web settings sync", 1)[1].split("\n### ", 1)[0]
-        for term in ("same provider", "when idle", "next turn", "`/model`", "`/effort`", "changes again",
-                     "Switching providers", "clearing effort", "next coordinator start", "`workers_may_not_read`",
-                     "immediately", "flush its approval caches", "`desk_name`", "TUI header", "`coordinator_compact`",
-                     "re-evaluate the idle timer"):
+        for term in ("same provider", "between turns", "`/model`", "`/effort`", "immediately",
+                     "Switching providers", "Clearing effort", "provider's effort", "legacy model suffix",
+                     "model stays the same", "next coordinator start", "effort `agy` reports", "sends no update",
+                     "manual `/effort` choice", "`workers_may_not_read`", "flush its approval caches", "`desk_name`",
+                     "TUI header"):
             with self.subTest(term=term):
                 self.assertIn(term, sync)
         resume = guide.split("### Resume at startup", 1)[1].split("\n### ", 1)[0]
@@ -310,6 +311,16 @@ class DocsTest(unittest.TestCase):
                      "override", "`/resume`", "target session's own model and effort", "logs a notice"):
             with self.subTest(term=term):
                 self.assertIn(term, resume)
+
+    def test_coordinator_guide_describes_running_and_next_start_compaction_limits(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        sync = guide.split("### Live web settings sync", 1)[1].split("\n### ", 1)[0]
+        compaction = next(line for line in sync.splitlines() if line.startswith("- **Compaction.**"))
+        for term in ("`coordinator_compact`", "re-evaluate the idle timer", "loaded at startup", "`hansa status`",
+                     "current snapshot for that process", "limits are unknown", "next start selects Antigravity",
+                     "policy problem", "refuses to start"):
+            with self.subTest(term=term):
+                self.assertIn(term, compaction)
 
     def test_coordinator_guide_scopes_steer_and_queue_to_pi_tui_and_states_tab_expansion(self):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
@@ -420,6 +431,16 @@ class DocsTest(unittest.TestCase):
         for term in ("Tier0Verdict.challengeable", "hard floor", "_principal_grant_approval"):
             with self.subTest(term=term):
                 self.assertIn(term, mapped)
+
+    def test_coordinator_guide_describes_the_daily_review_budget(self):
+        guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
+        budget = next((line for line in guide.splitlines() if line.startswith("- **Daily review budget")), "")
+        for term in ("`auto_approve.max_usd_per_day`", "`0` means no limit", "`auto_approve.enabled` to `false`", "`agy_acp`",
+                     "not in Hansa's cost totals", "estimated stop threshold", "may cross it", "survives a restart",
+                     "`.hansa/auto-review-spend.json`", "`0600`", "local date", "new local day starts from 0",
+                     "cautious estimate", "without a verdict", "malformed", "names the file"):
+            with self.subTest(term=term):
+                self.assertIn(term, budget)
 
     def test_workers_sandbox_help_explains_the_session_checklist_on_2_1_329(self):
         from hansa.cli import topic_text

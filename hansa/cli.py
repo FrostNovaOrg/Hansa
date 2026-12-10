@@ -122,13 +122,14 @@ BUILTIN_HELPERS = ("general-purpose", "Explore", "Plan", "claude", "statusline-s
 # Claude Code session's shell (its Bash tool, a helper's, the ! prefix): refused there (hidden_refusal). The session's
 # own hooks (HOOK_COMMANDS) run with its variables too, and so are not told apart from its Bash tool by them: the
 # session's allow rules (permissions) leave those to the principal's question
-HIDDEN_COMMANDS = {"coordinator-cleared": "the coordinator's session's hook after a /clear",
+HIDDEN_COMMANDS = {"agy-hook": "the Antigravity coordinator's agy hooks (.agents/hooks.json)",
+                   "coordinator-cleared": "the coordinator's session's hook after a /clear",
                    "coordinator-turn": "the coordinator's session's hooks as a turn ends",
                    "coordinator-desk": "hansa coordinator as root, for the desk's own account",
                    "notify-follow": "hansa notify on, hansa coordinator and hansa up, which start a follower",
                    "notify-feed": "a follower",
                    "notify-launch": "hansa up"}
-HOOK_COMMANDS = ("coordinator-cleared", "coordinator-turn")
+HOOK_COMMANDS = ("agy-hook", "coordinator-cleared", "coordinator-turn")
 
 
 def hidden_refusal(cmd: str) -> str:
@@ -3010,8 +3011,11 @@ def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
         )
     # the principal's policy file, read by the host's own checked loader: a file the host would refuse ends the
     # start here, before the desk is prepared or the start recorded, so hansa up has no refused start to replay
-    from .acp_host.runtime import checked_coordinator_policy
-    checked_coordinator_policy(desk)
+    from .acp_host.runtime import check_start_hooks, checked_coordinator_policy
+    policy = checked_coordinator_policy(desk)
+    # and so do a .agents/hooks.json the host could not merge its hook groups into and a policy hook that does not
+    # deny a sample call (check_start_hooks): refused here, before anything is recorded or a frontend opens
+    check_start_hooks(desk, policy)
     return opts
 
 
@@ -3316,6 +3320,14 @@ def _record_roots_mod(theirs: str, desk: Desk, rec: dict) -> str:
     except (Exception, SystemExit) as e:  # noqa: BLE001 - SystemExit: no runuser
         said = f"{type(e).__name__}: {e}"
     return plugin.unrecorded_text("the desk", said) if said else ""
+
+
+def cmd_agy_hook(a):
+    """hansa agy-hook KIND EVENT: one of the Antigravity coordinator's hooks (.agents/hooks.json). bin/hansa runs it
+    before the CLI is imported (hansa/__main__.py); this is the same step reached through the CLI."""
+    from .acp_host.hook_shim import launch
+
+    launch(a.words)
 
 
 def cmd_coordinator_cleared(a):
@@ -5439,6 +5451,9 @@ def main(argv=None):
     p.add_argument("words", nargs="*", metavar="COMMAND | TOPIC | card | topics", help="a command, such as verify: "
                    "its help, as hansa verify --help prints it (lane add: that subcommand's); a topic, such as "
                    "effort: its section of docs/; card: the whole card; topics: the topics, one line each")
+    p = sub.add_parser("agy-hook")  # hidden: an Antigravity hook in .agents/hooks.json (hansa/__main__.py runs it first)
+    p.set_defaults(fn=cmd_agy_hook)
+    p.add_argument("words", nargs="*")
     p = sub.add_parser("coordinator-cleared")  # hidden: the coordinator's hook after a /clear, as the desk's owner
     p.set_defaults(fn=cmd_coordinator_cleared)
     p = sub.add_parser("coordinator-turn")  # hidden: the coordinator's Stop and StopFailure hook (turn_hooks)
@@ -5502,10 +5517,10 @@ def main(argv=None):
         raise SystemExit(refused)
     # a follower runs as the coordinator's account, and reads the desk through the account's hansa itself
     # coordinator-turn: root keeps only what the record needs of the hook's input before the account's hansa sees it
-    if a.cmd not in ("coordinator", "coordinator-turn", "init", "notify", "notify-follow", "up", "desks", "menu",
-                     "doctor", "example"):
+    if a.cmd not in ("coordinator", "coordinator-turn", "agy-hook", "init", "notify", "notify-follow", "up", "desks",
+                     "menu", "doctor", "example"):
         _as_desk_account(a, argv)
-    if a.cmd not in ("init", "desks", "menu", "doctor", "example", "coordinator-turn") and notify.session_here():  # run in the coordinator's session: hansa cost counts it by its id
+    if a.cmd not in ("init", "desks", "menu", "doctor", "example", "coordinator-turn", "agy-hook") and notify.session_here():  # run in the coordinator's session: hansa cost counts it by its id
         try:
             cost.note_session(Desk.find(a.desk))
         except SystemExit:  # no desk: the command says so itself

@@ -212,8 +212,9 @@ def confirm_memory_checkpoint(conversation_id: str, env: dict[str, str] | None =
         return False
 
 
-def main() -> int:
-    event = sys.argv[1] if len(sys.argv) > 1 else "pre-tool-use"
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    event = args[0] if args else "pre-tool-use"
     try:
         raw = sys.stdin.read().strip()
         payload = json.loads(raw) if raw else {}
@@ -229,6 +230,24 @@ def main() -> int:
     else:
         result = {}
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def launch(argv: list[str]) -> int:
+    """`hansa agy-hook KIND EVENT`, the commands in <desk>/.agents/hooks.json (coord_antigravity.render_hooks_json),
+    which hansa/__main__.py runs before the CLI's imports: `policy pre-tool-use|pre-invocation` here, and
+    `memory session-start|post-tool-use|stop` in hansa.project_memory.agy_hook, imported only for those (its Stop
+    hook sends the checkpoint notice, confirm_memory_checkpoint). What each hook does is as before: with no socket
+    or no answer, pre-tool-use denies. Any other KIND answers `{}`."""
+    kind, rest = (argv[0], argv[1:]) if argv else ("", [])
+    if kind == "policy":
+        return main(rest)
+    if kind == "memory":
+        from hansa.project_memory import agy_hook
+
+        return agy_hook.main(rest)
+    sys.stdout.write("{}\n")
     sys.stdout.flush()
     return 0
 

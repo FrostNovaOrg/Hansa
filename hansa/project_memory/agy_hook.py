@@ -190,8 +190,9 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def main() -> int:
-    event = sys.argv[1] if len(sys.argv) > 1 else ""
+def main(argv: Optional[list] = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    event = args[0] if args else ""
     try:
         payload = _read_stdin_json()
         if event == "session-start":

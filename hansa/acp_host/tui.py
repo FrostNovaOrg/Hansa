@@ -38,7 +38,8 @@ from ..auto_approve.challenges import escape_hidden_chars, find_challenge, princ
 from ..auto_approve.evidence import REDACT_MAX_DEPTH, redact_secrets_text
 from ..desk import Desk, read_json
 from . import pi_tui_available, textual_available
-from .runtime import AntigravityCoordinatorHost, capture_clipboard_image_async, checked_coordinator_policy
+from .runtime import (AntigravityCoordinatorHost, capture_clipboard_image_async, check_start_hooks,
+                      checked_coordinator_policy)
 
 KEEPALIVE_ARGUMENT_HINT = "[on|off|status|30m|1h|2h|now]"
 
@@ -692,7 +693,8 @@ async def _handle_slash_command(
 
 
 # slash commands the plain CLI runs at once, even during a turn or ahead of queued input
-IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview")
+# /reconnect too: it ends a running (possibly hung) turn itself instead of waiting behind it
+IMMEDIATE_COMMANDS = ("/cancel", "/quit", "/exit", "/status", "/approval", "/approve", "/autoreview", "/reconnect")
 
 
 def start_stdin_reader(loop: asyncio.AbstractEventLoop, put: Callable[[str | None], None],
@@ -1047,6 +1049,14 @@ async def run_plain_cli(
     return 0
 
 
+def refusal_text(exc: SystemExit) -> str:
+    """A refused start's message (a SystemExit's code, as hansa raises it: "hansa: ..." on one or more lines)."""
+    code = exc.code
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+    return f"hansa: the Antigravity coordinator did not start (exit status {code})"
+
+
 def run_textual_tui(
     desk: Desk,
     *,
@@ -1114,17 +1124,17 @@ def run_textual_tui(
 
         async def on_mount(self) -> None:
             self.query_one("#prompt_input", Input).focus()
-            self.host = AntigravityCoordinatorHost(
-                desk,
-                provider_name=provider_name,
-                model_override=model,
-                effort_override=effort,
-                clear_daily=clear_daily,
-                on_event=self._on_host_event,
-                resume_session_id=resume_session_id,
-                continue_last=continue_last,
-            )
             try:
+                self.host = AntigravityCoordinatorHost(
+                    desk,
+                    provider_name=provider_name,
+                    model_override=model,
+                    effort_override=effort,
+                    clear_daily=clear_daily,
+                    on_event=self._on_host_event,
+                    resume_session_id=resume_session_id,
+                    continue_last=continue_last,
+                )
                 await self.host.start()
                 self._refresh_status()
                 self._log(f"Connected to Antigravity ACP ({self.host.model} / {self.host.thought_level or 'default'}).")
@@ -1134,6 +1144,9 @@ def run_textual_tui(
                     for recap in _recap_lines(self.host.replayed_history):
                         self._log(recap)
                 self.set_interval(5.0, self._refresh_status)
+            except SystemExit as exc:  # a refused start (policy file, hooks.json, hook check): its message, exit 1
+                self.start_refusal = refusal_text(exc)
+                self.exit(1)
             except Exception as exc:  # noqa: BLE001
                 self._log(f"[error] Failed to start ACP coordinator: {exc}")
 
@@ -1247,7 +1260,11 @@ def run_textual_tui(
                 await _handle_slash_command(self.host, "/approval", self._log)
 
     app = HansaCoordinatorApp()
+    app.start_refusal = ""
     code = app.run()
+    if app.start_refusal:
+        print(app.start_refusal, file=sys.stderr, flush=True)
+        return 1
     return int(code or 0)
 
 
@@ -1264,7 +1281,9 @@ def launch_tui(
 ) -> int:
     """Launch the Antigravity coordinator TUI (`@earendil-works/pi-tui` preferred, else Textual, else plain CLI)."""
     # the host's own policy check, made before any frontend opens: a refusal is a few lines on this terminal
-    checked_coordinator_policy(desk)
+    policy = checked_coordinator_policy(desk)
+    # and the hook checks (a hooks.json the host could not merge into, a policy hook that does not deny)
+    check_start_hooks(desk, policy, provider_name)
     pref = os.environ.get("HANSA_ANTIGRAVITY_UI", "").strip().lower()
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     forced_pi = pref in ("pi", "pi-tui")

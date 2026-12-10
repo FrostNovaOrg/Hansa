@@ -16,7 +16,8 @@
 # test kit needs no login. HANSA_TESTS_NEED_CLAUDE_PLUGIN makes the plugin's two tests fail rather than skip without a claude that can
 # run them.
 # The runner includes the four ACP modules and skips them when the SDK is absent. The Ubuntu ACP job
-# installs the SDK and requires the socket and process tests to run.
+# installs the SDK and the terminal frontend's locked dependencies with npm ci --ignore-scripts. It requires
+# the socket and process tests to run and the page tests to exercise pi-tui's real Editor and SelectList.
 # Tool versions and the upgrade checks are recorded in docs/sandbox.md, under Tools and upgrades.
 # The tests a sandboxed run cannot run are the ones that call skip_in_sandbox or skip_unless_ports
 # (tests/kit.py): they listen on the loopback, make a Unix socket or run the real srt. Unlike a sandboxed
@@ -91,6 +92,7 @@ jobs:
       HANSA_TESTS_NEED_PORTS: "1"
       HANSA_TESTS_NEED_UNIX_SOCKETS: "1"
       HANSA_TESTS_NEED_PROCESSES: "1"
+      HANSA_TESTS_NEED_PI_TUI: "1"
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -98,9 +100,15 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.13"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.0"
       - name: Install ACP dependencies
         run: python3 -m pip install -r requirements-antigravity.txt
       - name: Verify the ACP SDK imports
         run: python3 -c "import acp"
-      - name: Run the ACP tests
-        run: python3 -m unittest tests.test_acp_host tests.test_helper_broker tests.test_antigravity_e2e tests.test_coord_antigravity_acp
+      - name: Install terminal frontend dependencies
+        working-directory: hansa/acp_host/pi_tui
+        run: npm ci --ignore-scripts
+      - name: Run the ACP and Antigravity page tests
+        run: python3 -m unittest tests.test_acp_host tests.test_helper_broker tests.test_antigravity_e2e tests.test_coord_antigravity_acp tests.test_antigravity_page
