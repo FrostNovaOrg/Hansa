@@ -142,9 +142,10 @@ with or endorsed by Anthropic or OpenAI.
 - **Workers run in the operating system's sandbox.** They write only where their lane allows, reach only the hosts it
   lists, and cannot read the desk's keys; web tools you allow on a lane run outside that list.
   [Workers and the sandbox](docs/sandbox.md)
-- **The coordinator is not sandboxed.** Claude Code asks you before each command not already allowed, and rules deny
+- **The Claude Code coordinator is not sandboxed.** Claude Code asks you before each command not already allowed, and rules deny
   key access and direct code edits. Rules against pushing catch only the forms they name; for the rest, Claude Code
   asks you first. [Who changes what](docs/who-changes-what.md)
+  The Antigravity coordinator decides through its own auto-review. [Antigravity coordinator guide](docs/antigravity-coordinator.md)
 - **Releases wait for you**, or for a target you approved in advance. They run outside the sandbox, with the desk
   account's logins. [Releases and alerts](docs/releases.md)
 - **Keys stay out of sight.** They live in `secrets/`, readable by hansa's account, and go only to the provider. hansa
