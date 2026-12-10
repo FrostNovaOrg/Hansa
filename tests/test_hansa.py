@@ -11879,6 +11879,28 @@ class DeskTest(DeskCase):
         self.assertEqual(run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main"), [])
         self.assertFalse(info_refs.exists())
 
+    def test_blocked_git_cleanup_removes_run_refs_before_finding_the_git_folder(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false")
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        sh(*git, "branch", "run-side", cwd=wt)
+        sh(*git, "notes", "add", "-m", "Stopped run's note", cwd=wt)
+        sh(*git, "update-server-info", cwd=wt)
+        info_refs = self.repo / ".git" / "info" / "refs"
+        self.assertIn(f"refs/heads/task/{tid}", info_refs.read_text())
+        error = RuntimeError("cannot find the git folder")
+        cache_error = RuntimeError("cannot find the git folder for info/refs")
+        problems = []
+
+        with unittest.mock.patch.object(run_results, "own_git_folder", side_effect=[error, cache_error]), \
+             self.assertRaises(RuntimeError) as raised:
+            run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main", problems=problems)
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(sh_out("git", "for-each-ref", "--format=%(refname)", cwd=wt), "refs/heads/main")
+        self.assertEqual(problems, ["its info/refs could not be removed"])
+
     def test_the_git_trace_check_catches_a_cached_task_ref_even_without_a_run_commit(self):
         tid, wt, base = self.protected_worktree()
         sh("git", "update-server-info", cwd=wt)
@@ -11923,6 +11945,36 @@ class DeskTest(DeskCase):
                 else:
                     self.assertEqual(sh_out("git", "for-each-ref", ref, cwd=wt), "")
                     self.assertFalse(log.exists())
+
+    def test_blocked_git_cleanup_removes_rewritten_notes_logs_when_a_later_ref_fails(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+               "-c", "core.logAllRefUpdates=always")
+        ref = "refs/notes/first"
+        later = "refs/notes/second"
+        sh(*git, "notes", f"--ref={ref}", "add", "-m", "Review of the base", base, cwd=wt)
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        for name in (ref, later):
+            sh(*git, "notes", f"--ref={name}", "add", "-m", "Stopped run's note", cwd=wt)
+        log = self.repo / ".git" / "logs" / ref
+        tip = sh_out("git", "rev-parse", ref, cwd=wt)
+        self.assertIn(tip, log.read_text())
+        error = RuntimeError("cannot clear the second notes ref")
+        wgit = run_results.wgit
+
+        def fail_on_second_ref(desk, wt, *args):
+            if args[:3] == ("notes", f"--ref={later}", "remove"):
+                raise error
+            return wgit(desk, wt, *args)
+
+        with unittest.mock.patch.object(run_results, "wgit", side_effect=fail_on_second_ref), \
+             self.assertRaises(RuntimeError) as raised:
+            run_results._clear_run_git(self.desk, wt, tid, base, "refs/heads/main")
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(sh_out(*git, "notes", f"--ref={ref}", "show", base, cwd=wt), "Review of the base")
+        self.assertFalse(log.exists())
 
     def test_the_end_repair_records_a_blocked_end_whose_event_was_lost(self):
         tid = self.desk.new_task("Fix the badge")

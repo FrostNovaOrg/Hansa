@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from . import gaps, pictures, without_session
@@ -32,7 +33,7 @@ from .run_workers import (
     CEILING, STOPPED_NOTE, LATE_NOTE, conversation_lost, RESUME_ARGV, WRAP_UP_MIN, CEILING_NOTES,
 )
 from .run_worktrees import (
-    NO_SUBMODULES, worktree_git_settings, GIT_ID, OID, identity_env, GitFileChanged,
+    NO_SUBMODULES, worktree_git_settings, GIT_ID, OID, git_settings, identity_env, GitFileChanged,
     GitFolderChanged, _plain_text, check_head, own_git_folder, check_branch_ref, _ref_now,
     check_no_operation, check_git_file, git_file_changed, wgit, SandboxPathChanged, gitlinks,
     repos_inside, refuse_repos_inside, clear_repos_inside, PROJECT_FILES_MANIFEST, PROJECT_FILES_DONE,
@@ -416,21 +417,28 @@ def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=
     to the caller's problems when given so the info/refs failure can be reported even when another step raised."""
     if problems is None:
         problems = []
-    folder = own_git_folder(desk, wt)
-    common = folder.resolve().parent.parent
+    rewritten_notes = []
     try:
-        problems.extend(_clear_run_refs_and_worktree(desk, wt, tid, origin, keep, made, folder, common))
+        problems.extend(_clear_run_refs_and_worktree(desk, wt, tid, origin, keep, made, rewritten_notes))
     finally:
-        # Rewriting the cache could advertise refs that clearing could not remove.
         try:
+            common = own_git_folder(desk, wt).resolve().parent.parent
+            # If the ref pass failed partway through, clear the logs of the notes refs it already rewrote.
+            with suppress(OSError):  # preserve the earlier worktree error
+                _remove_notes_logs(common, rewritten_notes)
+            # Rewriting the cache could advertise refs that clearing could not remove.
             (common / "info" / "refs").unlink(missing_ok=True)
-        except OSError:
+        except (OSError, RuntimeError, TypeError):  # no remembered .git line also prevents finding the folder
             problems.append("its info/refs could not be removed")
     return problems
 
 
-def _clear_run_refs_and_worktree(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made,
-                                 folder: Path, common: Path) -> list:
+def _remove_notes_logs(common: Path, refs: list) -> None:
+    for ref in refs:
+        (common / "logs" / ref).unlink(missing_ok=True)
+
+
+def _clear_run_refs_and_worktree(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made, rewritten_notes: list) -> list:
     problems = []
     tries = _tries_of(desk, wt, tid)
     own = set(wgit(desk, wt, "rev-list", "HEAD", *tries, "--not", origin).split()) | set(made)
@@ -459,23 +467,24 @@ def _clear_run_refs_and_worktree(desk: Desk, wt: Path, tid: str, origin: str, ke
             else:
                 wgit(desk, wt, "update-ref", "-d", ref)
         for ref in wgit(desk, wt, "for-each-ref", "--format=%(refname)", "refs/notes").split():
-            try:
-                notes = wgit(desk, wt, "notes", f"--ref={ref}", "list")
-            except GitFileChanged:
-                raise
-            except RuntimeError:  # an unreadable notes ref has no notes we can remove
-                continue
-            targets = {line.split()[1] for line in notes.splitlines()}
-            noted = [c for c in listed if c in targets]
+            noted = [c for c in listed if subprocess.run(
+                ["git", *git_settings(wt), "notes", f"--ref={ref}", "list", c], cwd=str(wt),
+                capture_output=True).returncode == 0]
             if not noted:
                 continue
             wgit(desk, wt, "notes", f"--ref={ref}", "remove", "--ignore-missing", *noted)
             tree = wgit(desk, wt, "rev-parse", f"{ref}^{{tree}}")
             if wgit(desk, wt, "ls-tree", tree):  # its other notes stay, without the history that held these
                 wgit(desk, wt, "update-ref", ref, wgit(desk, wt, "commit-tree", tree, "-m", "Notes"))
-                (common / "logs" / ref).unlink(missing_ok=True)
+                rewritten_notes.append(ref)
             else:
                 wgit(desk, wt, "update-ref", "-d", ref)
+    folder = own_git_folder(desk, wt)
+    if rewritten_notes:
+        common = folder.resolve().parent.parent
+        refs = rewritten_notes.copy()
+        rewritten_notes.clear()
+        _remove_notes_logs(common, refs)
     for name in RUN_GIT_FILES:
         (folder / name).unlink(missing_ok=True)
     for name in RUN_GIT_FOLDERS:
