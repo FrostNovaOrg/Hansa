@@ -127,6 +127,27 @@ SCENARIOS = r'''
       }
       console.log(JSON.stringify({ok:true}));
       return;
+    } else if (ask === "settings-fix-antigravity-polls") {
+      const path = "/api/antigravity-status", root = ids["#tab-status"], zh = process.argv[4] === "zh";
+      for (const {status, snapshot, running, nextClaude, editing} of given.polls) {
+        given["/api/status"] = status;
+        given[path] = snapshot;
+        const input = editing ? run('h("input", {value:"unsent reason"})') : null;
+        if (input) { root.append(input); input.focus(); }
+        const before = apiGets.filter(p => p === path).length;
+        await run(`renderStatus(${!editing})`);
+        await run("agStatusFlight");
+        check(apiGets.filter(p => p === path).length - before === Number(running), "wrong Antigravity poll count");
+        const card = find(el => el.id === "status-antigravity", root);
+        check(visible(card, root) === running, "wrong Antigravity card visibility");
+        if (running) check(card.textContent.includes(snapshot.status.model), "the card lost the live model");
+        check(!!find(el => el.tag === "p" && el.textContent.includes("Claude Code") &&
+          el.textContent.includes(zh ? "下次启动" : "next start") && visible(el, root), root) === nextClaude,
+          "wrong next-start notice");
+        if (input) check(document.activeElement === input && input.value === "unsent reason", "polling interrupted editing");
+      }
+      console.log(JSON.stringify({ok:true}));
+      return;
     } else if (ask === "settings-fix-antigravity-autoreview") {
       const reply = given["/api/antigravity-status"];
       const zh = process.argv[4] === "zh";
@@ -544,6 +565,71 @@ class AntigravityPageTest(DeskCase):
             reach = save["reply"].get("coordinator_reach", {})
             self.assertEqual(reach.get("provider_model_effort_changed", False), save["notice"])
             self.assertFalse({"model", "effort", "model_why", "moved"} & reach.keys(), reach)
+
+    def save_card_coordinator(self, kind):
+        def change(settings):
+            settings["providers"]["ag"] = self.ag_entry()
+            settings["coordinator"]["provider"] = "ag" if kind == "antigravity" else "claude"
+
+        reply = self.page_save(change)
+        self.assertTrue(reply["ok"], reply)
+
+    def card_snapshot(self, pid):
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {
+            "pid": pid, "pid_start": up.proc_start(pid), "updated_at": time.time(), "model": "gemini-live",
+        })
+
+    def card_poll(self, running, *, next_claude=False, editing=False):
+        headers = {"Authorization": "Bearer " + self.desk.web_token()}
+        code, status, _ = self.web_request("/api/status", headers=headers)
+        self.assertEqual(code, 200)
+        code, snapshot, _ = self.web_request("/api/antigravity-status", headers=headers)
+        self.assertEqual(code, 200)
+        self.assertIs(snapshot["running"], running)
+        self.assertIs(status["antigravity_coordinator"], running)
+        return {"status": status, "snapshot": snapshot, "running": running, "nextClaude": next_claude,
+                "editing": editing}
+
+    def test_antigravity_card_shows_without_a_notice_when_antigravity_is_saved(self):
+        self.save_card_coordinator("antigravity")
+        self.card_snapshot(os.getpid())
+        self.page_scenario("antigravity-polls", polls=[self.card_poll(True)])
+
+    def test_antigravity_card_keeps_polling_after_saving_claude_for_the_next_start(self):
+        self.save_card_coordinator("antigravity")
+        self.card_snapshot(os.getpid())
+        before = self.card_poll(True)
+        self.save_card_coordinator("claude")
+        after = self.card_poll(True, next_claude=True)
+        self.assertEqual(after["snapshot"], before["snapshot"])
+        self.page_scenario("antigravity-polls", polls=[before, after])
+
+    def test_claude_running_with_antigravity_saved_does_not_poll_for_the_card(self):
+        self.save_card_coordinator("antigravity")
+        pid = os.getpid()
+        start = {"kind": "coordinator", "coordinator_kind": "claude",
+                 "session": {"pid": pid, "start": up.proc_start(pid)}}
+        write_json(self.desk.state_dir / up.COORDINATOR_START, start)
+        self.assertEqual(up.still_runs(start), pid)
+        self.page_scenario("antigravity-polls", polls=[self.card_poll(False)])
+
+    def test_no_running_coordinator_has_no_antigravity_card_for_either_saved_kind(self):
+        polls = []
+        for kind in ("claude", "antigravity"):
+            self.save_card_coordinator(kind)
+            polls.append(self.card_poll(False))
+        self.page_scenario("antigravity-polls", polls=polls)
+
+    def test_stopped_antigravity_card_goes_away_at_the_next_poll_for_either_saved_kind(self):
+        for kind in ("antigravity", "claude"):
+            with self.subTest(saved=kind):
+                self.save_card_coordinator(kind)
+                with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                      stdin=subprocess.PIPE) as host:
+                    self.card_snapshot(host.pid)
+                    before = self.card_poll(True, next_claude=kind == "claude")
+                    host.communicate(timeout=20)
+                self.page_scenario("antigravity-polls", polls=[before, self.card_poll(False, editing=True)])
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
         path = self.desk.state_dir / "coordinator-status.json"

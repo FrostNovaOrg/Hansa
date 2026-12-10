@@ -4504,7 +4504,11 @@ class El {
   getAttribute(k) { return this.attrs[k] ?? null; }
   removeAttribute(k) { delete this.attrs[k]; if (k === "disabled" || k === "hidden") this[k] = false; }
   scrollIntoView() { this.scrolled = true; }
-  querySelector(tag) { return descendants(this, tag)[0] || null; }
+  querySelector(selector) {
+    if (!selector.startsWith("#")) return descendants(this, selector)[0] || null;
+    const el = ids[selector];
+    return el && el !== this && this.contains(el) ? el : null;
+  }
   querySelectorAll(selectors) { return selectors.split(",").flatMap(tag => descendants(this, tag.trim())); }
   closest(selectors) {
     for (let el = this; el; el = el.parentElement) {
@@ -4524,6 +4528,12 @@ class El {
     return result;
   }
   remove() { if (this.parentElement) this.parentElement.kids = this.parentElement.kids.filter(k => k !== this); }
+  before(el) {
+    if (!this.parentElement) return;
+    el.parentElement = this.parentElement;
+    const siblings = this.parentElement.kids;
+    siblings.splice(siblings.indexOf(this), 0, el);
+  }
   addEventListener(k, f) { const previous = this.on[k]; this.on[k] = previous ? e => { previous(e); return f(e); } : f; }
   // as the DOM does, what is not a node becomes text: null the text "null"
   append(...xs) { for (const x of xs) { const child = x instanceof El || x instanceof Text ? x : new Text(String(x));
