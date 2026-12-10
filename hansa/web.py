@@ -339,7 +339,7 @@ def _coordinator_reach(desk: Desk, before: dict) -> dict:
                           compact_settings(s)["working_at"] != compact_settings(before)["working_at"])
         if not changed_limits and all(s.get(k) == before.get(k) for k in keys):
             return {}
-        r = plugin.reach(s, st)
+        r = plugin.reach(s, st, before=before)
         was = plugin.reach(before, None)
         h = helpers_state(desk, s)
         return {"session": r["session"], "model": r["model"], "effort": r["effort"],

@@ -131,10 +131,10 @@ When the coordinator is idle, Hansa delivers the finished helper's result as a w
 
 ### Live web settings sync
 
-- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies web changes automatically when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection lasts until the corresponding web setting changes again. Switching providers takes effect at the next coordinator start. After clearing effort, the coordinator uses the default resolved from the provider and model settings. If those settings give no effort, the running session keeps its current effort until the next coordinator start.
+- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies changes to the resolved model and effort when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection survives web saves until the resolved coordinator setting changes again. Switching providers takes effect at the next coordinator start. Clearing effort falls back to the provider or model default. If the resolved model and effort stay the same, the host sends no update and keeps the current effort, including a manual `/effort` choice. If clearing effort leaves no default, the session keeps its current effort until the next coordinator start.
 - **Read restrictions.** Changes to `workers_may_not_read` take effect immediately for the running Antigravity coordinator and flush its approval caches. Workers, verifiers and Claude Code coordinators use the new rules at their next start.
 - **Desk name.** Changes to `desk_name` update the TUI header.
-- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator uses the policy limits and disabled settings it loaded at startup. `hansa status` shows the running host's effective limits. With no host running, it shows the limits for the next start.
+- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator uses the policy limits and disabled settings it loaded at startup. `hansa status` shows the running host's effective limits when it has a current snapshot for that process. With no host running and Antigravity selected for the next start, it shows the next start's limits or the policy problem that will prevent it from starting.
 
 ### Resume at startup
 

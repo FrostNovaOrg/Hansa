@@ -113,6 +113,8 @@ STARTED_WITH = ("provider", "model", "effort")
 PAGE_AT_START = ("page_provider", "page_model", "page_effort")
 # The thresholds' names, the same in hansa status, the page and the docs
 WORDS = {"idle_at": ("compact when idle at", "tokens"), "working_at": ("compact while working at", "tokens")}
+ANTIGRAVITY_LIMITS = (("idle", "idle_compact_tokens"), ("working", "working_compact_tokens"),
+                     ("hard rotate", "hard_rotate_tokens"))
 
 
 def _read(path, default=None):
@@ -404,16 +406,17 @@ def _quoted(words: list) -> str:
     return _escaped(shlex.join(words))
 
 
+def _running_session_pid(session) -> int | None:
+    try:
+        return up.still_runs({"session": session})
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
 def _antigravity_live(desk: Desk, session: dict) -> dict:
     """The live model and effort from a snapshot belonging to the running coordinator."""
     pid, start = session.get("pid"), session.get("start")
-    live = {"running": False, "live_model": None, "live_effort": None}
-    if type(pid) is not int or pid <= 0:
-        return live
-    try:
-        live["running"] = up.still_runs({"session": session}) is not None
-    except (OSError, ValueError, OverflowError):
-        return live
+    live = {"running": _running_session_pid(session) is not None, "live_model": None, "live_effort": None}
     if not live["running"]:
         return live
     for name in ("antigravity-status.json", up.COORDINATOR_STATUS):
@@ -430,6 +433,39 @@ def _antigravity_live(desk: Desk, session: dict) -> dict:
                     live_effort=effort if isinstance(effort, str) else None)
         break
     return live
+
+
+def _antigravity_compaction_status(desk: Desk, session) -> dict:
+    """The running host's limits, or the checked policy for the next Antigravity start."""
+    from .notify import live_antigravity_status
+
+    pid = _running_session_pid(session)
+    if pid is None:
+        # The restart record may be missing. Even an out-of-date snapshot can identify a process that still runs.
+        saved = _read(desk.state_dir / up.COORDINATOR_STATUS, {})
+        if isinstance(saved, dict):
+            pid = _running_session_pid({"pid": saved.get("pid"), "start": saved.get("pid_start") or saved.get("start")})
+    if pid is not None:
+        start = up.proc_start(pid)
+        snapshot = live_antigravity_status(desk, pid, start) if start else None
+        context = None
+        if snapshot is not None and (snapshot.get("pid_start") or snapshot.get("start")) == start:
+            context = snapshot.get("context_limits")
+        return {"context_live": True, "context": context if isinstance(context, dict) else {}}
+
+    if up.desk_coordinator_kind(desk) != "antigravity":
+        return {}
+    from .acp_host.runtime import checked_coordinator_policy
+    from .coord_antigravity import DEFAULT_POLICY
+
+    try:
+        context = checked_coordinator_policy(desk)["context"]
+    except SystemExit as error:
+        problem = _escaped(" ".join(desk.redact(str(error)).split()))
+        return {"context_live": False, "context": {}, "context_problem": problem}
+    limits = {key: DEFAULT_POLICY["context"][key] if context[key] is None else context[key]
+              for _, key in ANTIGRAVITY_LIMITS}
+    return {"context_live": False, "context": limits}
 
 
 def status(desk: Desk) -> dict | None:
@@ -462,18 +498,9 @@ def status(desk: Desk) -> dict | None:
         or who.get("kind") == "antigravity"
         or (rec.get("kind") == "coordinator" and rec.get("coordinator_kind") == "antigravity")
     ):
-        from .coord_antigravity import load_policy
-        from .notify import live_antigravity_status
-
         clear_rec = r if "clear_daily" in r else {"clear_daily": rec.get("clear_daily") or "", "root": False}
         session = rec.get("session") if rec.get("coordinator_kind") == "antigravity" else None
         session = session if isinstance(session, dict) else who
-        live = _antigravity_live(desk, session)
-        if live["running"]:
-            snapshot = live_antigravity_status(desk, session["pid"], session.get("start") or "") or {}
-            context = snapshot.get("context_limits")
-        else:
-            context = _antigravity_compaction(load_policy(desk).get("context"))
         return {
             "kind": "antigravity",
             "started": started,
@@ -481,9 +508,10 @@ def status(desk: Desk) -> dict | None:
             "why": None,
             "autocompact": None,
             "clear": _clear(desk, clear_rec, start, True),
-            "context": context if isinstance(context, dict) else {},
+            "context": {},
             **{k: _started(k, r.get(k)) if k in r else None for k in (*STARTED_WITH, *PAGE_AT_START)},
-            **live,
+            **_antigravity_live(desk, session),
+            **_antigravity_compaction_status(desk, session),
         }
     loaded = r.get("loaded") if isinstance(r.get("loaded"), bool) else None
     why = r.get("why") if loaded is False and isinstance(r.get("why"), str) else ""
@@ -577,55 +605,34 @@ def clear_line(st: dict) -> str:
     return f"daily clear {w}: {said}."
 
 
-def _antigravity_compaction(context) -> dict:
-    """Read compaction limits as the ACP lifecycle does. Doctor diagnoses invalid policy."""
-    from .coord_antigravity import DEFAULT_POLICY
-
-    context = context if isinstance(context, dict) else {}
-    limits = {}
-    for key in ("idle_compact_tokens", "working_compact_tokens", "hard_rotate_tokens"):
-        default = DEFAULT_POLICY["context"][key]
-        raw = context.get(key)
-        try:
-            limits[key] = default if isinstance(raw, bool) else max(0, int(raw))
-        except (TypeError, ValueError, OverflowError):
-            limits[key] = default
-    return limits
-
-
 def settings_line(s: dict, st: dict | None, *, desk: Desk | None = None) -> str:
     """hansa status's line on the desk's compaction settings for this session, in their words: idle_at, which the mod
     reads at each decision; working_at, passed as --autocompact at a start (none for a session hansa up starts from
     a recorded command). For Antigravity, use the effective live limits or the policy limits for its next start."""
-    if not st:
-        if desk is None or page_coordinator(s)["own"].get("kind") != "antigravity":
-            return ""
-        from .coord_antigravity import load_policy
-        from .notify import live_antigravity_status
-
-        snap = live_antigravity_status(desk)
-        st = {"kind": "antigravity", "running": snap is not None,
-              "context": snap.get("context_limits") if snap is not None else load_policy(desk).get("context")}
-    if st.get("kind") == "antigravity":
-        names = (("idle", "idle_compact_tokens"), ("working", "working_compact_tokens"),
-                 ("hard rotate", "hard_rotate_tokens"))
-        limits = st.get("context")
-        if st.get("running"):
-            source = "running Antigravity ACP host"
-            if not isinstance(limits, dict) or any(type(limits.get(key)) is not int or limits[key] < 0 for _, key in names):
-                return f"coordinator's compaction ({source}): live limits unavailable"
-        else:
-            source = "Antigravity ACP policy for the next start"
-            limits = _antigravity_compaction(limits)
-            explicit = s.get("coordinator_compact")
-            if isinstance(explicit, dict):
-                thresholds = compact_settings(s)
-                for desk_key, policy_key in (("idle_at", "idle_compact_tokens"), ("working_at", "working_compact_tokens")):
-                    if desk_key in explicit:
-                        limits[policy_key] = min(thresholds[desk_key], limits[policy_key])
+    ag = st if st and st.get("kind") == "antigravity" else {}
+    if not ag and desk is not None:
+        rec = up.read_coordinator(desk)
+        session = rec.get("session") if rec.get("coordinator_kind") == "antigravity" else None
+        ag = _antigravity_compaction_status(desk, session)
+    if "context_live" in ag:
+        if problem := ag.get("context_problem"):
+            return f"coordinator's compaction (Antigravity): the next start will be refused. {problem}"
+        live = ag["context_live"]
+        source = "running Antigravity ACP host" if live else "Antigravity ACP policy for the next start"
+        limits = ag["context"].copy()
+        if any(type(limits.get(key)) is not int or limits[key] < 0 for _, key in ANTIGRAVITY_LIMITS):
+            return f"coordinator's compaction ({source}): live limits unavailable"
+        explicit = s.get("coordinator_compact")
+        if not live and isinstance(explicit, dict):
+            thresholds = compact_settings(s)
+            for desk_key, policy_key in (("idle_at", "idle_compact_tokens"), ("working_at", "working_compact_tokens")):
+                if desk_key in explicit:
+                    limits[policy_key] = min(thresholds[desk_key], limits[policy_key])
         summary = [f"{label} at {limits[key]:,} tokens" if limits[key] else f"{label} disabled"
-                   for label, key in names]
+                   for label, key in ANTIGRAVITY_LIMITS]
         return f"coordinator's compaction ({source}): " + "; ".join(summary)
+    if not st:
+        return ""
     notify_session = st.get("kind") == "notify"
     if notify_session and not st.get("mod"):
         return ""
@@ -720,7 +727,7 @@ def launch_plan(desk: Desk, words: list, config_dir: str = "") -> dict:
         return out
 
 
-def reach(s: dict, st: dict | None) -> dict:
+def reach(s: dict, st: dict | None, *, before: dict | None = None) -> dict:
     """When the page's coordinator settings in s reach the coordinator's session st (status()), as the mod decides it
     at each turn (hooks/register.js: wanted), from what start.json recorded: hansa cannot see what the mod sent.
     session: 'mod' (hansa coordinator started it with the mod and recorded what the page held then), 'start' (hansa
@@ -737,7 +744,9 @@ def reach(s: dict, st: dict | None) -> dict:
     nothing, so the session is on what it started with) or 'start' (a provider on another endpoint or login, a cleared
     effort, or a value the mod would not send: it waits for the next start). For 'antigravity', 'turn' also covers
     applying while idle, 'same' compares with live values when available, and 'start' covers a provider switch,
-    a cleared effort with no default, an invalid value, or no running coordinator. Other sessions get None for both fields.
+    a cleared effort with no default, an invalid value, or no running coordinator. When comparing a save with
+    'before', a cleared effort is 'unchanged' if the host sees the same resolved coordinator settings.
+    Other sessions get None for both fields.
     provider, model (its provider's when the page left it
     blank) and effort: the page's now; at_start: what the page held at the start, started: what the session started
     with, each {provider, model, effort} or None."""
@@ -770,10 +779,14 @@ def reach(s: dict, st: dict | None) -> dict:
             out["model_why"] = "value"
         spec = desk_coordinator_spec(s)
         if spec is not None and (level := spec[2]):
-            current_effort = st.get("live_effort")
-            if current_effort is None:
-                current_effort = at["effort"] if at["effort"] is not None else started["effort"]
-            out["effort"] = "same" if level == map_effort(current_effort or "") else "turn"
+            if (not effort and before is not None and spec == desk_coordinator_spec(before)
+                    and page_coordinator(before)["effort"]):
+                out["effort"] = "unchanged"
+            else:
+                current_effort = st.get("live_effort")
+                if current_effort is None:
+                    current_effort = at["effort"] if at["effort"] is not None else started["effort"]
+                out["effort"] = "same" if level == map_effort(current_effort or "") else "turn"
         return out
     if st.get("kind") == "notify":
         # hansa up's launcher started it with the mod and handed over what the page held then: as hansa coordinator's
@@ -817,10 +830,11 @@ def page_line(s: dict, st: dict | None) -> str:
     """hansa status's and hansa explain's line on when the page's coordinator model and effort reach the coordinator's
     session (reach), and whether they differ from what the page held at its start; never what the mod sent."""
     if st and st.get("kind") == "antigravity":
-        return ("Antigravity coordinator model and effort changes on the same provider apply when idle or from "
+        return ("Changes to the Antigravity coordinator's resolved model and effort on the same provider apply when idle or from "
                 "the next turn. Use /model and /effort in the TUI to switch immediately. Switching providers or "
-                "clearing effort with no default applies at the next start. Clearing an override with a default "
-                "uses that default between turns.")
+                "clearing effort with no default applies at the next start. Clearing an override applies the provider "
+                "or model default between turns if the resolved settings change. When the resolved model and effort "
+                "stay the same, the session keeps its current effort, including a manual /effort choice.")
     r = reach(s, st)
     if r["session"] == "none":
         return ("the page's coordinator model, provider and effort: no start of the coordinator's session is "

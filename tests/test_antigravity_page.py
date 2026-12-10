@@ -77,12 +77,15 @@ SCENARIOS = r'''
         const message = run("settingsSaveState.textContent");
         const expected = {
           default: zh ? ["默认", "下一轮"] : ["default effort", "next turn"],
+          unchanged: zh ? ["未变", "保持", "/effort"] : ["unchanged", "keeps", "/effort"],
           keeps: zh ? ["保持", start] : ["keeps", start],
           stopped: [start],
         };
         for (const part of expected[notice])
           check(message.includes(part), "missing " + part + ": " + message);
         if (notice === "default") check(!message.includes(start), "default effort waits for a restart: " + message);
+        if (notice === "unchanged") for (const term of [zh ? "下一轮" : "next turn", start])
+          check(!message.includes(term), "unchanged effort schedules an update: " + message);
         if (notice === "stopped") check(!message.includes(zh ? "保持" : "keeps"), "stopped session: " + message);
       }
       console.log(JSON.stringify({ok:true}));
@@ -552,7 +555,7 @@ class AntigravityPageTest(DeskCase):
     def test_clearing_antigravity_effort_explains_the_resolved_default_in_both_languages(self):
         self.record_antigravity_start()
         saves = []
-        for model, default, notice in (("gemini-first", "low", "default"), ("gemini-first", "max", "default"),
+        for model, default, notice in (("gemini-first", "low", "default"),
                                        ("gemini-first-high", "", "default"), ("gemini-first", "", "keeps"),
                                        ("gemini-first", "low", "stopped")):
             settings = self.desk.settings()
@@ -564,6 +567,23 @@ class AntigravityPageTest(DeskCase):
                 reply = web._save_settings(self.desk, {"settings": draft})
             self.assertTrue(reply["ok"], reply)
             saves.append({"settings": settings, "reply": reply, "notice": notice})
+        self.page_scenario("antigravity-clear-effort", cleared_effort_saves=saves)
+
+    def test_clearing_an_override_equal_to_the_resolved_default_keeps_a_manual_effort(self):
+        session = self.record_antigravity_start()
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {
+            **session, "updated_at": time.time(), "model": "gemini-first", "thought_level": "low",
+        })
+        saves = []
+        for provider_default, override in (("max", "max"), ("max", "xhigh")):
+            settings = self.desk.settings()
+            settings["providers"]["ag"] = self.ag_entry(model="gemini-first", effort=provider_default)
+            settings["coordinator"] = {"provider": "ag", "effort": override}
+            self.assertEqual(self.desk.save_settings(settings), [])
+            draft = {**settings, "coordinator": {"provider": "ag", "effort": ""}}
+            reply = web._save_settings(self.desk, {"settings": draft})
+            self.assertTrue(reply["ok"], reply)
+            saves.append({"settings": settings, "reply": reply, "notice": "unchanged"})
         self.page_scenario("antigravity-clear-effort", cleared_effort_saves=saves)
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):

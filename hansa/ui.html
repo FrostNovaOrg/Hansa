@@ -747,6 +747,7 @@ const T = ZH ? {
   savedAntigravityStart:(fields, startOnly) => `网页保存的${fields}在 Antigravity 协调员下次启动时生效。${startOnly ? "启动后可在终端用 /model 和 /effort 立即切换。" : ""}`,
   savedAntigravityProvider:"切换服务商后，新服务商的设置在 Antigravity 协调员下次启动时生效。",
   savedAntigravityEffortDefault:"清空后，Antigravity 协调员会在空闲时或从下一轮起使用服务商或模型设定的默认思考强度。",
+  savedAntigravityEffortUnchanged:"清空后，设定的模型和思考强度未变，Antigravity 协调员会保持当前强度，包括通过 /effort 手动选择的强度。",
   savedAntigravityEffortCleared:"清空思考强度后，如无默认值，运行中的 Antigravity 协调员会保持当前强度，直到下次启动。",
   savedAntigravityCompact:"Antigravity 协调员在下次判断是否压缩时读取阈值，并遵循其策略中的上限和停用设置。",
   keepalivePauseReasons:{idle:"空闲", idle_expired:"空闲超时", idle_ceiling:"达到 8 小时空闲上限", cache_misses:"连续未命中缓存", errors:"连续出错", rate_limited:"达到每小时上限", unknown:"原因未知"},
@@ -1008,6 +1009,7 @@ const T = ZH ? {
   savedAntigravityStart:(fields, startOnly) => `The Antigravity coordinator uses the saved ${fields} at its next start.${startOnly ? " Once it is running, use /model and /effort in the TUI to switch immediately." : ""}`,
   savedAntigravityProvider:"Changes for the new provider apply at the Antigravity coordinator's next start.",
   savedAntigravityEffortDefault:"After clearing the effort, the Antigravity coordinator uses the default effort from its provider or model settings when idle or from the next turn.",
+  savedAntigravityEffortUnchanged:"Clearing the override leaves the resolved model and effort unchanged. The Antigravity coordinator keeps its current effort, including a manual /effort choice.",
   savedAntigravityEffortCleared:"With cleared effort and no default, a running Antigravity coordinator keeps its current effort until its next start.",
   savedAntigravityCompact:"The Antigravity coordinator reads the thresholds at its next compaction decision and follows the limits and disabled settings in its policy.",
   keepalivePauseReasons:{idle:"idle", idle_expired:"idle timeout", idle_ceiling:"8-hour idle ceiling reached", cache_misses:"consecutive cache misses", errors:"consecutive errors", rate_limited:"hourly limit reached", unknown:"unknown reason"},
@@ -3246,7 +3248,8 @@ function coordinatorSavedNotes(c, r) {
     if (modelTurn || effortTurn) out.push(T.savedAntigravityTurn(fields(modelTurn, effortTurn)));
     if (provider) out.push(T.savedAntigravityProvider);
     if (cleared) out.push(r.running === false ? T.savedEffortCleared
-      : r.effort === "start" ? T.savedAntigravityEffortCleared : T.savedAntigravityEffortDefault);
+      : {start:T.savedAntigravityEffortCleared, unchanged:T.savedAntigravityEffortUnchanged}[r.effort]
+        || T.savedAntigravityEffortDefault);
     if (modelStart || effortStart) out.push(T.savedAntigravityStart(fields(modelStart, effortStart), startOnly));
     if (c.working || c.idle) out.push(T.savedAntigravityCompact);
     if (c.helpers) out.push(T.savedHelpersCurrent);

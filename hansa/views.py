@@ -3055,7 +3055,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
     return "\n".join([
         "What you can look up: hansa explain lane <name> | provider <name> | server | notify | history",
         f"lanes: {', '.join(sorted(s['lanes'])) or 'none'} · providers: {', '.join(sorted(s['providers']))}",
-        f"coordinator: {s['coordinator']['provider']} ({s['coordinator']['model']})",
+        f"coordinator: {s['coordinator']['provider']} ({plugin.page_coordinator(s)['model']})",
         plugin.page_line(s, plugin.status(desk)),
         helpers_model_line(s, desk),
         "Providers, models, endpoints, keys, effort defaults and prices belong to the principal (web page). "

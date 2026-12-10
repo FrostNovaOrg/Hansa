@@ -300,7 +300,8 @@ class DocsTest(unittest.TestCase):
         guide = (ROOT / "docs/antigravity-coordinator.md").read_text(encoding="utf-8")
         sync = guide.split("### Live web settings sync", 1)[1].split("\n### ", 1)[0]
         for term in ("same provider", "when idle", "next turn", "`/model`", "`/effort`", "changes again",
-                     "Switching providers", "clearing effort", "next coordinator start", "`workers_may_not_read`",
+                     "Switching providers", "clearing effort", "next coordinator start", "resolved model and effort stay the same",
+                     "manual `/effort` choice", "`workers_may_not_read`",
                      "immediately", "flush its approval caches", "`desk_name`", "TUI header", "`coordinator_compact`",
                      "re-evaluate the idle timer"):
             with self.subTest(term=term):

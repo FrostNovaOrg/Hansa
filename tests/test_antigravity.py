@@ -100,7 +100,7 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         for words in ("idle disabled", "working at 300,000", "hard rotate disabled"):
             self.assertIn(words, line)
         write_json(path, {"context": {"idle_compact_tokens": 180_000, "working_compact_tokens": 0,
-                                      "hard_rotate_tokens": float("inf")}})
+                                      "hard_rotate_tokens": None}})
         line = plugin.settings_line(s, plugin.status(self.desk))
         for words in ("idle at 180,000", "working disabled", "hard rotate at 440,000"):
             self.assertIn(words, line)
@@ -156,25 +156,122 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
         path = self.desk.state_dir / up.COORDINATOR_STATUS
         write_json(path, snapshot)
 
-        def compaction_line():
-            return next((line for line in self.hansa("status").splitlines() if "coordinator's compaction" in line), "")
-
-        running = compaction_line()
+        running = self.compaction_line()
         for words in ("running", "idle disabled", "working at 320,000", "hard rotate at 410,000"):
             self.assertIn(words, running)
         write_json(path, {**snapshot, "start": "different-process"})
-        unavailable = compaction_line()
+        unavailable = self.compaction_line()
         self.assertIn("live limits unavailable", unavailable)
         self.assertNotIn("180,000", unavailable)
         write_json(path, snapshot)
         with unittest.mock.patch.object(up, "alive", return_value=False), \
              unittest.mock.patch.object(notify, "alive", return_value=False):
-            stopped = compaction_line()
+            stopped = self.compaction_line()
         for words in ("next start", "idle at 180,000", "working at 300,000", "hard rotate at 440,000"):
             self.assertIn(words, stopped)
         for name in ("coordinator.json", up.COORDINATOR_START, up.COORDINATOR_STATUS):
             (self.desk.state_dir / name).unlink()
-        self.assertEqual(compaction_line(), stopped)
+        self.assertEqual(self.compaction_line(), stopped)
+
+    def test_status_reports_antigravity_policy_after_a_stopped_claude_coordinator_switch(self):
+        from hansa import coord_antigravity
+
+        cli.coordinator_desk(self.desk, os.getuid())
+        self.assertEqual(up.record_coordinator(self.desk, "", []), "")
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertTrue(web._save_settings(self.desk, {"settings": s})["ok"])
+        write_json(coord_antigravity.policy_path(self.desk), {"context": {
+            "idle_compact_tokens": 180_000, "working_compact_tokens": 390_000,
+        }})
+
+        self.assertEqual(up.restart_plan(self.desk, up.read_coordinator(self.desk))["coordinator_kind"], "antigravity")
+        with unittest.mock.patch.object(up, "alive", return_value=False):
+            line = self.compaction_line()
+        for words in ("Antigravity", "next start", "idle at 180,000", "working at 390,000"):
+            self.assertIn(words, line)
+
+    def compaction_line(self):
+        return next((line for line in self.hansa("status").splitlines() if "coordinator's compaction" in line), "")
+
+    def test_status_keeps_a_running_host_distinct_from_an_unusable_snapshot(self):
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        self.assertEqual(up.record_coordinator(self.desk, "", [], coordinator_kind="antigravity"), "")
+        # coordinator-start.json identifies the current host even without coordinator.json.
+        session = up.read_coordinator(self.desk)["session"]
+        status = self.desk.state_dir / up.COORDINATOR_STATUS
+        snapshot = {**session, "updated_at": time.time(), "context_limits": {
+            "idle_compact_tokens": 190_000, "working_compact_tokens": 285_000, "hard_rotate_tokens": 400_000,
+        }}
+        for invalid in ({"pid": session["pid"] + 1}, {"start": "previous-host"}, {"start": ""},
+                        {"updated_at": time.time() - 180}):
+            with self.subTest(invalid=invalid):
+                write_json(status, {**snapshot, **invalid})
+                line = self.compaction_line()
+                self.assertIn("running Antigravity", line)
+                self.assertIn("live limits unavailable", line)
+                self.assertNotIn("next start", line)
+                self.assertNotIn("285,000", line)
+        status.unlink()
+        self.assertIn("live limits unavailable", self.compaction_line())
+
+    def test_status_falls_back_to_the_live_snapshot_without_the_restart_record(self):
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        name = self.desk.state_dir / "coordinator.json"
+        write_json(name, {"kind": "antigravity", "at": time.time()})
+        path = self.desk.state_dir / up.COORDINATOR_STATUS
+        snapshot = {"pid": os.getpid(), "start": up.proc_start(os.getpid()), "updated_at": time.time(),
+                    "context_limits": {"idle_compact_tokens": 180_000, "working_compact_tokens": 285_000,
+                                       "hard_rotate_tokens": 400_000}}
+        write_json(path, snapshot)
+        for have_marker in (True, False):
+            with self.subTest(have_marker=have_marker):
+                line = self.compaction_line()
+                self.assertIn("running Antigravity", line)
+                self.assertIn("working at 285,000", line)
+            name.unlink(missing_ok=True)
+        write_json(path, {**snapshot, "updated_at": time.time() - 180})
+        self.assertIn("live limits unavailable", self.compaction_line())
+
+    def test_status_reports_the_policy_problem_that_refuses_the_next_start(self):
+        from hansa import coord_antigravity
+        from hansa.acp_host.runtime import checked_coordinator_policy
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        path = coord_antigravity.policy_path(self.desk)
+        for content, problem in (("{", "not valid JSON"),
+                                 ('{"context":{"working_compact_tokens":-1}}', "context.working_compact_tokens")):
+            with self.subTest(problem=problem):
+                path.write_text(content, encoding="utf-8")
+                with self.assertRaises(SystemExit) as start:
+                    checked_coordinator_policy(self.desk)
+                self.assertIn(problem, str(start.exception))
+                line = self.compaction_line()
+                for words in ("next start", "refused", path.name, problem):
+                    self.assertIn(words, line)
+                self.assertNotIn("380,000", line)
+
+    def assert_antigravity_effort_guidance(self, command):
+        s = self.ag_settings(effort="max")
+        s["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(s), [])
+        write_json(self.desk.state_dir / "coordinator.json", {"kind": "antigravity", "at": time.time()})
+        line = self.hansa(command)
+        for words in ("same provider", "next turn", "no default", "next start", "resolved model and effort",
+                      "stay the same", "keeps its current effort", "/effort"):
+            self.assertIn(words, line)
+
+    def test_status_explains_when_a_manual_antigravity_effort_stays(self):
+        self.assert_antigravity_effort_guidance("status")
+
+    def test_explain_says_when_a_manual_antigravity_effort_stays(self):
+        self.assert_antigravity_effort_guidance("explain")
 
     def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status_and_save(self):
         if not shutil.which("node"):
