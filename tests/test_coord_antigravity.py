@@ -649,7 +649,14 @@ class CoordAntigravityTest(DeskCase):
 
         in_desk = mock.patch.object(runtime.AntigravityCoordinatorHost, "_safe_unix_socket_path",
                                     staticmethod(lambda state_dir, filename: state_dir / filename))
-        with in_desk, mock.patch.dict(os.environ, {"HANSA_CLASSIFIER_BYPASS": "1"}):
+        built = runtime.coordinator_antigravity_env
+
+        def with_bypass(*a, **kw):
+            # the caller's variables do not reach the agents' environment (coord_antigravity.AGENT_ENV_NAMES); an
+            # environment that holds the reviewing model's bypass all the same is what the check must take it out of
+            return {**built(*a, **kw), "HANSA_CLASSIFIER_BYPASS": "1"}
+
+        with in_desk, mock.patch.object(runtime, "coordinator_antigravity_env", with_bypass):
             host = runtime.AntigravityCoordinatorHost(
                 self.desk, enable_notify_follower=False, enable_keepalive=False, write_status_file=False,
                 agy_command_override=[sys.executable, "-c", "pass"])
@@ -926,6 +933,143 @@ class CoordAntigravityTest(DeskCase):
                     )
                     self.assertEqual(env["HOME"], str(host_home))
                     self.assertEqual(env["PROJECT_MEMORY_HOME"], str((host_home / ".agent-memory").resolve()))
+
+    # A caller's environment with keys and tokens in it, and the variables of it the agents keep.
+    CALLER_KEYS = {
+        "GITHUB_TOKEN": "synth-value-github", "OPENAI_API_KEY": "synth-value-openai",
+        "AWS_SECRET_ACCESS_KEY": "synth-value-aws", "GEMINI_API_KEY": "synth-value-gemini",
+        "ANTHROPIC_API_KEY": "synth-value-anthropic", "NPM_TOKEN": "synth-value-npm",
+        "REVIEW_KEY_OF_ITS_OWN": "synth-value-review",
+        # what changes a reading command or what a program loads: not kept either
+        "RIPGREP_CONFIG_PATH": "/synth/rg-config", "GREP_OPTIONS": "--synth-grep", "PYTHONPATH": "/synth/py",
+        "NODE_OPTIONS": "--synth-node",
+    }
+    CALLER_KEPT = {
+        "PATH": "/synth/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "LC_CTYPE": "UTF-8", "USER": "synth-user",
+        "LOGNAME": "synth-user", "SHELL": "/bin/sh", "TERM": "xterm-256color", "TZ": "UTC",
+        "HTTP_PROXY": "http://proxy.invalid:3128", "HTTPS_PROXY": "http://proxy.invalid:3128",
+        "NO_PROXY": "localhost", "ALL_PROXY": "socks5://proxy.invalid:1080",
+        "http_proxy": "http://proxy.invalid:3128", "https_proxy": "http://proxy.invalid:3128",
+        "no_proxy": "localhost", "all_proxy": "socks5://proxy.invalid:1080",
+        "SSL_CERT_FILE": "/synth/cert.pem", "SSL_CERT_DIR": "/synth/certs", "NODE_EXTRA_CA_CERTS": "/synth/ca.pem",
+        "REQUESTS_CA_BUNDLE": "/synth/bundle.pem",
+    }
+
+    def _env_at_start(self, host) -> dict:
+        """The agents' environment host.start() builds, with the start stopped right after it (before the desk is
+        prepared or any socket or agy process starts)."""
+        import asyncio
+
+        from hansa.acp_host import runtime
+
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(runtime, "prepare_antigravity_desk", side_effect=Stop):
+            with self.assertRaises(Stop):
+                asyncio.run(host.start())
+        return dict(host.env)
+
+    def _start_host(self):
+        """A host whose start runs no agy. Its socket paths are only named, never bound (the start is stopped before
+        that, _env_at_start), so the short socket folder is a fixed name: the host is built the same way whatever
+        the length of the temporary folder the desk and TMPDIR are in."""
+        from hansa import notify
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+        with mock.patch.object(notify, "private_socket_dir", lambda max_filename_bytes=20: "/short-socket-dir"):
+            return AntigravityCoordinatorHost(self.desk, enable_notify_follower=False, enable_keepalive=False,
+                                              write_status_file=False, agy_command_override=["agy-stand-in", "acp"])
+
+    def test_no_key_of_the_callers_reaches_the_coordinator_a_helper_or_the_reviewing_model(self) -> None:
+        """The agents' environment is built from names, not from the caller's whole environment: a key or token the
+        caller holds reaches neither the coordinator's agy (at the start and after a login), nor a helper's, nor the
+        reviewing model's process; PATH, HOME, the locale, the proxy and certificate variables and the names hansa's
+        own commands read still do."""
+        import asyncio
+
+        from hansa.acp_host.helper_broker import HelperBroker
+        from hansa.auto_approve import backends
+
+        home = self.tmp / "caller-home"
+        home.mkdir()
+        # what hansa's own commands, run from an agent's shell, read: its socket and state folders, its Python, and
+        # the paths hansa doctor, ping and cost read (none of them a secret)
+        hansas = {name: str(self.tmp / "kept" / name.lower()) for name in (
+            "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR", "HANSA_ANTIGRAVITY_BIN",
+            "TMUX_TMPDIR")}
+        hansas["HANSA_PYTHON"] = sys.executable
+        kept = {**self.CALLER_KEPT, **hansas, "HOME": str(home), "TMPDIR": str(self.tmp)}
+        with mock.patch.dict(os.environ, {**self.CALLER_KEYS, **kept}):
+            host = self._start_host()
+            at_start = self._env_at_start(host)
+            rebuilt = host._refreshed_env()
+        broker = HelperBroker(desk=self.desk, command_factory=lambda _r: [], base_env=at_start, hook_rpc_socket="",
+                              authorized_repos=[], policy={}, coordinator_model="gemini-4-neon", warm_pool=False)
+        started: dict = {}
+
+        class StandInDriver:  # what the reviewing model's agy process would be started with
+            def __init__(self, **kw):
+                started.update(kw["env"])
+                self.is_running = True
+
+            async def start(self):
+                return None
+
+        with mock.patch.object(backends, "ACPProcessDriver", StandInDriver):
+            reviewer = backends.AgyACPClassifierBackend(agy_bin="agy", cwd=self.desk.root, env=at_start)
+            asyncio.run(reviewer._ensure_process("fast"))
+        self.assertEqual(started.get("HANSA_ROLE"), "classifier:fast")
+        for name, env in (("coordinator at the start", at_start), ("coordinator after a login", rebuilt),
+                          ("helper", broker._helper_env("operator", "r1")), ("reviewing model", started)):
+            with self.subTest(env=name):
+                for key, value in self.CALLER_KEYS.items():
+                    self.assertNotIn(key, env)
+                    self.assertNotIn(value, "\n".join(env.values()))
+                for key, value in kept.items():
+                    if key == "PATH":  # hansa's own bin folder first, then the caller's
+                        self.assertTrue(env["PATH"].endswith(os.pathsep + value), env["PATH"])
+                    else:
+                        self.assertEqual(env.get(key), value, key)
+                for key in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME", "HANSA_PYTHON", "HANSA_CLAUDE", "CLAUDE_CONFIG_DIR",
+                            "HANSA_ANTIGRAVITY_BIN", "TMUX_TMPDIR"):
+                    self.assertEqual(env.get(key), hansas[key], key)
+
+    def test_the_http_reviewer_reads_its_key_in_hansas_own_process(self) -> None:
+        """The http reviewer finds its key (the provider's default name or the configured one) in hansa's own
+        environment, and the key is in no agent's environment."""
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+
+        target = coord_antigravity.policy_path(self.desk)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for provider, name, configured in (("gemini", "GEMINI_API_KEY", ""), ("anthropic", "ANTHROPIC_API_KEY", ""),
+                                           ("openai_compatible", "OPENAI_API_KEY", ""),
+                                           ("gemini", "REVIEW_KEY_OF_ITS_OWN", "REVIEW_KEY_OF_ITS_OWN")):
+            with self.subTest(provider=provider, name=name):
+                target.write_text(json.dumps({"auto_approve": {"backend": "http", "http": {
+                    "provider": provider, "api_key_env": configured}}}), encoding="utf-8")
+                with mock.patch.dict(os.environ, {name: "synth-review-key-value"}):
+                    host = self._start_host()
+                    env = self._env_at_start(host)
+                    backend = host._build_classifier_backend()
+                    self.assertIsInstance(backend, HTTPClassifierBackend)
+                    self.assertEqual(backend._api_key(), "synth-review-key-value")
+                    rebuilt = host._refreshed_env()
+                for built in (env, rebuilt):
+                    self.assertNotIn(name, built)
+                    self.assertNotIn("synth-review-key-value", "\n".join(built.values()))
+
+    def test_a_key_name_the_agents_keep_is_refused_for_the_http_reviewer(self) -> None:
+        for name in ("PATH", "HOME", "HTTPS_PROXY", "LC_ALL", "HANSA_PYTHON"):
+            with self.subTest(name=name):
+                problems = coord_antigravity.validate_policy(
+                    {"auto_approve": {"backend": "http", "http": {"api_key_env": name}}})
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("api_key_env", problems[0])
+                self.assertIn(name, problems[0])
+        for name in ("", "GEMINI_API_KEY", "REVIEW_KEY_OF_ITS_OWN"):
+            with self.subTest(name=name):
+                self.assertEqual(coord_antigravity.validate_policy(
+                    {"auto_approve": {"backend": "http", "http": {"api_key_env": name}}}), [])
 
     def _antigravity_coordinator_for_doctor(self) -> None:
         """Give the desk an Antigravity coordinator, so hansa doctor checks its policy file."""
@@ -1270,6 +1414,22 @@ class CoordAntigravityTest(DeskCase):
             target.write_text('{"use_provider_home": "false"}', encoding="utf-8")
             self.assertIs(host.policy["use_provider_home"], False)
             self.assertEqual(host._refreshed_env()["HOME"], str(host_home))
+
+    def test_the_environment_built_at_the_start_uses_the_policy_checked_at_construction(self) -> None:
+        """The host checks the policy as it is constructed; its start builds the agents' environment from that
+        policy, so a file edited between the two (here to a valid value that would move HOME) does not change it."""
+        self._antigravity_coordinator_for_doctor()
+        ag_home = Path(self.desk.settings()["providers"]["ag"]["antigravity_home"])
+        (ag_home / ".gemini").mkdir()
+        host_home = self.tmp / "real-host-home"
+        (host_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        target = coord_antigravity.policy_path(self.desk)
+        target.write_text(json.dumps({"use_provider_home": False}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(host_home)}):
+            host = self._start_host()
+            target.write_text(json.dumps({"use_provider_home": True}), encoding="utf-8")
+            self.assertEqual(coord_antigravity.load_policy(self.desk)["use_provider_home"], True)
+            self.assertEqual(self._env_at_start(host)["HOME"], str(host_home))
 
     def test_busy_submit_mode_saves_only_the_raw_ui_override(self) -> None:
         from stat import S_IMODE

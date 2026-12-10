@@ -28,6 +28,14 @@ PreInvocation (`pre-invocation`, mid-turn principal steering before each model c
 - Only `{"injectSteps": [{"systemMessage": {"systemMessage": str}}, ...]}` is ever forwarded, rebuilt
   field by field; any other key (terminationBehavior, userMessage, errorMessage, ...) is dropped.
 - The retired `post-tool-use` argument is no longer handled and returns `{}`.
+
+Project-memory checkpoint (`confirm_memory_checkpoint`, called by project_memory/agy_hook.py's Stop hook in agy's
+environment, not a hooks.json entry of its own):
+- Before the Stop hook continues a principal turn with a checkpoint, it tells the host (`memory_checkpoint`). Only a
+  reply of exactly `{"ok": true}` confirms; the host then judges the rest of that turn as the memory flush (the
+  project-memory tools only). Anything else (no socket, a classifier session, an error, a refusal, a reply after
+  MEMORY_CHECKPOINT_TIMEOUT_SEC) is no confirmation, and the hook asks for no checkpoint. The notice can only narrow
+  what the turn may do, never widen it.
 """
 from __future__ import annotations
 
@@ -45,6 +53,8 @@ VALID_DECISIONS = ("auto_approve", "deny")
 PRE_INVOCATION_TIMEOUT_SEC = 5.0
 # A reply larger than this is refused (the largest steering reply is 16 texts of 16,000 characters)
 MAX_REPLY_BYTES = 4 * 1024 * 1024
+# Project-memory checkpoint notice: total deadline (the Stop hook's own hooks.json timeout is 10s)
+MEMORY_CHECKPOINT_TIMEOUT_SEC = 3.0
 
 
 def _fail_safe(reason: str) -> dict[str, Any]:
@@ -184,6 +194,24 @@ def handle_pre_invocation(payload: dict[str, Any], env: dict[str, str] | None = 
         return {}
 
 
+def confirm_memory_checkpoint(conversation_id: str, env: dict[str, str] | None = None) -> bool:
+    """Tell the host a project-memory checkpoint is about to continue conversation_id's turn; True only when the
+    host answered exactly {"ok": true} in time (it then judges the rest of the turn as the memory flush)."""
+    try:
+        e = env if env is not None else os.environ
+        if e.get("HANSA_CLASSIFIER_BYPASS") == "1" or not (conversation_id or "").strip():
+            return False
+        sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
+        if not sock_path:
+            return False
+        req = {"event": "memory_checkpoint", "payload": {"conversationId": conversation_id.strip()}, "meta": _meta(e)}
+        text = _roundtrip(sock_path, req, timeout_sec=MEMORY_CHECKPOINT_TIMEOUT_SEC, errors="strict")
+        data = json.loads(text) if text else None
+        return isinstance(data, dict) and data.get("ok") is True and not data.get("error")
+    except Exception:  # noqa: BLE001 - no confirmation: the Stop hook asks for no checkpoint
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     event = args[0] if args else "pre-tool-use"
@@ -209,8 +237,9 @@ def main(argv: list[str] | None = None) -> int:
 def launch(argv: list[str]) -> int:
     """`hansa agy-hook KIND EVENT`, the commands in <desk>/.agents/hooks.json (coord_antigravity.render_hooks_json),
     which hansa/__main__.py runs before the CLI's imports: `policy pre-tool-use|pre-invocation` here, and
-    `memory session-start|post-tool-use|stop` in hansa.project_memory.agy_hook, imported only for those. What each
-    hook does is as before: with no socket or no answer, pre-tool-use denies. Any other KIND answers `{}`."""
+    `memory session-start|post-tool-use|stop` in hansa.project_memory.agy_hook, imported only for those (its Stop
+    hook sends the checkpoint notice, confirm_memory_checkpoint). What each hook does is as before: with no socket
+    or no answer, pre-tool-use denies. Any other KIND answers `{}`."""
     kind, rest = (argv[0], argv[1:]) if argv else ("", [])
     if kind == "policy":
         return main(rest)

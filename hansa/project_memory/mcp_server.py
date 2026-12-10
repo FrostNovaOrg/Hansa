@@ -25,7 +25,7 @@ from hansa.project_memory.project import (  # noqa: E402
 from hansa.project_memory.store import (  # noqa: E402
     MAX_EPISODE_FILES, MAX_EPISODE_SUMMARY_BYTES, IndexReadError, append_log, apply_checkpoint, search_memory,
 )
-from hansa.project_memory.trigger import get_active_conversation  # noqa: E402
+from hansa.project_memory.trigger import get_active_conversation, save_origin_for  # noqa: E402
 
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
@@ -301,12 +301,18 @@ def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         files = arguments.get("files") if isinstance(arguments.get("files"), list) else []
         summary = str(arguments.get("episode_summary") or "")
         skip = bool(arguments.get("skip", False))
-        conv_id = str(
-            arguments.get("conversation_id")
-            or get_active_conversation(project.key)
+        known_conv = str(
+            get_active_conversation(project.key)
             or session_value("ANTIGRAVITY_CONVERSATION_ID")  # kept by hansa/__init__.py, not in os.environ
             or ""
         )
+        conv_id = str(arguments.get("conversation_id") or known_conv)
+        # the kind of turn the items are saved on comes from the session's own runtime state, never from an
+        # argument the model chose
+        try:
+            origin = save_origin_for(known_conv)
+        except (OSError, ValueError):
+            origin = "unknown"
         try:
             res = apply_checkpoint(
                 project,
@@ -316,6 +322,7 @@ def _handle_tool_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
                 skip=skip,
                 conversation_id=conv_id,
                 config=cfg,
+                origin=origin,
             )
         except IndexReadError as exc:
             return _error_result("refused", exc.strerror)

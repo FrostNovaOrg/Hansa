@@ -161,7 +161,7 @@ class ApprovalTuiTest(DeskCase):
             "auto_approve": {
                 "mode": "lockdown", "tier0_allow": 3, "tier0_deny": 2, "tier1_cache_hit": 4,
                 "tier2_allow": 5, "tier2_deny": 6,
-                "lockdown": {"count": 1, "sessions": [{"session_id": "coord-1", "reason": "Review required"}]},
+                "lockdown": {"active": True, "reason": "Review required", "role": "operator", "at": 1_800_000_000.0},
             },
             "challenges": [{"tool_call_id": "call-1"}],
             "keepalive": {"state": "paused", "paused_reason": "idle"},
@@ -171,7 +171,8 @@ class ApprovalTuiTest(DeskCase):
         self.assertFalse(asyncio.run(_handle_slash_command(host, "/status", lines.append)))
         status = "\n".join(lines)
         for detail in ("Auto-approval mode: lockdown", "Tier 0: 3 allow, 2 deny", "Tier 1: 4 cache hits",
-                       "Tier 2: 5 allow, 6 deny", "Lockdown: 1 active", "coord-1", "Active challenges: 1",
+                       "Tier 2: 5 allow, 6 deny", "Lockdown: active for the coordinator and all helpers",
+                       "tripped by operator", "Cause: Review required", "Active challenges: 1",
                        "Keepalive: paused (idle)", "Active helpers (2)", "scout (background)", "reviewer"):
             self.assertIn(detail, status)
         self.assertFalse(any(line.lstrip().startswith("{") for line in lines))
@@ -525,7 +526,7 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual(r4["decision"], "deny")
             self.assertIn("lockdown", r4["reason"])
             self.assertEqual(svc.metrics.circuit_breaker_trips, 1)
-            self.assertTrue(svc.is_locked_down("s1"))
+            self.assertTrue(svc.is_locked_down())
 
             # Audit log exists, mode 0600, redacts model free-text reason
             audit_lines = (self.desk.root / ".hansa" / "approval-audit.jsonl").read_text().splitlines()
@@ -739,7 +740,7 @@ class AutoApproveDeterministicTest(DeskCase):
             )
             trip = await self._ask(svc, "run_command", {"CommandLine": "terraform apply"}, sid="s-l", call_id="t")
             self.assertEqual(trip["decision"], "deny")
-            self.assertTrue(svc.is_locked_down("s-l"))
+            self.assertTrue(svc.is_locked_down())
             self.assertEqual([e["type"] for e in events], ["lockdown"])
             self.assertEqual(AlwaysDeny.calls, 1)
 
@@ -757,10 +758,182 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual(events[-1]["session_id"], "s-l")
             self.assertEqual(svc.metrics.turn_cancel_signals, 1)
 
-            # Other sessions are unaffected; clear_lockdown lifts it
-            self.assertFalse(svc.is_locked_down("s-other"))
-            self.assertTrue(svc.clear_lockdown("s-l"))
-            self.assertFalse(svc.is_locked_down("s-l"))
+            # Another session (a helper, a new conversation) is in the same lockdown; clear_lockdown lifts it for all
+            other = await self._ask(svc, "run_command", {"CommandLine": "make other"}, sid="s-other", call_id="o")
+            self.assertEqual(other["decision"], "deny")
+            self.assertIn("lockdown", other["reason"])
+            self.assertEqual(AlwaysDeny.calls, 1)
+            self.assertTrue(svc.clear_lockdown())
+            self.assertFalse(svc.is_locked_down())
+
+        asyncio.run(run())
+
+    class _DenyMarked:
+        """A stand-in reviewer: deny (high risk) for a command holding 'risky', allow (low risk) otherwise."""
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.during_review = None  # run inside a review, before its answer
+
+        async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+            self.calls += 1
+            if self.during_review is not None:
+                self.during_review()
+            risky = "risky" in evidence_json  # only the reviewed command holds the word
+            verdict = ({"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe."} if risky
+                       else {"decision": "allow", "risk": "low", "authorization": "high", "reason": "routine"})
+            return reviewer_answer(json.dumps(verdict), nonce), "m", 0.0
+
+        async def close(self):
+            return None
+
+    @property
+    def _lockdown_file(self) -> Path:
+        return self.desk.root / ".hansa" / "auto-review-lockdown.json"
+
+    def test_a_helpers_safety_denials_count_toward_the_coordinators_lockdown_and_lock_every_session(self) -> None:
+        events: list[dict] = []
+
+        async def run() -> None:
+            reviewer = self._DenyMarked()
+            svc = self._svc(reviewer, consecutive_denials_stop=3)
+            svc.on_lockdown = events.append
+            first = await self._ask(svc, "run_command", {"CommandLine": "make risky-1"}, sid="coord-1", call_id="c1")
+            self.assertEqual(first["decision"], "deny")
+            # two helpers, each in a session of its own: no fresh count for either
+            for n, sid in enumerate(("hlp-1", "hlp-2"), start=2):
+                res = await self._ask(svc, "run_command", {"CommandLine": f"make risky-{n}"}, sid=sid,
+                                      role="operator", call_id=f"h{n}")
+                self.assertEqual(res["decision"], "deny")
+            self.assertTrue(svc.is_locked_down())
+            self.assertEqual([(e["type"], e["session_id"], e["role"]) for e in events],
+                             [("lockdown", "hlp-2", "operator")])
+            calls = reviewer.calls
+            # the coordinator, both helpers and a helper started later are all locked; the reviewer is not asked
+            for sid, role in (("coord-1", "coordinator"), ("hlp-1", "operator"), ("hlp-3", "operator")):
+                res = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, sid=sid, role=role,
+                                      call_id=f"after-{sid}")
+                self.assertEqual(res["decision"], "deny", sid)
+                self.assertIn("coordinator and all its helpers", res["reason"])
+            self.assertEqual(reviewer.calls, calls)
+            self.assertEqual(svc.status_dict()["lockdown"]["role"], "operator")
+
+        asyncio.run(run())
+
+    def test_starting_a_helper_in_lockdown_is_denied_with_the_lockdown_message(self) -> None:
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER
+
+        async def run() -> None:
+            svc = self._svc(self._DenyMarked())
+            start = {"role": "operator", "task": "carry on"}
+            self.assertEqual((await self._ask(svc, MCP_HANSA_HELPER, start, call_id="h0"))["decision"], "auto_approve")
+            svc._enter_lockdown("coord-1", "coordinator", "repeated safety denials, last: unsafe.")
+            res = await self._ask(svc, MCP_HANSA_HELPER, start, sid="coord-1", call_id="h1")
+            self.assertEqual(res["decision"], "deny")
+            for words in ("in lockdown", "starting a helper", "Lockdown cause: repeated safety denials"):
+                self.assertIn(words, res["reason"])
+            row = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((row["tool"], row["decision"], row["source"]), (MCP_HANSA_HELPER, "deny", "lockdown"))
+            self.assertEqual(svc.metrics.lockdown_denials, 1)
+            self.assertTrue(svc.clear_lockdown())
+            self.assertEqual((await self._ask(svc, MCP_HANSA_HELPER, start, call_id="h2"))["decision"], "auto_approve")
+
+        asyncio.run(run())
+
+    def test_a_restart_on_the_same_desk_starts_locked_from_the_file_and_an_unreadable_file_locks(self) -> None:
+        from hansa.auto_approve.service import LOCKDOWN_FILE_NAME
+
+        now = [1_800_000_000.0]
+
+        async def run() -> None:
+            first = AutoApprovalService(
+                desk_root=self.desk.root, authorized_repos=[self.repo_dir], backend=self._DenyMarked(),
+                policy_config={"enabled": True, "two_stage": False, "consecutive_denials_stop": 1},
+                clock=lambda: now[0],
+            )
+            await self._ask(first, "run_command", {"CommandLine": "make risky"}, sid="hlp-1", role="operator",
+                            call_id="trip")
+            saved = json.loads(self._lockdown_file.read_text(encoding="utf-8"))
+            self.assertEqual((saved["role"], saved["at"]), ("operator", now[0]))
+            self.assertIn("repeated safety denials", saved["reason"])
+            self.assertEqual([p.name for p in self._lockdown_file.parent.iterdir() if p.name.endswith(".tmp")], [])
+            # a restart: a new service on the same desk, a new conversation id, another day
+            now[0] += 86_400
+            reviewer = self._DenyMarked()
+            again = self._svc(reviewer)
+            self.assertTrue(again.is_locked_down())
+            self.assertEqual({k: again.lockdown_status()[k] for k in ("role", "at")}, {"role": "operator",
+                                                                                      "at": 1_800_000_000.0})
+            res = await self._ask(again, "run_command", {"CommandLine": "make docs"}, sid="coord-new", call_id="n1")
+            self.assertEqual((res["decision"], reviewer.calls), ("deny", 0))
+            self.assertIn("Lockdown cause: repeated safety denials", res["reason"])
+            self.assertTrue(again.clear_lockdown())
+            self.assertFalse(self._lockdown_file.exists())
+            self.assertFalse(self._svc(reviewer).is_locked_down())
+
+        asyncio.run(run())
+        # a file that is there but cannot be read, or does not hold a reason, a role and a time: locked (fail-closed)
+        bad = {
+            "not JSON": ("{half", "malformed"),
+            "a list": ("[]", "malformed"),
+            "no time": (json.dumps({"reason": "r", "role": "operator"}), "malformed"),
+            "a time that is no number": (json.dumps({"reason": "r", "role": "operator", "at": "noon"}), "malformed"),
+            "an empty reason": (json.dumps({"reason": " . ", "role": "operator", "at": 1}), "malformed"),
+            "not UTF-8": (b"\xff\xfe{", "could not be read"),
+            "a folder": (None, "could not be read"),
+        }
+        for name, (content, words) in bad.items():
+            with self.subTest(file=name):
+                if content is None:
+                    self._lockdown_file.mkdir()
+                elif isinstance(content, bytes):
+                    self._lockdown_file.write_bytes(content)
+                else:
+                    self._lockdown_file.write_text(content, encoding="utf-8")
+                svc = self._svc(self._DenyMarked())
+                self.assertTrue(svc.is_locked_down())
+                lock = svc.status_dict()["lockdown"]
+                self.assertEqual(svc.status_dict()["mode"], "lockdown")
+                for word in (words, "/autoreview unlock", LOCKDOWN_FILE_NAME):
+                    self.assertIn(word, lock["reason"])
+                res = asyncio.run(self._ask(svc, "run_command", {"CommandLine": "make docs"}, call_id="m"))
+                self.assertEqual(res["decision"], "deny")
+                if content is None:
+                    # the Principal's unlock cannot remove a folder: the lockdown stays
+                    self.assertFalse(svc.clear_lockdown())
+                    self.assertTrue(svc.is_locked_down())
+                    self._lockdown_file.rmdir()
+                self.assertTrue(svc.clear_lockdown())
+                self.assertFalse(self._lockdown_file.exists())
+
+    def test_lockdown_messages_end_in_one_full_stop(self) -> None:
+        async def run() -> None:
+            svc = self._svc(self._DenyMarked(), consecutive_denials_stop=1)
+            svc.on_lockdown = events.append
+            trip = await self._ask(svc, "run_command", {"CommandLine": "make risky"}, call_id="t")
+            locked = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, call_id="l")
+            return trip["reason"], locked["reason"]
+
+        events: list[dict] = []
+        trip, locked = asyncio.run(run())
+        self.assertIn("(unsafe). Auto-review is in lockdown", trip)
+        self.assertTrue(locked.endswith("(Lockdown cause: repeated safety denials, last: unsafe)."), locked)
+        self.assertFalse(events[0]["reason"].endswith("."))
+        for text in (trip, locked):
+            self.assertNotRegex(text, r"\.\)|\.\.")
+
+    def test_a_lockdown_that_starts_during_a_review_denies_the_allow_it_gives(self) -> None:
+        async def run() -> None:
+            reviewer = self._DenyMarked()
+            svc = self._svc(reviewer)
+            # another session trips the breaker while this call is in review
+            reviewer.during_review = lambda: svc._enter_lockdown("hlp-1", "operator", "test")
+            res = await self._ask(svc, "run_command", {"CommandLine": "make docs"}, sid="coord-1", call_id="r")
+            self.assertEqual((res["decision"], reviewer.calls), ("deny", 1))
+            self.assertIn("in lockdown", res["reason"])
+            row = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((row["decision"], row["source"]), ("deny", "lockdown"))
+            self.assertEqual(svc._cache, {})
 
         asyncio.run(run())
 
@@ -842,7 +1015,7 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual((status["timeout_ms"], status["last_timeout_stage"], status["deadline_timeouts"]),
                              (100, stall_at, 2))
             self.assertGreater(status["cooldown_remaining_sec"], 0)
-            self.assertEqual(svc.status_dict({"another"})["cooldown_remaining_sec"], 0)
+            self.assertGreater(svc.status_dict({"another"})["cooldown_remaining_sec"], 0)  # one cooldown for all
 
         for stall_at in ("lock_wait", "fast", "full"):
             with self.subTest(stage=stall_at):
@@ -1620,6 +1793,7 @@ class Batch3HardeningTest(DeskCase):
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod a"}, call_id="a3")
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod b"}, call_id="a4")  # trips
             await self.ask(svc, "run_command", {"CommandLine": "kubectl delete pod c"}, call_id="a5")  # lockdown
+            self.assertTrue(svc.clear_lockdown())  # the lockdown is the desk's: the services below would start locked
             off = AutoApprovalService(desk_root=self.desk.root, authorized_repos=[self.repo_dir],
                                       policy_config={"enabled": False})
             await self.ask(off, "run_command", {"CommandLine": "kubectl get pods"}, call_id="a6")
@@ -3517,6 +3691,66 @@ class Batch3HardeningTest(DeskCase):
                                             hard=hard), "a configured no-read path")
 
 
+class SecondStageRiskFloorTest(unittest.TestCase):
+    """When the full stage overturns a fast-stage ask or deny, the final risk is never lower than the fast stage's,
+    and the code-enforced risk x authorization rule decides on it."""
+
+    @staticmethod
+    def verdict(decision: str, risk: str, auth: str = "high") -> str:
+        return json.dumps({"decision": decision, "risk": risk, "authorization": auth, "reason": f"{decision}-{risk}"})
+
+    def classify(self, responses: list[str], two_stage: bool = True):
+        calls: list[str] = []
+        queue = list(responses)
+
+        async def run_stage(stage, nonce):
+            calls.append(stage)
+            return reviewer_answer(queue.pop(0), nonce), stage, 0.0
+
+        v = asyncio.run(classify_approval(run_stage, two_stage=two_stage, base_backoff_sec=0))
+        return v, calls
+
+    def test_fast_high_deny_needs_high_authorization_from_full_allow(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "high"), self.verdict("allow", "medium", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("deny", "high", "medium", ["fast", "full"]))
+        self.assertEqual(v.stage_reached, "full")
+        self.assertIn("risk and authorization", v.reason)
+
+    def test_fast_high_deny_overturned_keeps_high_risk(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "high"), self.verdict("allow", "medium", "high")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "high", "high", ["fast", "full"]))
+        self.assertEqual(v.reason, "allow-medium")  # the full stage's own reason
+
+    def test_fast_critical_ask_is_never_allowed(self) -> None:
+        v, calls = self.classify([self.verdict("ask", "critical"), self.verdict("allow", "low", "high")])
+        self.assertEqual((v.decision, v.risk, calls), ("deny", "critical", ["fast", "full"]))
+
+    def test_fast_medium_deny_overturned_keeps_medium_risk(self) -> None:
+        v, calls = self.classify([self.verdict("deny", "medium"), self.verdict("allow", "low", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "medium", "medium", ["fast", "full"]))
+
+    def test_unchanged_rows(self) -> None:
+        # ask, then a full-stage deny: the full stage's deny as it is, its own risk included
+        for risk in ("low", "medium", "high", "critical"):
+            v, calls = self.classify([self.verdict("ask", risk), self.verdict("deny", "low", "low")])
+            self.assertEqual((v.decision, v.risk, v.reason, calls), ("deny", "low", "deny-low", ["fast", "full"]))
+        # a critical fast-stage deny is final: the full stage does not run
+        v, calls = self.classify([self.verdict("deny", "critical")])
+        self.assertEqual((v.decision, v.risk, calls, v.stage_reached), ("deny", "critical", ["fast"], "fast"))
+        # a fast-stage allow on medium or high risk is confirmed as before
+        v, calls = self.classify([self.verdict("allow", "medium", "high"), self.verdict("allow", "low", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization, calls), ("allow", "medium", "medium", ["fast", "full"]))
+        v, _ = self.classify([self.verdict("allow", "high", "high"), self.verdict("allow", "high", "medium")])
+        self.assertEqual((v.decision, v.risk, v.authorization), ("deny", "high", "medium"))
+        v, _ = self.classify([self.verdict("allow", "high", "high"), self.verdict("allow", "medium", "high")])
+        self.assertEqual((v.decision, v.risk), ("allow", "high"))
+        # single-stage review: the full stage alone decides, on its own risk
+        v, calls = self.classify([self.verdict("allow", "medium", "medium")], two_stage=False)
+        self.assertEqual((v.decision, v.risk, calls, v.stage_reached), ("allow", "medium", ["full"], "full"))
+        v, calls = self.classify([self.verdict("allow", "high", "medium")], two_stage=False)
+        self.assertEqual((v.decision, calls), ("deny", ["full"]))
+
+
 class StaleReadsAndInputFileCacheTest(DeskCase):
     """An earlier read is shown to the reviewer only while its file still holds what was read, and a cached review
     is not reused once a file the command takes its input from has changed."""
@@ -3931,7 +4165,8 @@ class StaleReadsAndInputFileCacheTest(DeskCase):
         except OSError as exc:
             self.skipTest(f"this file system refuses a hard link here: {exc}")
         svc = self.svc(no_read_roots=[sealed])
-        self.assertFalse(svc._path_protected(str(link), self.work))  # the guard cannot see it by this name
+        # the guard cannot see the other name, so a file with more than one link counts as protected by its count
+        self.assertTrue(svc._path_protected(str(link), self.work))
         self.assertEqual(evmod.file_content_state(link), ("unknown", ""))
         self.assertEqual(self.cache_state("crontab jobs.txt", svc._path_protected), (False, ""))
         tb = self.transcript(svc, cwd=self.work)
@@ -3940,6 +4175,7 @@ class StaleReadsAndInputFileCacheTest(DeskCase):
         self.assertEqual(tb.tool_calls[-1].read_sha256, "")
         # once the other name is gone it is an ordinary file again
         (sealed / "jobs.txt").unlink()
+        self.assertFalse(svc._path_protected(str(link), self.work))
         self.assertEqual(evmod.file_content_state(link)[0], "file")
         self.assertTrue(self.cache_state("crontab jobs.txt", svc._path_protected)[0])
 
@@ -4636,6 +4872,235 @@ class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
         self.assert_approved("grep -r token notes/found")
 
 
+class ProtectedPathFormsTest(_RecursiveReadCase):
+    """Forms of a protected path the hard floor sees, for a read, a recursive read or folder search, and Hansa's own
+    guard before it hashes a file (`path_is_protected`): a path whose text passes through a link that a `..` then
+    leaves (`link/../file`), a protected root written in other letter case on a volume that ignores letter case,
+    and a regular file with more than one link (another of its names may lie in a protected place)."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # src/hop leads into the desk's secrets/, src/jump into the no-read folder (names a command's words do not
+        # give away): a `..` after either names the protected folder itself
+        (self.desk.root / "secrets" / "inner").mkdir()
+        (self.no_read / "inner").mkdir()
+        self.src = self.repo_dir / "src"
+        (self.src / "hop").symlink_to(self.desk.root / "secrets" / "inner")
+        (self.src / "jump").symlink_to(self.no_read / "inner")
+        self.nr = dict(no_read_roots=[self.no_read])
+
+    def ignoring_case(self) -> None:
+        (self.tmp / "case-probe").write_text("", encoding="utf-8")
+        if not (self.tmp / "CASE-PROBE").exists():
+            self.skipTest("this volume respects letter case: a root written in other letter case is another folder")
+
+    def test_a_path_through_a_link_and_then_dotdot_is_seen_where_it_opens(self) -> None:
+        for rel, what, text in (("hop/../key.txt", "protected path", "token-k"),
+                                ("jump/../key", "no-read path", "k")):
+            self.assertEqual((self.src / rel).read_text(encoding="utf-8"), text)  # the system opens the protected file
+            self.assert_floor_for_all("read_file", {"Path": str(self.src / rel)}, what, **self.nr)
+            self.assert_floor_for_all("run_command", {"CommandLine": f"cat src/{rel}"}, what, cwd=self.repo_dir,
+                                      **self.nr)
+            self.assertTrue(path_is_protected(f"src/{rel}", self.repo_dir, no_read_roots=[self.no_read]))
+        # the folder itself named that way: read recursively, searched, or a command's working folder
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r token src/hop/.."},
+                                  "protected path", cwd=self.repo_dir)
+        self.assert_floor_for_all("run_command", {"CommandLine": "ls src/jump/../"}, "no-read path",
+                                  cwd=self.repo_dir, **self.nr)
+        self.assert_floor_for_all("grep_search", {"SearchPath": str(self.src / "jump" / ".."), "Query": "k"},
+                                  "no-read path", **self.nr)
+        self.assert_floor_for_all("run_command", {"CommandLine": "cat key.txt", "Cwd": "src/hop/.."},
+                                  "protected path", cwd=self.repo_dir)
+        # a glob after it, and a write through it
+        self.assert_floor_for_all("run_command", {"CommandLine": "cat src/jump/../k*"}, "no-read path",
+                                  cwd=self.repo_dir, **self.nr)
+        self.assert_floor(self.tier0("write_file", {"TargetFile": str(self.src / "hop" / ".." / "new.txt"),
+                                                    "CodeContent": "x"}), "protected path")
+
+    def test_a_protected_root_in_other_letter_case_is_protected(self) -> None:
+        self.ignoring_case()
+        home = self.tmp / "home"
+        for rel in (".config/gh/hosts.yml", ".config/anthropic/key", ".config/git/credentials",
+                    "Library/Keychains/login.keychain-db"):
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text("token", encoding="utf-8")
+        kw = dict(agy_home=home, **self.nr)
+        for rel, root in ((".config/GH/hosts.yml", "~/.config/gh"), (".CONFIG/gh/hosts.yml", "~/.config/gh"),
+                          (".config/Anthropic/key", "~/.config/anthropic"),
+                          (".config/git/CREDENTIALS", "~/.config/git/credentials"),
+                          ("library/keychains/login.keychain-db", "~/Library/Keychains")):
+            self.assert_floor_for_all("read_file", {"Path": str(home / rel)}, root, **kw)
+            self.assert_floor_for_all("run_command", {"CommandLine": f"cat {home / rel}"}, root, **kw)
+            self.assertTrue(path_is_protected(str(home / rel), self.repo_dir, no_read_roots=[self.no_read],
+                                              agy_home=home))
+        upper = self.tmp / self.no_read.name.upper() / "key"
+        self.assert_floor_for_all("read_file", {"Path": str(upper)}, "no-read path", **kw)
+        # searched recursively from its parent written in other letter case, or reached by a glob
+        for command in (f"grep -r token {home}/.Config", f"rg token {home}/.CONFIG/GIT", f"find {home}/library -name x",
+                        f"ls -R {home}/LIBRARY", f"cat {home}/.Config/g*/hosts.yml"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "home credential path", **kw)
+        for folder in (home / ".CONFIG", home / "library"):
+            self.assert_floor_for_all("grep_search", {"SearchPath": str(folder), "Query": "token"}, "cannot search",
+                                      "home credential path", **kw)
+        outer = self.tmp / "outer"
+        (outer / "vault").mkdir(parents=True)
+        (outer / "vault" / "k").write_text("k", encoding="utf-8")
+        vault = dict(agy_home=home, no_read_roots=[outer / "vault"])
+        self.assert_floor_for_all("run_command", {"CommandLine": f"grep -r k {self.tmp / 'OUTER'}"}, "no-read path",
+                                  self.NARROWER, **vault)
+        self.assert_floor_for_all("read_file", {"Path": str(self.tmp / "Outer" / "VAULT" / "k")}, "no-read path",
+                                  **vault)
+
+    def test_the_disk_is_asked_whether_a_volume_ignores_letter_case(self) -> None:
+        from hansa.auto_approve import policy
+
+        (self.tmp / "case-probe" / "inner").mkdir(parents=True)
+        want = (self.tmp / "CASE-PROBE").exists()
+        # the deepest existing part of the root is asked about; a root not yet made is judged by its folder
+        self.assertEqual(policy._volume_ignores_case(str(self.tmp / "case-probe" / "inner" / "not-there" / "x")), want)
+
+    def test_a_respects_case_answer_for_a_root_not_yet_made_is_not_kept(self) -> None:
+        from hansa.auto_approve import policy
+
+        answers = unittest.mock.patch.dict(policy._CASE_ANSWERS, clear=True)
+        answers.start()
+        self.addCleanup(answers.stop)
+        (self.tmp / "case-probe").mkdir()
+        root = str(self.tmp / "case-probe" / "made-later")
+        real_lstat = os.lstat
+
+        def respecting_case(path, *a, **kw):  # the folder answers only to its own (lower-case) name
+            if os.path.basename(str(path)) == "CASE-PROBE":
+                raise FileNotFoundError(path)
+            return real_lstat(path, *a, **kw)
+
+        with unittest.mock.patch.object(os, "lstat", respecting_case):
+            self.assertFalse(policy._volume_ignores_case(root))
+        self.assertNotIn(root, policy._CASE_ANSWERS)
+        # asked again, now that the root is made, the disk answers afresh
+        Path(root).mkdir()
+        want = (self.tmp / "CASE-PROBE").exists()
+        self.assertEqual(policy._volume_ignores_case(root), want)
+        self.assertEqual(policy._CASE_ANSWERS[root], want)
+        # an answer for a root that exists is kept, whatever it is
+        with unittest.mock.patch.object(policy, "_ask_volume_case", side_effect=AssertionError("asked again")):
+            self.assertEqual(policy._volume_ignores_case(root), want)
+
+    def test_a_glob_in_other_letter_case_that_matches_nothing_still_reaches_a_root(self) -> None:
+        from hansa.auto_approve import policy
+
+        self.ignoring_case()
+        home = self.tmp / "home"
+        home.mkdir()  # holds no .config yet: the glob matches nothing on disk
+        hard = policy._hard_roots([], [home])
+        pattern = str(home / ".CONFIG" / "G?" / "hosts.yml")
+        self.assertEqual(policy._glob_including_hidden(pattern), [])
+        self.assertIn("~/.config/gh", policy._glob_reaches(pattern, hard))
+        for command in (f"cat {pattern}", f"ls {home}/.Config/G*", f"grep -r token {home}/LIBRARY/key*"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "home credential path", agy_home=home)
+        # the same glob in the letter case of an ordinary folder is judged as before
+        self.assertEqual(policy._glob_reaches(str(home / ".CONFIG" / "X?" / "a"), hard), "")
+
+    def test_a_file_with_more_than_one_link_counts_as_protected(self) -> None:
+        docs = self.repo_dir / "docs"
+        docs.mkdir()
+        copy = docs / "notes.txt"
+        try:
+            os.link(self.desk.root / "secrets" / "key.txt", copy)
+        except OSError as exc:
+            self.skipTest(f"this file system refuses a hard link here: {exc}")
+        (docs / "to-copy").symlink_to(copy)
+        for path in (copy, docs / "to-copy"):
+            self.assert_floor_for_all("read_file", {"Path": str(path)}, "hardlinked")
+            self.assertTrue(path_is_protected(str(path), self.repo_dir))
+        for command in ("cat docs/notes.txt", "head -n 1 docs/to-copy", "grep token docs/notes.txt",
+                        "grep -r token docs", "rg token docs", "find docs -name '*.md'", "ls -R docs"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "hardlinked", cwd=self.repo_dir)
+        self.assert_floor_for_all("grep_search", {"SearchPath": str(docs), "Query": "token"}, "cannot search",
+                                  "hardlinked")
+        # a folder search follows a link it meets to one
+        found = self.desk.root / "notes" / "found"
+        found.mkdir()
+        (found / "lnk").symlink_to(copy)
+        self.assert_floor_for_all("find_by_name", {"SearchDirectory": str(found), "Pattern": "*"}, "hardlinked")
+        # with one link again it is an ordinary file
+        for name in ("notes.txt", "to-copy"):
+            (docs / name).unlink()
+        copy.write_text("token\n", encoding="utf-8")
+        self.assertFalse(path_is_protected(str(copy), self.repo_dir))
+        for command in ("cat docs/notes.txt", "grep -r token docs"):
+            self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir).decision, "auto_approve", command)
+
+    def test_a_file_with_more_than_one_link_on_a_read_only_volume_is_judged_as_before(self) -> None:
+        docs = self.repo_dir / "docs"
+        docs.mkdir()
+        (docs / "tool").write_text("token\n", encoding="utf-8")
+        try:
+            os.link(docs / "tool", docs / "tool-2")
+        except OSError as exc:
+            self.skipTest(f"this file system refuses a hard link here: {exc}")
+        real_statvfs = os.statvfs
+        calls = (("read_file", {"Path": str(docs / "tool")}), ("run_command", {"CommandLine": "cat docs/tool"}),
+                 ("run_command", {"CommandLine": "grep -r token docs"}),
+                 ("grep_search", {"SearchPath": str(docs), "Query": "token"}))
+
+        def volume(flag):
+            def statvfs(path):
+                st = real_statvfs(self.tmp)
+                return unittest.mock.Mock(f_flag=flag(st.f_flag))
+            return statvfs
+
+        def unaskable(path):
+            raise OSError("cannot ask the volume")
+
+        # on a writable volume, and on one that cannot be asked, it is refused
+        for fake in (volume(lambda f: f & ~os.ST_RDONLY), unaskable):
+            with unittest.mock.patch.object(os, "statvfs", fake):
+                self.assertTrue(path_is_protected("docs/tool", self.repo_dir))
+                for tool, args in calls:
+                    self.assert_floor(self.tier0(tool, args, role="scout", cwd=self.repo_dir), "hardlinked")
+        # on a read-only volume no new link can be made there: it is judged as any file is
+        with unittest.mock.patch.object(os, "statvfs", volume(lambda f: f | os.ST_RDONLY)):
+            self.assertFalse(path_is_protected("docs/tool", self.repo_dir))
+            for tool, args in calls:
+                for role in self.ROLES:
+                    with self.subTest(tool=tool, args=args, role=role):
+                        v = self.tier0(tool, args, role=role, cwd=self.repo_dir)
+                        self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def test_system_programs_with_many_links_are_judged_as_before(self) -> None:
+        program = next((p for p in ("/usr/bin/git", "/usr/bin/python3", "/usr/bin/man") if os.path.isfile(p)
+                        and os.stat(p).st_nlink > 1 and os.statvfs(p).f_flag & os.ST_RDONLY), None)
+        if program is None:
+            self.skipTest("no program here with more than one link on a read-only system volume")
+        self.assertFalse(path_is_protected(program, self.repo_dir))
+        for command in (f"{program} --version", f"ls -l {program}"):
+            for role in self.ROLES:
+                with self.subTest(command=command, role=role):
+                    self.assertNotIn("hardlinked", self.cmd(command, role=role, cwd=self.repo_dir).reason)
+
+    def test_ordinary_paths_are_approved_as_before(self) -> None:
+        (self.src / "deep" / "inner").mkdir(parents=True)
+        (self.src / "deep" / "b.py").write_text("token = 2\n", encoding="utf-8")
+        (self.src / "to-inner").symlink_to(self.src / "deep" / "inner")
+        calls = (("read_file", {"Path": str(self.src / "a.py")}),
+                 ("read_file", {"Path": str(self.src / "to-inner" / ".." / "b.py")}),
+                 ("run_command", {"CommandLine": "cat src/a.py"}),
+                 ("run_command", {"CommandLine": "cat src/to-inner/../b.py"}),
+                 ("run_command", {"CommandLine": "cat b.py", "Cwd": "src/to-inner/.."}),
+                 ("run_command", {"CommandLine": "grep -rn token src"}),
+                 ("grep_search", {"SearchPath": str(self.src / "deep"), "Query": "token"}))
+        for tool, args in calls:
+            for role in self.ROLES:
+                with self.subTest(tool=tool, args=args, role=role):
+                    v = self.tier0(tool, args, role=role, cwd=self.repo_dir, **self.nr)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        for rel in ("src/a.py", "src/to-inner/../b.py"):
+            self.assertFalse(path_is_protected(rel, self.repo_dir, no_read_roots=[self.no_read]), rel)
+
+
 class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
     """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
     Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
@@ -4936,7 +5401,7 @@ class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
             # lockdown: the grant is kept, not redeemed, until the Principal unlocks
             svc._enter_lockdown("s-g7", "coordinator", "test")
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="g2", tb=tb))["decision"], "deny")
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             # an audit failure denies and restores the grant (nothing ran)
             with mock.patch("hansa.auto_approve.service.write_audit_record", side_effect=AuditError("ro")):
                 self.assertEqual((await self.ask(svc, "run_command", args, call_id="g3", tb=tb))["decision"], "deny")
@@ -5103,10 +5568,16 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
                 with self.subTest(tool=tool, args=args, patterns=patterns):
                     v = self.tier0(tool, args, always_ask_patterns=patterns)
                     self.assertEqual((v.decision, v.challengeable), ("deny", False))
-        # reads of an in-root, unprotected link or hardlink stay allowed
+        # while the file has two links, a read of it by either name, or through a link, is refused too: another name
+        # of a file with more than one link may lie in a protected place
         for name in ("link.md", "hard.md", "real.md"):
-            self.assertEqual(self.tier0("read_file", {"Path": str(notes / name)}).decision, "auto_approve", name)
+            v = self.tier0("read_file", {"Path": str(notes / name)})
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), name)
+            self.assertIn("hardlinked", v.reason)
         os.unlink(notes / "hard.md")
+        # reads of an in-root, unprotected link or file stay allowed
+        for name in ("link.md", "real.md"):
+            self.assertEqual(self.tier0("read_file", {"Path": str(notes / name)}).decision, "auto_approve", name)
         self.assertEqual(self.tier0("edit_file", {"Path": str(notes / "real.md")}).decision, "auto_approve")
 
         async def run() -> None:
@@ -5187,7 +5658,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             tripped = await self.ask(svc, "run_command", trip, call_id="d2", tb=tb)
             self.assertEqual(tripped["decision"], "deny")
             self.assertIn("circuit breaker", tripped["reason"])
-            self.assertTrue(svc.is_locked_down("s-g7"))
+            self.assertTrue(svc.is_locked_down())
             self.assertEqual([c.tool_call_id for c in seen], ["d1", "d2"])
             self.assertEqual(order[-1], "lockdown:['d1', 'd2']")
             self.assertIsNotNone(svc.challenges.approve_once("d2"))
@@ -5195,7 +5666,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             locked = await self.ask(svc, "run_command", trip, call_id="d3", tb=tb)
             self.assertEqual(locked["decision"], "deny")
             self.assertEqual((len(backend.calls), svc.metrics.principal_grants), (calls, 0))
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             ok = await self.ask(svc, "run_command", trip, call_id="d4", tb=tb)
             self.assertEqual((ok["decision"], len(backend.calls), svc.metrics.principal_grants),
                              ("auto_approve", calls, 1))
@@ -5205,7 +5676,7 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
             seen2: list = []
             svc2 = self.svc(crit, challenges=seen2, consecutive_denials_stop=1)
             r = await self.ask(svc2, "run_command", {"CommandLine": "kubectl delete ns prod"}, call_id="c1", tb=tb)
-            self.assertEqual((r["decision"], svc2.is_locked_down("s-g7"), seen2), ("deny", True, []))
+            self.assertEqual((r["decision"], svc2.is_locked_down(), seen2), ("deny", True, []))
 
         asyncio.run(run())
 
@@ -5452,7 +5923,7 @@ class ApprovalPolicyFourthRoundTest(ApprovalPolicyUpgradeTest):
             self.assertIsNotNone(svc.challenges.approve_once("lk1"))
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk2"))["decision"], "deny")
             self.assertEqual(svc.metrics.principal_grants, 0)
-            self.assertTrue(svc.clear_lockdown("s-g7"))
+            self.assertTrue(svc.clear_lockdown())
             self.assertEqual((await self.ask(svc, "run_command", args, call_id="lk3"))["decision"], "auto_approve")
             self.assertEqual(svc.metrics.principal_grants, 1)
 
@@ -6299,6 +6770,132 @@ class PushPublishSharedRulesTest(_ApprovalPolicyCase):
                     self.assertEqual(self.cmd(command).decision, "review")
 
 
+class EnvironmentPrintFloorTest(_ApprovalPolicyCase):
+    """Tier 0 refuses a command that prints the environment (env, printenv, export -p, declare -x/-p, set with no
+    arguments, ps e, /proc/<pid>/environ, npm run env) for every role on every kind of turn: chained, wrapped,
+    substituted and in a shell's script. env counts only where a command runs; a word `env` that names something,
+    plain quoted text and a command that uses one variable are judged as before."""
+
+    FORMS = (
+        "env", "printenv", "printenv GITHUB_TOKEN", "export -p", "export", "declare -x", "declare -p",
+        "declare -p HOME", "typeset -x", "set", "cat /proc/self/environ", "cat /proc/1234/environ",
+        "tr '\\0' '\\n' < /proc/self/environ", "ps e", "ps eww", "ps auxeww", "ps -p 1 e", "ps -E -o command",
+    )
+    WRAPPED = (
+        "ls && env", "true; printenv | grep KEY", "git status\nprintenv", "nice -n 5 env", "timeout 5 printenv",
+        "xargs env < /dev/null", "nohup env > out.txt", "/usr/bin/env", "/usr/bin/printenv HOME", "env -i",
+        "env -u HOME", "env -uS", "FOO=1 env", "PRINTENV", "find . -exec printenv \\;",
+        "git -c core.pager=printenv log", "command export -p", "builtin set", "eval set", "eval 'export -p'",
+        "if true; then set; fi", "{ set; }", "(declare -x)", "FOO=1 export", "bash -c set", "sh -lc 'export -p'",
+        "sh -c 'env'", "bash -c \"printenv\"", "echo $(printenv)", "echo \"$(env)\"", "echo `export -p`",
+        "'env'", "\"printenv\"", "p\\rintenv", "pri''ntenv HOME", "$'printenv'", "cd /proc/self && cat environ",
+        "python3 -c \"print(open('/proc/self/environ').read())\"", "cat /proc/*/environ", "hansa status; env",
+    )
+    ROLES = ("coordinator", "operator", "scout", "reviewer")
+    TURNS = ("principal", "hansa_untrusted", "system")
+
+    def assert_env_deny(self, command: str, **kw) -> None:
+        v = self.cmd(command, **kw)
+        self.assertEqual((v.decision, v.challengeable), ("deny", False), (command, kw))
+        self.assertIn("prints the environment", v.reason, (command, kw))
+
+    def test_each_printing_form_is_refused_for_every_role_and_turn(self) -> None:
+        for command in self.FORMS:
+            for role in self.ROLES:
+                for origin in self.TURNS:
+                    with self.subTest(command=command, role=role, origin=origin):
+                        self.assert_env_deny(command, role=role, origin=origin)
+
+    def test_chained_wrapped_substituted_and_quoted_forms_are_refused(self) -> None:
+        for command in self.WRAPPED:
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+
+    def test_a_working_folder_under_proc_counts_for_environ(self) -> None:
+        self.assert_env_deny("cat environ", cwd=Path("/proc/self"))
+
+    def test_each_form_is_refused_without_asking_the_model(self) -> None:
+        async def run() -> None:
+            backend = RecordingBackend(ALLOW_LOW)
+            seen: list = []
+            svc = self.svc(backend, challenges=seen)
+            n = 0
+            for command in (*self.FORMS, "sh -c 'printenv'", "ls && env"):
+                for role in ("coordinator", "operator"):
+                    n += 1
+                    res = await self.ask(svc, "run_command", {"CommandLine": command}, call_id=f"env{n}", role=role)
+                    self.assertEqual(res["decision"], "deny", (command, role))
+                    self.assertIn("prints the environment", res["reason"], (command, role))
+            self.assertEqual((backend.calls, seen), ([], []))
+
+        asyncio.run(run())
+
+    def test_one_variable_and_ordinary_uses_are_judged_as_before(self) -> None:
+        for command in (
+            'echo "$HOME"', 'cd "$TMPDIR"', "ls \"$TMPDIR\"", "env FOO=1 make test", "env -u FOO python3 -m unittest",
+            "env -S 'make test'", "export FOO=bar", "export PATH", "declare -x FOO=1", "declare -i n=1",
+            "set -euo pipefail", "set -- a b", "ps aux", "ps -ef", "ps -o pid,user,etime -p 1", "ps axo pid,etime",
+            "cat /proc/cpuinfo", "ls /proc", "echo set up", "git grep export", "npm run env-check",
+            "hansa add lane-a 'check that printenv is refused'",
+        ):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role)
+                    self.assertNotIn("prints the environment", v.reason)
+        # a reading command's patterns are not commands
+        for command in ("grep -rn printenv notes", "rg 'export -p' notes", "grep -rn 'declare -x' notes"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "auto_approve")
+
+    def test_env_where_a_command_runs_is_refused(self) -> None:
+        """env where the shell runs it: in a command substitution (also in a hansa command's double-quoted text), as
+        the command of a wrapper, find -exec or a shell's script; and npm's own env script."""
+        from hansa.auto_approve import policy
+
+        for command in (
+            'hansa add "text $(printenv) more"', 'hansa add "$(env)"', "echo `env`", "xargs env",
+            "find . -exec env \\;", "bash -c 'env'", "npm run env", "npm --silent run env", "exec env", "eval env",
+            "time make env", "env -S 'env -0'", "watch -n 1 env", "timeout 5 nice env", "diff <(env) notes/a",
+            "echo done > notes/out.txt; env", "ls | xargs -0 env",
+        ):
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    self.assert_env_deny(command, role=role)
+        # sudo is refused earlier by the destructive-command rule; the environment reading refuses it as well
+        v = self.cmd("sudo env")
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+        self.assertEqual(policy._env_print_refusal("sudo env", self.desk.root), policy.ENV_PRINT_REASON)
+
+    def test_a_word_env_that_runs_nothing_is_judged_as_before(self) -> None:
+        """A word `env` that names a folder, a target, a branch, a pattern, a setting or task text, and the
+        builtins' function listings: each command gets the verdict it gets with the environment check switched off,
+        for a coordinator and a helper."""
+        from hansa.auto_approve import policy
+
+        commands = (
+            "cd env", "mkdir env", "python3 -m venv env", "uv venv env", "make env", "git checkout env",
+            "git grep -n env", "git log --grep env", "git log -S env", "git diff -- env", "pytest -k env",
+            "ps aux | grep env", "pip list | grep -i env", "hansa status | grep env",
+            "declare -f", "declare -F", "typeset -f",
+            'hansa lane set L env "PIP_CACHE_DIR=$HOME/x"', 'cd D && hansa lane set L env "A=1"',
+            '/full/path/to/bin/hansa lane set L env "A=1"',
+            'hansa add lane-a "Set up the env\nenv\nthen run the tests"',
+            'hansa add lane-a "env is the first word of this line\nand this line ends with env\nkeep $HOME"',
+            "hansa add lane-a 'env\nthis line ends with env'",
+            "echo done > env", "command -v env", "echo 'use `env` to see it'",
+        )
+        for command in commands:
+            for role in ("coordinator", "operator"):
+                with self.subTest(command=command, role=role):
+                    v = self.cmd(command, role=role)
+                    with unittest.mock.patch.object(policy, "_env_print_refusal", return_value=""):
+                        before = self.cmd(command, role=role)
+                    self.assertNotIn("prints the environment", v.reason)
+                    self.assertEqual((v.decision, v.reason, v.challengeable),
+                                     (before.decision, before.reason, before.challengeable))
+
+
 class UntrustedReleaseQuotedWordsTest(_ApprovalPolicyCase):
     """On a [hansa] turn a `hansa release` inside a chained or wrapped command is refused as the shell reads it:
     quotes and backslashes inside the two words do not hide them."""
@@ -6908,6 +7505,8 @@ class ReviewFailureTest(_ApprovalPolicyCase):
             "tool_call_cancelled": answer("allow", "cut short", hit_max_turns=True, tool_calls_count=1,
                                           stop_reason="cancelled"),
             "turn_limit": answer("allow", "cut short", stop_reason="max_turn_requests"),
+            # a turn cancelled before it ended, with no tool call: its allow is not an answer either
+            "turn_cancelled": answer("allow", "cut short", stop_reason="cancelled"),
         }
         for kind, first in first_turns.items():
             with self.subTest(kind=kind):
@@ -6996,10 +7595,10 @@ class ReviewFailureTest(_ApprovalPolicyCase):
             self.assertEqual(len(reviewer.requests), 1)  # the reviewer answered: its answer is final, not asked again
             for word in ("several_verdicts", "stage full", "model stand-in", "counts toward lockdown"):
                 self.assertIn(word, first["reason"])
-            self.assertFalse(svc.is_locked_down("s-g7"))
+            self.assertFalse(svc.is_locked_down())
             second = await self.ask(svc, "run_command", {"CommandLine": "kubectl get nodes"}, call_id="v2")
             self.assertEqual(len(reviewer.requests), 2)
-            self.assertTrue(svc.is_locked_down("s-g7"))  # two such answers in a row trip the breaker
+            self.assertTrue(svc.is_locked_down())  # two such answers in a row trip the breaker
             self.assertIn("circuit breaker tripped", second["reason"])
             self.assertEqual([e["type"] for e in lockdowns], ["lockdown"])
             self.assertEqual((svc.metrics.circuit_breaker_trips, svc.metrics.internal_errors), (1, 0))
@@ -7062,6 +7661,26 @@ class ReviewFailureTest(_ApprovalPolicyCase):
                 self.assertEqual((row["source"], row["failure"], row["stage"], row["model"]),
                                  (source, kind, "full", "full-model"))
                 self.assertEqual(status["last_review_failure"], {"kind": kind, "stage": "full", "model": "full-model"})
+
+    def test_the_model_name_of_a_review_that_answered_gets_the_same_check_as_a_failed_ones(self) -> None:
+        class Reviewer:
+            def __init__(self, model, decision):
+                self.model, self.decision = model, decision
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                verdict = verdict_text("allow") if self.decision == "allow" else verdict_text("deny", "high", "low")
+                return fill_answer(verdict, nonce), self.model, 0.0
+
+        names = {"gemini-4-neon": "gemini-4-neon", "m\nforged line": "", "<b>m</b>": "", "m" * 200: "", "": ""}
+        for decision, outcome in (("allow", "auto_approve"), ("deny", "deny")):
+            for given, recorded in names.items():
+                with self.subTest(decision=decision, model=given[:12]):
+                    self.audit.unlink(missing_ok=True)
+                    svc = self.svc(Reviewer(given, decision))
+                    res = asyncio.run(self.ask(svc, "run_command", self.REVIEWED, call_id="m"))
+                    self.assertEqual(res["decision"], outcome)
+                    row, = [r for r in self.audit_rows() if r["tier"] == 2]
+                    self.assertEqual((row["source"], row["model"]), ("model", recorded))
 
     def test_internal_errors_count_a_review_with_no_answer_and_autoreview_names_it(self) -> None:
         from hansa.acp_host.tui import _show_autoreview
