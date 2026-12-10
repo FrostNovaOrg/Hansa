@@ -14,7 +14,8 @@ Two built-in backends:
 2. `HTTPClassifierBackend` (**Opt-in**):
    Stdlib `urllib.request` direct HTTP backend supporting Gemini API (`GEMINI_API_KEY`),
    Anthropic API (`ANTHROPIC_API_KEY`), and any OpenAI-compatible endpoint (DeepSeek, Qwen,
-   local Ollama/vLLM) with exact token/USD estimation. API keys travel only in request headers
+   local Ollama/vLLM). Each request reports its estimated USD cost, whatever its outcome: from the usage the
+   provider reported, or a cautious estimate when it reported none. API keys travel only in request headers
    (`x-goog-api-key`, `x-api-key`, `Authorization`), never in the URL. A redirect answer is not followed, so
    those headers and the evidence go to the configured host only: the review fails as a provider error.
 
@@ -34,7 +35,9 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import math
 import os
+import socket
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -42,7 +45,7 @@ from typing import Any, Protocol
 
 from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import ACPProcessDriver
-from .classifier import ReviewFailure, ReviewStage, build_stage_prompt
+from .classifier import ReviewFailure, ReviewStage, build_stage_prompt, new_review_nonce
 
 try:
     from acp import RequestError as _ACPRequestError
@@ -377,17 +380,32 @@ class AgyACPClassifierBackend:
         await self.reset()
 
 
-# Approximate list prices (USD per 1M tokens) for HTTP budget guardrails
+# Approximate list prices (USD per 1M tokens: input, output) for the daily review budget; a model not listed here
+# is priced at _DEFAULT_HTTP_PRICE.
 _HTTP_PRICES: dict[str, tuple[float, float]] = {
     "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.30, 2.50),
     "claude-haiku-4-5": (1.00, 5.00),
     "claude-sonnet-4-5": (3.00, 15.00),
 }
+_DEFAULT_HTTP_PRICE: tuple[float, float] = (0.20, 0.80)
+# A stage's output allowance (the request's max_tokens): the most output tokens it can be billed for.
+_HTTP_MAX_TOKENS: dict[str, int] = {"fast": 256, "full": 512}
+# For a request that reported no usage, every this many bytes of prompt count as one input token: fewer bytes per
+# token than tokenizers take for English text or code (about four), and about one token per CJK character.
+_ESTIMATE_BYTES_PER_TOKEN = 3
+# The usage fields each provider reports: (input token fields, output token fields). Anthropic's cache writes and
+# reads count as input at the full input price, Gemini's thinking tokens as output.
+_USAGE_FIELDS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
+    "gemini": ("usageMetadata", ("promptTokenCount",), ("candidatesTokenCount", "thoughtsTokenCount")),
+    "anthropic": ("usage", ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"),
+                  ("output_tokens",)),
+    "openai_compatible": ("usage", ("prompt_tokens",), ("completion_tokens",)),
+}
 
 
 def _estimate_http_cost(model: str, in_tokens: int, out_tokens: int) -> float:
-    in_p, out_p = (0.20, 0.80)
+    in_p, out_p = _DEFAULT_HTTP_PRICE
     for prefix, rates in _HTTP_PRICES.items():
         if model.startswith(prefix):
             in_p, out_p = rates
@@ -395,8 +413,51 @@ def _estimate_http_cost(model: str, in_tokens: int, out_tokens: int) -> float:
     return (in_tokens * in_p + out_tokens * out_p) / 1_000_000.0
 
 
+def _estimate_unreported_cost(model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> float:
+    """A cautious cost for a request that went out and reported no usage (a timeout before any answer, an answer
+    without usage): its system and user prompt at one input token per _ESTIMATE_BYTES_PER_TOKEN bytes of UTF-8,
+    rounded up, and the stage's whole output allowance as output, at the model's price (_estimate_http_cost)."""
+    in_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
+    in_tokens = -(-in_bytes // _ESTIMATE_BYTES_PER_TOKEN)
+    return _estimate_http_cost(model, in_tokens, max_tokens)
+
+
+def _reported_tokens(data: object, provider: str) -> tuple[int, int] | None:
+    """The input and output tokens a provider's answer reports, or None when it reports no usage (no usage object,
+    none of its token fields, or a field that is not a non-negative number)."""
+    usage_key, in_fields, out_fields = _USAGE_FIELDS.get(provider, _USAGE_FIELDS["openai_compatible"])
+    usage = data.get(usage_key) if isinstance(data, dict) else None
+    if not isinstance(usage, dict) or not any(f in usage for f in (*in_fields, *out_fields)):
+        return None
+    totals = []
+    for fields in (in_fields, out_fields):
+        total = 0
+        for name in fields:
+            value = usage.get(name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                return None
+            total += int(value)
+        totals.append(total)
+    return totals[0], totals[1]
+
+
+def _never_sent(exc: BaseException) -> bool:
+    """Whether a failed request never reached the provider (the connection was refused, or the host name did not
+    resolve): nothing can have been billed for it."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+
+
 class HTTPClassifierBackend:
-    """Opt-in direct HTTP classifier backend (Gemini / Anthropic / OpenAI-compatible)."""
+    """Opt-in direct HTTP classifier backend (Gemini / Anthropic / OpenAI-compatible).
+
+    Every request that may have been billed reports its cost, whatever its outcome: an answer returns it, and a
+    failure carries it on the ReviewFailure it raises (`cost_usd`). The cost comes from the usage the provider
+    reported; a request that went out and reported none (a timeout before any answer, an answer without usage)
+    costs a cautious estimate (_estimate_unreported_cost). An error status from the provider, and a request that
+    never went out (no key, the connection refused, a host name that did not resolve), cost nothing."""
 
     def __init__(
         self,
@@ -419,6 +480,13 @@ class HTTPClassifierBackend:
         """The model a stage is configured to review with (named in a failure of that stage)."""
         return self.fast_model if stage == "fast" else self.full_model
 
+    def unreported_call_cost(self, stage: ReviewStage, evidence_json: str, extra_policy: str = "") -> float:
+        """The cautious estimate for one request of `stage` on this evidence that reports no usage: what the service
+        counts for a request the review's deadline cut off while it was out."""
+        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=new_review_nonce())
+        return _estimate_unreported_cost(self.stage_model(stage), system_prompt, user_prompt,
+                                         _HTTP_MAX_TOKENS.get(stage, _HTTP_MAX_TOKENS["full"]))
+
     def _api_key(self) -> str:
         if self.api_key_env:
             return os.environ.get(self.api_key_env, "")
@@ -429,20 +497,14 @@ class HTTPClassifierBackend:
         }
         return os.environ.get(defaults.get(self.provider, ""), "")
 
-    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str, nonce: str) -> tuple[str, str, float]:
-        # build_stage_prompt redacts the evidence (for every backend) and adds the nonce after it, in the user
-        # prompt; the system prompt stays fixed (and cached).
-        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=nonce)
-        model = self.fast_model if stage == "fast" else self.full_model
+    def _request(self, model: str, system_prompt: str, user_prompt: str, max_tokens: int) -> urllib.request.Request:
         key = self._api_key()
-        max_tokens = 256 if stage == "fast" else 512
-
         if self.provider == "gemini":
             if not key:
                 raise RuntimeError("GEMINI_API_KEY is not set for HTTP Gemini classifier")
             base = self.base_url or "https://generativelanguage.googleapis.com/v1beta"
             url = f"{base}/models/{model}:generateContent"  # the key goes in a header, never the URL
-            body = {
+            body: dict[str, Any] = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                 "generationConfig": {
@@ -451,28 +513,8 @@ class HTTPClassifierBackend:
                     "responseMimeType": "application/json",
                 },
             }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json", "x-goog-api-key": key},
-                method="POST",
-            )
-            with _urlopen(req, timeout=self.timeout_sec) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            candidate = (data.get("candidates") or [{}])[0]
-            if candidate.get("finishReason") == "MAX_TOKENS":
-                raise ReviewFailure("turn_limit", stage=stage, model=model)
-            parts = (candidate.get("content") or {}).get("parts") or []
-            text = "".join(str(p.get("text") or "") for p in parts)
-            usage = data.get("usageMetadata") or {}
-            cost = _estimate_http_cost(
-                model,
-                int(usage.get("promptTokenCount") or 0),
-                int(usage.get("candidatesTokenCount") or 0),
-            )
-            return text, model, cost
-
-        if self.provider == "anthropic":
+            headers = {"Content-Type": "application/json", "x-goog-api-key": key}
+        elif self.provider == "anthropic":
             if not key:
                 raise RuntimeError("ANTHROPIC_API_KEY is not set for HTTP Anthropic classifier")
             base = self.base_url or "https://api.anthropic.com"
@@ -484,58 +526,72 @@ class HTTPClassifierBackend:
                 "system": [{"type": "text", "text": system_prompt, "cache_control": {"type": "ephemeral"}}],
                 "messages": [{"role": "user", "content": user_prompt}],
             }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": key,
-                    "anthropic-version": "2023-06-01",
-                },
-                method="POST",
-            )
-            with _urlopen(req, timeout=self.timeout_sec) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            }
+        else:  # openai_compatible (OpenAI, DeepSeek, Qwen, local Ollama/vLLM)
+            base = self.base_url or "https://api.openai.com/v1"
+            url = f"{base}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            body = {
+                "model": model,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+        return urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+
+    def _answer_text(self, data: Any, stage: ReviewStage, model: str) -> str:
+        """The reviewer's text in a provider's answer; a turn stopped at the output limit raises turn_limit."""
+        if self.provider == "gemini":
+            candidate = (data.get("candidates") or [{}])[0]
+            if candidate.get("finishReason") == "MAX_TOKENS":
+                raise ReviewFailure("turn_limit", stage=stage, model=model)
+            parts = (candidate.get("content") or {}).get("parts") or []
+            return "".join(str(p.get("text") or "") for p in parts)
+        if self.provider == "anthropic":
             if data.get("stop_reason") == "max_tokens":
                 raise ReviewFailure("turn_limit", stage=stage, model=model)
             blocks = data.get("content") or []
-            text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
-            usage = data.get("usage") or {}
-            cost = _estimate_http_cost(
-                model,
-                int(usage.get("input_tokens") or 0),
-                int(usage.get("output_tokens") or 0),
-            )
-            return text, model, cost
-
-        # openai_compatible (OpenAI, DeepSeek, Qwen, local Ollama/vLLM)
-        base = self.base_url or "https://api.openai.com/v1"
-        url = f"{base}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-        body = {
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-        with _urlopen(req, timeout=self.timeout_sec) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            return "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") == "length":
             raise ReviewFailure("turn_limit", stage=stage, model=model)
-        text = str((choice.get("message") or {}).get("content") or "")
-        usage = data.get("usage") or {}
-        cost = _estimate_http_cost(
-            model,
-            int(usage.get("prompt_tokens") or 0),
-            int(usage.get("completion_tokens") or 0),
-        )
+        return str((choice.get("message") or {}).get("content") or "")
+
+    def _call_sync(self, stage: ReviewStage, evidence_json: str, extra_policy: str, nonce: str) -> tuple[str, str, float]:
+        # build_stage_prompt redacts the evidence (for every backend) and adds the nonce after it, in the user
+        # prompt; the system prompt stays fixed (and cached).
+        system_prompt, user_prompt = build_stage_prompt(evidence_json, stage, extra_policy, nonce=nonce)
+        model = self.stage_model(stage)
+        max_tokens = _HTTP_MAX_TOKENS.get(stage, _HTTP_MAX_TOKENS["full"])
+        req = self._request(model, system_prompt, user_prompt, max_tokens)  # raises before sending: nothing billed
+        estimate = _estimate_unreported_cost(model, system_prompt, user_prompt, max_tokens)
+        try:
+            with _urlopen(req, timeout=self.timeout_sec) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError:
+            raise  # an error status from the provider: not billed, and it reports no usage
+        except Exception as exc:  # noqa: BLE001 - named by kind in evaluate, with what the request may have cost
+            if _never_sent(exc):
+                raise
+            raise ReviewFailure(_http_failure_kind(exc), stage=stage, model=model, cost_usd=estimate) from exc
+        tokens = _reported_tokens(data, self.provider)
+        cost = estimate if tokens is None else _estimate_http_cost(model, *tokens)
+        try:
+            text = self._answer_text(data, stage, model)
+        except ReviewFailure as exc:
+            exc.cost_usd = cost  # billed though it holds no verdict (a turn stopped at the output limit)
+            raise
+        except Exception as exc:  # noqa: BLE001 - an answer of a shape the provider does not send
+            raise ReviewFailure(_http_failure_kind(exc), stage=stage, model=model, cost_usd=cost) from exc
         return text, model, cost
 
     async def evaluate(

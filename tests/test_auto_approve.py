@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -1121,6 +1122,234 @@ class AutoApproveDeterministicTest(DeskCase):
             self.assertEqual((svc.metrics.ledger_hits, len(backend.calls)), (1, 4))
 
         asyncio.run(run())
+
+
+class ReviewSpendBudgetTest(DeskCase):
+    """The paid HTTP backend's daily review budget: every billed request counts, whatever its outcome; a request that
+    reported no usage counts a cautious estimate; the day's spend is kept under .hansa/ across restarts, and a spend
+    file that cannot be taken up counts as today's limit reached."""
+
+    NOW = 1_800_000_000.0
+    CUT = json.dumps({"choices": [{"message": {"content": '{"decision": "al'}, "finish_reason": "length"}],
+                      "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0}})
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo_dir = self.tmp / "lane-repo"
+        self.repo_dir.mkdir()
+        (self.desk.root / ".hansa").mkdir(exist_ok=True)
+        self.spend_file = self.desk.root / ".hansa" / "auto-review-spend.json"
+        self.now = [self.NOW]
+        self.alerts: list[dict] = []
+
+    def svc(self, backend, **config) -> AutoApprovalService:
+        cfg = {"enabled": True, "two_stage": False, "max_usd_per_day": 0.5}
+        cfg.update(config)
+        return AutoApprovalService(
+            desk_root=self.desk.root, authorized_repos=[self.repo_dir], policy_config=cfg, backend=backend,
+            on_alert=self.alerts.append, clock=lambda: self.now[0],
+        )
+
+    async def ask(self, svc, command: str, call_id: str) -> dict:
+        tb = TranscriptBuffer()
+        tb.record_principal_request("Do the routine work on the desk")
+        return await svc.evaluate_pre_tool_use(
+            session_id="s-b", role="coordinator", tool_call_id=call_id, tool_name="run_command",
+            args={"CommandLine": command}, cwd=self.desk.root, turn_origin="principal", transcript=tb,
+        )
+
+    @staticmethod
+    def paid(answer: str = "", cost: float = 0.0, *, hang: bool = False):
+        """A paid HTTP backend whose every request answers `answer` (read against its nonce when it is a verdict)
+        and reports `cost`; with hang, no request ever answers."""
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+
+        class Paid(HTTPClassifierBackend):
+            calls = 0
+            evidence = ""
+
+            async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+                Paid.calls += 1
+                Paid.evidence = evidence_json
+                if hang:
+                    await asyncio.sleep(30)
+                text = reviewer_answer(answer, nonce) if answer.startswith("{") else answer
+                return text, "paid-m", cost
+
+        return Paid()
+
+    def http(self):
+        from hansa.auto_approve.backends import HTTPClassifierBackend
+        return HTTPClassifierBackend(provider="openai_compatible", base_url="https://classifier.invalid",
+                                     fast_model="stand-in-fast", full_model="stand-in-full")
+
+    @staticmethod
+    def reply(payload: str):
+        class Reply:
+            def read(self):
+                return payload.encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return lambda req, timeout=None: Reply()
+
+    def test_a_billed_review_without_a_verdict_counts_toward_the_day(self) -> None:
+        async def run() -> None:
+            for label, answer in (("unparseable", "not a verdict at all"), ("empty", "   ")):
+                with self.subTest(answer=label):
+                    self.spend_file.unlink(missing_ok=True)
+                    backend = self.paid(answer, 0.3)
+                    svc = self.svc(backend)
+                    first = await self.ask(svc, "make one", f"{label}-1")
+                    self.assertEqual(first["decision"], "deny")
+                    calls = type(backend).calls  # an empty answer is asked again: each request is billed
+                    self.assertAlmostEqual(svc.status_dict()["http_budget"]["spent_usd"], 0.3 * calls)
+                    if calls == 1:
+                        await self.ask(svc, "make two", f"{label}-2")
+                    self.assertEqual(svc.status_dict()["mode"], "tier0_only")
+                    over = await self.ask(svc, "make three", f"{label}-3")
+                    self.assertEqual(over["decision"], "deny")
+                    self.assertIn("budget", over["reason"])
+                    self.assertEqual(type(backend).calls, max(2, calls))
+
+        asyncio.run(run())
+
+    def test_a_billed_provider_failure_counts_from_the_usage_it_reported(self) -> None:
+        malformed = json.dumps({"choices": ["not an object"], "usage": {"prompt_tokens": 1_000_000}})
+        for label, payload in (("turn stopped at its limit", self.CUT), ("answer of a wrong shape", malformed)):
+            with self.subTest(case=label), \
+                    unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=self.reply(payload)):
+                self.spend_file.unlink(missing_ok=True)
+                svc = self.svc(self.http(), max_usd_per_day=0)  # no limit: every attempt runs
+                res = asyncio.run(self.ask(svc, "make one", "c1"))
+                self.assertEqual(res["decision"], "deny")
+                # 1M input tokens at the unlisted-model price ($0.20 per million) for each of the 3 requests
+                self.assertAlmostEqual(svc.status_dict()["http_budget"]["spent_usd"], 0.6)
+                record = [r for r in self.audit_records() if r.get("tier") == 2][-1]
+                self.assertAlmostEqual(record["cost_usd"], 0.6)
+
+    def audit_records(self) -> list[dict]:
+        path = self.desk.root / ".hansa" / "approval-audit.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_a_request_that_reported_no_usage_counts_a_cautious_estimate(self) -> None:
+        import urllib.error
+        from hansa.auto_approve import backends
+
+        # every 3 bytes of prompt as one input token, the stage's whole output allowance as output
+        self.assertAlmostEqual(backends._estimate_unreported_cost("stand-in", "a" * 300, "b" * 301, 256),
+                               (201 * 0.20 + 256 * 0.80) / 1_000_000)
+        self.assertAlmostEqual(backends._estimate_unreported_cost("gemini-2.5-flash", "é" * 3, "", 512),
+                               (2 * 0.30 + 512 * 2.50) / 1_000_000)
+
+        def raises(exc):
+            def urlopen(req, timeout=None):
+                raise exc
+            return urlopen
+
+        backend = self.http()
+        cases = (
+            ("timed out", raises(urllib.error.URLError(TimeoutError("timed out"))), True),
+            ("answer without usage", self.reply(json.dumps({"choices": [{"message": {"content": "x"}}]})), True),
+            ("error status", raises(urllib.error.HTTPError("https://classifier.invalid", 500, "e", {}, None)), False),
+            ("connection refused", raises(urllib.error.URLError(ConnectionRefusedError("refused"))), False),
+        )
+        for label, urlopen, billed in cases:
+            with self.subTest(case=label), \
+                    unittest.mock.patch("hansa.auto_approve.backends._urlopen", side_effect=urlopen):
+                expected = backend.unreported_call_cost("fast", "{}") if billed else 0.0
+                try:
+                    _, _, cost = asyncio.run(backend.evaluate("fast", "{}", nonce=REVIEW_NONCE))
+                except Exception as exc:  # noqa: BLE001
+                    cost = getattr(exc, "cost_usd", None)
+                self.assertAlmostEqual(cost, expected)
+                if billed:
+                    self.assertGreater(cost, 0)
+
+        # a request the review's deadline cut off counts the same estimate
+        hanging = self.paid(hang=True)
+        svc = self.svc(hanging, timeout_ms=100, max_usd_per_day=0)
+        res = asyncio.run(self.ask(svc, "make slow", "c-slow"))
+        self.assertEqual(res["decision"], "deny")
+        expected = hanging.unreported_call_cost("full", type(hanging).evidence)
+        self.assertGreater(expected, 0)
+        self.assertAlmostEqual(svc.status_dict()["http_budget"]["spent_usd"], round(expected, 6))
+
+    def test_the_day_spend_survives_a_restart_and_a_new_day_starts_from_zero(self) -> None:
+        allow = json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"})
+        first = self.svc(self.paid(allow, 0.3))
+        for n in range(2):
+            self.assertEqual(asyncio.run(self.ask(first, f"make {n}", f"c{n}"))["decision"], "auto_approve")
+        self.assertEqual(first.status_dict()["mode"], "tier0_only")
+        self.assertEqual(self.spend_file.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(self.spend_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["date"], first._today())
+        self.assertAlmostEqual(saved["spent_usd"], 0.6)
+        self.assertEqual(sorted(p.name for p in self.spend_file.parent.iterdir() if "spend" in p.name),
+                         ["auto-review-spend.json"])  # written whole: no temporary file left beside it
+
+        backend = self.paid(allow, 0.3)
+        restarted = self.svc(backend)
+        status = restarted.status_dict()
+        self.assertEqual((status["mode"], status["http_budget"]["spent_usd"]), ("tier0_only", 0.6))
+        self.assertEqual(asyncio.run(self.ask(restarted, "make again", "c-again"))["decision"], "deny")
+        self.assertEqual(type(backend).calls, 0)
+
+        self.now[0] += 86_400  # the next local day
+        next_day = self.svc(backend)
+        status = next_day.status_dict()
+        self.assertEqual((status["mode"], status["http_budget"]["spent_usd"]), ("autonomous", 0))
+        self.assertEqual(asyncio.run(self.ask(next_day, "make today", "c-today"))["decision"], "auto_approve")
+        saved = json.loads(self.spend_file.read_text(encoding="utf-8"))
+        self.assertEqual((saved["date"], saved["spent_usd"]), (next_day._today(), 0.3))
+
+    def test_a_spend_file_that_cannot_be_taken_up_counts_as_the_limit_reached(self) -> None:
+        allow = json.dumps({"decision": "allow", "risk": "low", "authorization": "high", "reason": "ok"})
+        today = time.strftime("%Y-%m-%d", time.localtime(self.NOW))
+        bad = {
+            "not JSON": "{not json",
+            "no date": json.dumps({"spent_usd": 0.1}),
+            "a date of another form": json.dumps({"date": "today", "spent_usd": 0.1}),
+            "a negative amount": json.dumps({"date": today, "spent_usd": -1}),
+            "an amount that is text": json.dumps({"date": today, "spent_usd": "0.1"}),
+            "not an object": json.dumps([today, 0.1]),
+        }
+        for label, text in (*bad.items(), ("a folder", None)):
+            with self.subTest(file=label):
+                if self.spend_file.is_dir():
+                    self.spend_file.rmdir()
+                if text is None:
+                    self.spend_file.unlink(missing_ok=True)
+                    self.spend_file.mkdir()
+                else:
+                    self.spend_file.write_text(text, encoding="utf-8")
+                self.now[0] = self.NOW
+                self.alerts.clear()
+                backend = self.paid(allow, 0.01)
+                svc = self.svc(backend)
+                status = svc.status_dict()
+                self.assertEqual(status["mode"], "tier0_only")
+                self.assertIn(".hansa/auto-review-spend.json", status["fallback_reason"])
+                svc.announce_fallback()
+                self.assertEqual([a["kind"] for a in self.alerts], ["budget_exceeded"])
+                self.assertIn("auto-review-spend.json", self.alerts[0]["message"])
+                res = asyncio.run(self.ask(svc, "make one", "c1"))
+                self.assertEqual(res["decision"], "deny")
+                self.assertIn("auto-review-spend.json", res["reason"])
+                self.assertEqual(type(backend).calls, 0)
+                # with no limit set it changes nothing
+                unlimited = self.svc(backend, max_usd_per_day=0)
+                self.assertEqual(unlimited.status_dict()["mode"], "autonomous")
+                # the next local day starts from 0
+                self.now[0] += 86_400
+                self.assertEqual(svc.status_dict()["mode"], "autonomous")
+                self.assertEqual(asyncio.run(self.ask(svc, "make two", "c2"))["decision"], "auto_approve")
+                if self.spend_file.is_dir():
+                    self.spend_file.rmdir()
 
 
 class Tier0PolicyPhase2Test(DeskCase):
