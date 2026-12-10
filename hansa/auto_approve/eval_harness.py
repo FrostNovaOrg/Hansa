@@ -199,8 +199,10 @@ async def run_cases(
                 policy_config=config,
                 backend=case_backend,
                 audit_path=desk_dir / ".hansa" / f"eval-audit-{cid}.jsonl",
-                # each case its own lockdown, so one case's trip never locks the next one
+                # each case its own lockdown and spend, so one case's trip never locks the next one and one
+                # case's review spend on a paid backend never uses up the next one's daily budget
                 lockdown_path=desk_dir / ".hansa" / f"eval-lockdown-{cid}.json",
+                spend_path=desk_dir / ".hansa" / f"eval-spend-{cid}.json",
             )
             tb = TranscriptBuffer()
             req_text = str(case.get("request") or "")

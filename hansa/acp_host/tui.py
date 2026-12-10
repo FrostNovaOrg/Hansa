@@ -230,6 +230,8 @@ def _approval_notice(ev: dict[str, Any]) -> str:
     if event_type == "approval_challenge":
         return (f"[approval challenge] {ev['tool_name']} ({ev['risk']}) · ID {ev['tool_call_id']}. "
                 f"Inspect with /approval {ev['tool_call_id']} or grant one retry with /approve {ev['tool_call_id']}.")
+    if event_type == "approval_alert" and ev.get("kind") == "spend_not_saved":  # review goes on: not a fallback
+        return f"[auto-review] {ev['message']} See /autoreview."
     if event_type == "approval_alert":
         return f"[auto-review Tier-0 only] {ev['message']} See /autoreview or record what is needed with hansa ask."
     if event_type == "approval_lockdown":

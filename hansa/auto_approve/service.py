@@ -18,11 +18,15 @@ Guarantees:
   answer with a verdict, one without (empty or unparseable), a stage asked again after a failure, by the usage
   the provider reported or, when it reported none (a timeout before any answer, or the review's deadline), by the
   backend's cautious estimate. The limit is an estimated stop threshold: no new review starts once the day's spend
-  reaches it, and one already running may cross it. The day's spend is written atomically to
-  `.hansa/auto-review-spend.json` (0600; the local date and the USD spent) and read when the service starts, so a
-  restart keeps it; a new local day starts from 0. A file that is there but cannot be read or is malformed counts
-  as today's limit reached (fail-closed: Tier 0 only until the next local day, with a warning naming the file);
-  with no limit set it changes nothing.
+  reaches it, and one already running may cross it; a reported cost that is infinite reaches any limit. The day's
+  spend is written atomically to `.hansa/auto-review-spend.json` (0600; the local date and the USD spent) and read
+  when the service starts, so a restart keeps it; a new local day starts from 0. A save holds an exclusive lock
+  (`.hansa/auto-review-spend.lock`) and adds this service's spend not yet saved to what the file holds then, so two
+  services on one desk never lose each other's spend. A save that fails keeps the spend in memory and says so in
+  the status reason and in one alert a day. A file that is there but cannot be read (a link, a FIFO, a folder:
+  only a regular file is opened, never through a link and never waiting), is malformed or is dated after today
+  counts as today's limit reached (fail-closed: Tier 0 only until the next local day, with a warning naming the
+  file); with no limit set it changes nothing.
 - One review state for every session this service reviews (the coordinator and every helper it starts): the
   circuit breaker's count of safety denials and the cooldown after infrastructure failures are shared, so a
   helper's denial counts toward the coordinator's lockdown and a new helper or conversation starts no fresh count.
@@ -30,7 +34,7 @@ Guarantees:
   helper (`hansa_helper`), is denied at once for the coordinator and all its helpers. The lockdown is written
   atomically to `.hansa/auto-review-lockdown.json` (reason, role that tripped it, time) and read when the service
   starts, so a restart of the host or a new conversation is still locked; a file that is there but cannot be read
-  or is malformed locks too (fail-closed). Only `clear_lockdown()` lifts it and removes the file: the Principal's
+  (read as the spend file is) or is malformed locks too (fail-closed). Only `clear_lockdown()` lifts it and removes the file: the Principal's
   `/autoreview unlock` in the terminal, which nothing an agent reaches calls. A non-blocking `on_lockdown` event
   (once per lockdown) lets the host show a banner and record one `hansa ask`; every 5 further denials in lockdown
   signal cancellation of the active turn of the session whose call was denied.
@@ -76,11 +80,15 @@ Guarantees:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import stat
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -120,6 +128,10 @@ INFRA_FAILURE_COOLDOWN_SEC = 30.0
 LOCKDOWN_FILE_NAME = "auto-review-lockdown.json"
 # The day's review spend on the paid HTTP backend, under the desk's .hansa/: {"date": local YYYY-MM-DD, "spent_usd"}.
 SPEND_FILE_NAME = "auto-review-spend.json"
+# How long a save waits for another service on the desk to release the spend file's lock before it gives up.
+SPEND_LOCK_WAIT_SEC = 2.0
+# The most a lockdown or spend file may hold; a larger one is not read (it counts as unreadable).
+STATE_FILE_MAX_BYTES = 1 << 20
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 DEFAULT_TIMEOUT_MS = 45_000
 DEFAULT_LEDGER_TTL_SEC = 60.0
@@ -128,6 +140,7 @@ FINAL_DECISIONS = ("auto_approve", "deny")
 
 ALERT_CLASSIFIER_DISABLED = "classifier_disabled"
 ALERT_BUDGET_EXCEEDED = "budget_exceeded"
+ALERT_SPEND_NOT_SAVED = "spend_not_saved"  # the day's spend could not be written (not a Tier-0-only fallback)
 FALLBACK_MESSAGES = {
     ALERT_CLASSIFIER_DISABLED: "Auto-approval classifier is disabled or unavailable (Tier-0-only mode).",
     ALERT_BUDGET_EXCEEDED: "The classifier's daily USD budget (max_usd_per_day) is used up for today (Tier-0-only mode).",
@@ -162,6 +175,55 @@ class _DeadlineExceeded(Exception):
 
 class _ClassifierFallback(Exception):
     """The classifier entered Tier-0-only fallback while this call was waiting."""
+
+
+class _StateFileUnreadable(Exception):
+    """A lockdown or spend file is there but cannot be read as a regular file; args[0] names why."""
+
+
+class _StateFileNotJSON(Exception):
+    """A lockdown or spend file holds no JSON."""
+
+
+def _read_state_json(path: Path) -> Any:
+    """The JSON a lockdown or spend file under .hansa/ holds.
+
+    Only a regular file is read: it is opened without following a link and without waiting (a FIFO does not block
+    the start), then checked on its open descriptor. FileNotFoundError when there is none; _StateFileUnreadable when
+    it is there but is a link, a folder, a FIFO or another special file, cannot be opened or read, is larger than
+    STATE_FILE_MAX_BYTES, is not UTF-8 or nests too deeply to parse; _StateFileNotJSON when it holds no JSON."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:  # a link (O_NOFOLLOW), a socket, no permission
+        raise _StateFileUnreadable(type(exc).__name__) from exc
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise _StateFileUnreadable("not a regular file")
+            raw = fh.read(STATE_FILE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise _StateFileUnreadable(type(exc).__name__) from exc
+    if len(raw) > STATE_FILE_MAX_BYTES:
+        raise _StateFileUnreadable("too large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _StateFileUnreadable(type(exc).__name__) from exc
+    try:
+        return json.loads(text)
+    except RecursionError as exc:
+        raise _StateFileUnreadable(type(exc).__name__) from exc
+    except ValueError as exc:
+        raise _StateFileNotJSON() from exc
+
+
+def _finite_usd(value: float) -> float:
+    """A USD amount as JSON can hold it: an infinite one (a reported cost that reaches any limit) as the largest
+    finite float, which still reaches any limit when read back."""
+    return min(float(value), sys.float_info.max)
 
 
 @dataclass
@@ -216,7 +278,7 @@ class ApprovalMetrics:
             "tier2_allow": self.tier2_allow,
             "tier2_deny": self.tier2_deny,
             "circuit_breaker_trips": self.circuit_breaker_trips,
-            "estimated_usd": round(self.estimated_usd, 6),
+            "estimated_usd": round(_finite_usd(self.estimated_usd), 6),
             "fallback_denials": self.fallback_denials,
             "lockdown_denials": self.lockdown_denials,
             "turn_cancel_signals": self.turn_cancel_signals,
@@ -294,8 +356,10 @@ class AutoApprovalService:
         self._ledger: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
         self._alert_days: dict[str, str] = {}
         self._day_key: str = ""
-        self._day_usd: float = 0.0
+        self._day_usd: float = 0.0  # today's spend as this service knows it (the file's when last read, and its own)
+        self._unsaved_usd: float = 0.0  # this service's spend today that no save has added to the file yet
         self._spend_problem: str = ""  # why today's spend file could not be taken up ("" when it could)
+        self._spend_save_problem: str = ""  # why the latest save of today's spend failed ("" when it did not)
         self._mode_revision: int = 0
         self._eval_lock = LoopLock()
         self._last_timeout_stage = ""
@@ -377,11 +441,11 @@ class AutoApprovalService:
             "last_review_failure": dict(self._last_review_failure),
             "classifier_warm": warm_status() if callable(warm_status) else {},
             "mode": "lockdown" if lock["active"] else "tier0_only" if fallback else "autonomous",
-            "fallback_reason": self._fallback_message(fallback),
+            "fallback_reason": " ".join(filter(None, (self._fallback_message(fallback), self._spend_save_problem))),
             "lockdown": lock,
             "http_budget": {
                 "active": bills_usd,
-                "spent_usd": round(self._day_usd, 6) if bills_usd else 0.0,
+                "spent_usd": round(_finite_usd(self._day_usd), 6) if bills_usd else 0.0,
                 "limit_usd": self._budget_limit() if bills_usd else None,
             },
         }
@@ -393,8 +457,8 @@ class AutoApprovalService:
     def _fallback_message(self, kind: str) -> str:
         why = FALLBACK_MESSAGES.get(kind, "")
         if kind == ALERT_BUDGET_EXCEEDED and self._spend_problem:
-            why = (f"{why} The day's review spend at .hansa/{self.spend_path.name} {self._spend_problem} when "
-                   "auto-review started, so today's limit counts as reached; review resumes on the next local day.")
+            why = (f"{why} The day's review spend at .hansa/{self.spend_path.name} {self._spend_problem}, so today's "
+                   "limit counts as reached; review resumes on the next local day.")
         return why
 
     def _rules_hash(self) -> str:
@@ -434,7 +498,9 @@ class AutoApprovalService:
         if today != self._day_key:
             self._day_key = today
             self._day_usd = 0.0
+            self._unsaved_usd = 0.0
             self._spend_problem = ""
+            self._spend_save_problem = ""
 
     def _budget_limit(self) -> float:
         try:
@@ -462,6 +528,7 @@ class AutoApprovalService:
             return cost
         self._roll_budget_day()
         self._day_usd += cost
+        self._unsaved_usd += cost
         self._save_spend()
         self.announce_fallback()
         return cost
@@ -481,44 +548,83 @@ class AutoApprovalService:
     def _load_spend(self) -> None:
         """Take up today's review spend a previous service on this desk wrote (a restart of the host).
 
-        No file, or one from another day: today starts from 0. A file that is there but cannot be read, or that
-        does not hold a date and a non-negative amount, counts as today's limit reached (fail-closed, see
-        _fallback_kind) until the next local day."""
+        No file, or one from an earlier day: today starts from 0. A file that is there but cannot be read
+        (_read_state_json), or that does not hold a date and a non-negative amount, or that is dated after today (the
+        clock was set back), counts as today's limit reached (fail-closed, see _fallback_kind) until the next local
+        day."""
         self._day_key = self._today()
-        path = self.spend_path
+        spent, self._spend_problem = self._read_spend_file()
+        if not self._spend_problem:
+            self._day_usd = spent
+
+    def _read_spend_file(self) -> tuple[float, str]:
+        """(today's spend the file holds, '' or what is wrong with it): 0.0 for no file or one of an earlier day."""
         try:
-            os.lstat(path)
+            data = _read_state_json(self.spend_path)
         except FileNotFoundError:
-            return
-        except OSError as exc:
-            self._spend_problem = f"could not be read ({type(exc).__name__})"
-            return
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as exc:
-            self._spend_problem = f"could not be read ({type(exc).__name__})"
-            return
-        except ValueError:
-            self._spend_problem = "was malformed (not JSON)"
-            return
+            return 0.0, ""
+        except _StateFileUnreadable as exc:
+            return 0.0, f"could not be read ({exc.args[0]})"
+        except _StateFileNotJSON:
+            return 0.0, "was malformed (not JSON)"
         day = data.get("date") if isinstance(data, dict) else None
         spent = data.get("spent_usd") if isinstance(data, dict) else None
         if (not isinstance(day, str) or not _DATE_RE.fullmatch(day) or isinstance(spent, bool)
                 or not isinstance(spent, (int, float)) or not math.isfinite(spent) or spent < 0):
-            self._spend_problem = "was malformed (it needs a date and the USD spent)"
-            return
-        if day == self._day_key:
-            self._day_usd = float(spent)
+            return 0.0, "was malformed (it needs a date and the USD spent)"
+        if day > self._day_key:  # YYYY-MM-DD orders as text
+            return 0.0, "was malformed (it is dated after today)"
+        return (float(spent) if day == self._day_key else 0.0), ""
+
+    @contextlib.contextmanager
+    def _spend_lock(self):
+        """Hold the spend file's exclusive lock (a regular file beside it, never through a link), waiting at most
+        SPEND_LOCK_WAIT_SEC for another service on the desk; TimeoutError when it stays held."""
+        lock_path = self.spend_path.with_suffix(".lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                     0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"{lock_path.name} is not a regular file")
+            until = time.monotonic() + SPEND_LOCK_WAIT_SEC
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        raise TimeoutError(f"{lock_path.name} stayed locked") from None
+                    time.sleep(0.01)
+            yield
+        finally:
+            os.close(fd)  # releases the lock
 
     def _save_spend(self) -> bool:
-        """Write the day's spend atomically (a temporary file renamed over it, 0600); False if it could not be."""
+        """Add this service's spend not yet saved to what the spend file holds now, under the spend lock, and write
+        the sum atomically (a temporary file renamed over it, 0600), so a second service on the desk loses none of
+        its spend; never less than this service knows of. False if it was not saved: the spend still counts in
+        memory and is added at the next save. A write that fails says so in the status reason and in one alert a
+        day; a file found unreadable or malformed counts as today's limit reached instead (_read_spend_file)."""
         try:
             self.spend_path.parent.mkdir(mode=0o700, exist_ok=True)
-            write_text(self.spend_path, json_text({"date": self._day_key, "spent_usd": self._day_usd}), 0o600,
-                       follow_symlinks=False)
-            return True
-        except Exception:  # noqa: BLE001 - the spend still counts in memory
+            with self._spend_lock():
+                on_file, problem = self._read_spend_file()
+                if problem:
+                    self._spend_problem = problem
+                    return False
+                total = max(self._day_usd, on_file + self._unsaved_usd)
+                write_text(self.spend_path, json_text({"date": self._day_key, "spent_usd": _finite_usd(total)}),
+                           0o600, follow_symlinks=False)
+        except Exception as exc:  # noqa: BLE001 - the spend still counts in memory
+            self._spend_save_problem = (
+                f"The day's review spend could not be saved to .hansa/{self.spend_path.name} ({type(exc).__name__}): "
+                "it counts in this process only until a save succeeds, so a restart would not keep it.")
+            self._note_alert(ALERT_SPEND_NOT_SAVED, self._spend_save_problem)
             return False
+        self._day_usd = total
+        self._unsaved_usd = 0.0
+        self._spend_save_problem = ""
+        return True
 
     def _note_alert(self, kind: str, message: str) -> bool:
         """Track a once-per-day alert per kind; True (and a non-blocking on_alert) the first time today."""
@@ -818,20 +924,14 @@ class AutoApprovalService:
 
         No file: not locked. A file that is there but cannot be read, or that does not hold a reason, a role and a
         time, locks with a reason that says so (fail-closed); only the Principal's unlock removes it."""
-        path = self.lockdown_path
         try:
-            os.lstat(path)
+            data = _read_state_json(self.lockdown_path)
         except FileNotFoundError:
             return
-        except OSError as exc:
-            self._lock_from_file(f"its file could not be read ({type(exc).__name__})")
+        except _StateFileUnreadable as exc:
+            self._lock_from_file(f"its file could not be read ({exc.args[0]})")
             return
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError) as exc:
-            self._lock_from_file(f"its file could not be read ({type(exc).__name__})")
-            return
-        except ValueError:
+        except _StateFileNotJSON:
             self._lock_from_file("its file is malformed (not JSON)")
             return
         reason = data.get("reason") if isinstance(data, dict) else None
@@ -1318,7 +1418,7 @@ class AutoApprovalService:
             "stage": verdict.stage_reached,
             **failure_details,
             "model": safe_model_name(verdict.model),  # the same check a failed review's model name gets
-            "cost_usd": round(max(verdict.cost_usd, review_cost[0]), 6),
+            "cost_usd": round(_finite_usd(max(verdict.cost_usd, review_cost[0])), 6),
             "override_used": False,
             "circuit_breaker_tripped": tripped,
             "duration_ms": int((self._clock() - started) * 1000),

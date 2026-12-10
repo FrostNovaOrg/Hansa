@@ -181,14 +181,17 @@ def safe_model_name(name: object) -> str:
 
 
 def safe_cost(value: object) -> float:
-    """A reported cost as a finite, non-negative number of USD (0.0 for anything else)."""
+    """A reported cost as a non-negative number of USD: an infinite one stays infinite (it reaches any limit, never
+    counts as nothing); anything else that is not a positive number is 0.0."""
     if isinstance(value, bool):
         return 0.0
     try:
         cost = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
+    except OverflowError:  # an integer too large for a float: more than any limit
+        return math.inf if isinstance(value, int) and value > 0 else 0.0
+    except (TypeError, ValueError):
         return 0.0
-    return cost if math.isfinite(cost) and cost > 0 else 0.0
+    return cost if cost > 0 and not math.isnan(cost) else 0.0
 
 
 def failure_group(kind: str) -> FailureGroup:

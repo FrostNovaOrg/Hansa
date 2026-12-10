@@ -2510,6 +2510,8 @@ function main() {
         `${msg.tool_name} (${msg.risk}) · ID ${id} · /approval ${id} 查看 · /approve ${id} 允许重试一次`,
         cYellow,
       );
+    } else if (t === "approval_alert" && msg.kind === "spend_not_saved") {  // review goes on: not a fallback
+      approvalNotice = new NoticeBlock(cBoldYellow("[自动审查]"), `${msg.message} · /autoreview 查看状态`, cYellow);
     } else if (t === "approval_alert") {
       approvalNotice = new NoticeBlock(
         cBoldYellow("[仅限第 0 层]"),
