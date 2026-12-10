@@ -1307,10 +1307,10 @@ function main() {
     {
       name: "autoreview",
       description: "查看自动批准状态、计数、预算或解除锁定",
-      argumentHint: "[status|unlock [session-id]]",
+      argumentHint: "[status|unlock]",
       getArgumentCompletions: (prefix) => [
         { value: "status", label: "status", description: "查看自动批准状态" },
-        { value: "unlock", label: "unlock", description: "解除协调席会话锁定" },
+        { value: "unlock", label: "unlock", description: "解除协调席及所有助手的锁定" },
       ].filter((item) => item.value.startsWith(prefix.toLowerCase())),
     },
     {

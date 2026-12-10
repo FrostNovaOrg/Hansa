@@ -134,8 +134,10 @@ session of its own. Instead of `hansa up` they can run `hansa` alone: a menu whe
 and Enter opens its coordinator
 ([the menu](docs/desk.md#starting-the-server-and-the-coordinator-again)).
 
-To reach the coordinator, they use the `attach:` command `hansa up` prints. They answer yes to Claude Code's
-folder-trust question. Ctrl+B then D leaves the coordinator running in the background. Without tmux only the server
+To reach the coordinator, they use the `attach:` command `hansa up` prints. If they use the Claude Code coordinator,
+they answer yes to its folder-trust question. For Antigravity setup and first start, see the
+[Antigravity coordinator guide](docs/antigravity-coordinator.md).
+Ctrl+B then D leaves the coordinator running in the background. Without tmux only the server
 starts; see [Create and start the desk](docs/getting-started.md#create-and-start-the-desk).
 For access from the Claude app or another device, point them to [Claude Code's Remote Control](docs/desk.md#from-the-desktop-app-or-another-device).
 

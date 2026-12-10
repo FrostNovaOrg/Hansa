@@ -15,9 +15,17 @@ Guarantees:
   that need review are denied with guidance; one alert per kind per day is tracked.
 - The daily USD budget counts only the `HTTPClassifierBackend` (the warm `agy acp` backend
   reports $0).
-- A tripped circuit breaker puts the session in lockdown: every later call that needs review is
-  denied at once; a non-blocking `on_lockdown` event lets the host show a banner and record one
-  `hansa ask`; every 5 further denials in lockdown signal cancellation of the active turn.
+- One review state for every session this service reviews (the coordinator and every helper it starts): the
+  circuit breaker's count of safety denials and the cooldown after infrastructure failures are shared, so a
+  helper's denial counts toward the coordinator's lockdown and a new helper or conversation starts no fresh count.
+- A tripped circuit breaker puts that one state in lockdown: every later call that needs review, and starting a
+  helper (`hansa_helper`), is denied at once for the coordinator and all its helpers. The lockdown is written
+  atomically to `.hansa/auto-review-lockdown.json` (reason, role that tripped it, time) and read when the service
+  starts, so a restart of the host or a new conversation is still locked; a file that is there but cannot be read
+  or is malformed locks too (fail-closed). Only `clear_lockdown()` lifts it and removes the file: the Principal's
+  `/autoreview unlock` in the terminal, which nothing an agent reaches calls. A non-blocking `on_lockdown` event
+  (once per lockdown) lets the host show a banner and record one `hansa ask`; every 5 further denials in lockdown
+  signal cancellation of the active turn of the session whose call was denied.
 - A short-lived verdict ledger keyed by (session_id, tool_call_id, fingerprint) lets an ACP
   permission prompt that follows a PreToolUse hook for the identical call reuse its verdict
   without a second classifier call (only when the fingerprint matches).
@@ -63,6 +71,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -71,10 +80,12 @@ from typing import Any, Callable
 
 from ..acp_host.asyncio_compat import LoopLock
 from ..acp_host.session_driver import TranscriptBuffer
+from ..desk import write_json
 from .audit import AuditError, write_audit_record
 from .backends import ClassifierBackend, HTTPClassifierBackend
 from .challenges import ChallengeRegistry, DenialChallenge, OneTimeGrant
 from .classifier import (
+    CTRL_RE,
     ReviewFailure,
     ReviewPhase,
     ReviewStage,
@@ -91,10 +102,12 @@ from .evidence import (
     read_snapshot,
     tier1_cache_state,
 )
-from .policy import evaluate_tier0, path_is_protected
+from .policy import MCP_HANSA_HELPER, evaluate_tier0, path_is_protected
 
 
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
+# The one lockdown of the coordinator and all its helpers, under the desk's .hansa/ (on the Tier-0 hard floor).
+LOCKDOWN_FILE_NAME = "auto-review-lockdown.json"
 DEFAULT_TIMEOUT_MS = 45_000
 DEFAULT_LEDGER_TTL_SEC = 60.0
 LOCKDOWN_CANCEL_AFTER = 5
@@ -113,9 +126,9 @@ AUDIT_FAILURE_REASON = (
 )
 
 LOCKDOWN_GUIDANCE = (
-    "Auto-review is in lockdown for this session after repeated safety denials, so every action "
-    "that needs review is denied. Stop retrying risky actions; continue only with read-only or "
-    "deterministically safe steps, or report what is blocked. The Principal has been asked to look."
+    "Auto-review is in lockdown for the coordinator and all its helpers after repeated safety denials, so every "
+    "action that needs review, and starting a helper, is denied. Stop retrying risky actions; continue only with "
+    "read-only or deterministically safe steps, or report what is blocked. The Principal has been asked to look."
 )
 
 FALLBACK_GUIDANCE = (
@@ -139,16 +152,24 @@ class _ClassifierFallback(Exception):
 
 
 @dataclass
-class SessionApprovalState:
+class ApprovalState:
+    """The review state every session this service reviews shares: the coordinator and every helper it starts."""
+
     consecutive_safety_denials: int = 0
     recent_outcomes: deque[str] = field(default_factory=lambda: deque(maxlen=50))
     infra_failures: int = 0
     infra_retry_after: float = 0.0
-    mode_revision: int = 0
     lockdown: bool = False
-    lockdown_reason: str = ""
+    lockdown_reason: str = ""  # never ends in a full stop: messages put it inside their own sentence
+    lockdown_role: str = ""  # the role whose denial tripped it ('' when it came from an unreadable file)
+    lockdown_at: float = 0.0  # when it started (epoch seconds)
     lockdown_denials: int = 0
     skip_next_lockdown_count: bool = False
+
+
+def _clause(text: str) -> str:
+    """text without its closing full stop(s), to put inside another sentence (which then ends once)."""
+    return str(text or "").rstrip().rstrip(".").rstrip()
 
 
 @dataclass
@@ -228,6 +249,7 @@ class AutoApprovalService:
         on_alert: Callable[[dict[str, Any]], Any] | None = None,
         clock: Callable[[], float] = time.time,
         agy_home: Path | str | None = None,
+        lockdown_path: Path | None = None,
     ) -> None:
         self.desk_root = Path(desk_root).resolve()
         # The coordinator's Antigravity HOME (its `.gemini/antigravity-cli/brain/<conversation>` lives there);
@@ -239,6 +261,7 @@ class AutoApprovalService:
         self.config = dict(policy_config or {})
         self.backend = backend
         self.audit_path = audit_path or (self.desk_root / ".hansa" / "approval-audit.jsonl")
+        self.lockdown_path = Path(lockdown_path) if lockdown_path else (self.desk_root / ".hansa" / LOCKDOWN_FILE_NAME)
         self.on_challenge = on_challenge
         self.on_lockdown = on_lockdown
         self.on_alert = on_alert
@@ -246,7 +269,12 @@ class AutoApprovalService:
 
         self.challenges = ChallengeRegistry(max_challenges=10)
         self.metrics = ApprovalMetrics()
-        self._sessions: dict[str, SessionApprovalState] = {}
+        try:
+            window_size = int(self.config.get("window_size", 50))
+        except (TypeError, ValueError, OverflowError):
+            window_size = 50
+        # one state for the coordinator and every helper (never one per session id)
+        self._state = ApprovalState(recent_outcomes=deque(maxlen=max(10, window_size)))
         self._cache: dict[tuple[str, str, str, str, int, str, str], float] = {}
         self._ledger: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
         self._alert_days: dict[str, str] = {}
@@ -256,6 +284,7 @@ class AutoApprovalService:
         self._eval_lock = LoopLock()
         self._last_timeout_stage = ""
         self._last_review_failure: dict[str, str] = {}  # kind, stage, model of the latest failed review
+        self._load_lockdown()
 
     # ------------------------------------------------------------------ state helpers
 
@@ -278,55 +307,61 @@ class AutoApprovalService:
         self.no_read_roots = [Path(r).resolve() for r in roots]
         return self.bump_mode_revision()
 
-    def _session_state(self, session_id: str) -> SessionApprovalState:
-        st = self._sessions.get(session_id)
-        if st is None:
-            window_size = int(self.config.get("window_size", 50))
-            st = SessionApprovalState(recent_outcomes=deque(maxlen=max(10, window_size)))
-            self._sessions[session_id] = st
-        return st
+    def is_locked_down(self) -> bool:
+        """True while auto-review is locked (one lockdown for the coordinator and every helper)."""
+        return self._state.lockdown
 
-    def is_locked_down(self, session_id: str) -> bool:
-        st = self._sessions.get(session_id)
-        return bool(st and st.lockdown)
+    def lockdown_status(self) -> dict[str, Any]:
+        """The one lockdown: active, its reason, the role that tripped it and when (epoch seconds)."""
+        st = self._state
+        if not st.lockdown:
+            return {"active": False}
+        return {"active": True, "reason": st.lockdown_reason, "role": st.lockdown_role, "at": st.lockdown_at}
 
-    def clear_lockdown(self, session_id: str) -> bool:
-        """Lift a session's lockdown (e.g. after the Principal looked); True if it was locked."""
-        st = self._sessions.get(session_id)
-        if st is None or not st.lockdown:
+    def clear_lockdown(self) -> bool:
+        """Lift the lockdown of the coordinator and every helper and remove its file; True if review was locked.
+
+        Only the Principal's `/autoreview unlock` in the terminal calls this; no tool, hook event or agent text
+        reaches it. If the file is there but cannot be removed, the lockdown stays (a restart would read it again)
+        and this returns False."""
+        st = self._state
+        try:
+            self.lockdown_path.unlink()
+            had_file = True
+        except FileNotFoundError:
+            had_file = False
+        except OSError:
+            return False
+        if not st.lockdown and not had_file:
             return False
         st.lockdown = False
         st.lockdown_reason = ""
+        st.lockdown_role = ""
+        st.lockdown_at = 0.0
         st.lockdown_denials = 0
         st.skip_next_lockdown_count = False
         st.consecutive_safety_denials = 0
         st.recent_outcomes.clear()
         return True
 
-    def lockdown_sessions(self) -> list[str]:
-        return [sid for sid, st in self._sessions.items() if st.lockdown]
+    def status_dict(self, session_ids: set[str] | None = None) -> dict[str, Any]:
+        """Current approval mode for the coordinator and its helpers, plus process counters.
 
-    def status_dict(self, session_ids: set[str]) -> dict[str, Any]:
-        """Current approval mode for the coordinator and its active helpers, plus process counters."""
-        locked = [
-            {"session_id": sid, "reason": st.lockdown_reason}
-            for sid, st in self._sessions.items() if st.lockdown and sid in session_ids
-        ]
+        Every session shares one review state, so `session_ids` (the sessions a caller shows) changes nothing."""
+        lock = self.lockdown_status()
         fallback = self._fallback_kind()
         bills_usd = self._backend_bills_usd()
-        retry_after = max((st.infra_retry_after for sid, st in self._sessions.items() if sid in session_ids),
-                          default=0.0)
         warm_status = getattr(self.backend, "warm_status", None)
         return {
             **self.metrics.to_dict(),
             "timeout_ms": self._timeout_ms(),
-            "cooldown_remaining_sec": max(0, math.ceil(retry_after - self._clock())),
+            "cooldown_remaining_sec": max(0, math.ceil(self._state.infra_retry_after - self._clock())),
             "last_timeout_stage": self._last_timeout_stage,
             "last_review_failure": dict(self._last_review_failure),
             "classifier_warm": warm_status() if callable(warm_status) else {},
-            "mode": "lockdown" if locked else "tier0_only" if fallback else "autonomous",
+            "mode": "lockdown" if lock["active"] else "tier0_only" if fallback else "autonomous",
             "fallback_reason": FALLBACK_MESSAGES.get(fallback, ""),
-            "lockdown": {"count": len(locked), "sessions": locked},
+            "lockdown": lock,
             "http_budget": {
                 "active": bills_usd,
                 "spent_usd": round(self._day_usd, 6) if bills_usd else 0.0,
@@ -609,7 +644,7 @@ class AutoApprovalService:
             safe_args = args if isinstance(args, dict) else {}
             fp = evidence_fingerprint(tool_name, safe_args, str(cwd))
             reused = self._ledger_take(session_id, tool_call_id, fp)
-            if reused is not None and reused.get("decision") == "auto_approve" and self.is_locked_down(session_id):
+            if reused is not None and reused.get("decision") == "auto_approve" and self.is_locked_down():
                 reused = None  # lockdown began after the hook's verdict: evaluate afresh (denied)
             if reused is not None:
                 self.metrics.ledger_hits += 1
@@ -693,19 +728,84 @@ class AutoApprovalService:
 
     # ------------------------------------------------------------------ lockdown
 
-    def _enter_lockdown(self, session_id: str, role: str, reason: str) -> None:
-        st = self._session_state(session_id)
+    def _load_lockdown(self) -> None:
+        """Take up a lockdown a previous service on this desk wrote (a restart of the host, a new conversation).
+
+        No file: not locked. A file that is there but cannot be read, or that does not hold a reason, a role and a
+        time, locks with a reason that says so (fail-closed); only the Principal's unlock removes it."""
+        path = self.lockdown_path
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self._lock_from_file(f"its file could not be read ({type(exc).__name__})")
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            self._lock_from_file(f"its file could not be read ({type(exc).__name__})")
+            return
+        except ValueError:
+            self._lock_from_file("its file is malformed (not JSON)")
+            return
+        reason = data.get("reason") if isinstance(data, dict) else None
+        role = data.get("role") if isinstance(data, dict) else None
+        at = data.get("at") if isinstance(data, dict) else None
+        if (not isinstance(reason, str) or not _clause(reason) or not isinstance(role, str)
+                or isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at)):
+            self._lock_from_file("its file is malformed (it needs a reason, a role and a time)")
+            return
+        st = self._state
         st.lockdown = True
-        st.lockdown_reason = reason
+        st.lockdown_reason = _clause(CTRL_RE.sub(" ", reason))[:600]  # shown in the terminal: no control characters
+        st.lockdown_role = CTRL_RE.sub("", role)[:40]
+        st.lockdown_at = float(at)
+
+    def _lock_from_file(self, problem: str) -> None:
+        st = self._state
+        st.lockdown = True
+        st.lockdown_reason = (f"the lockdown state at .hansa/{self.lockdown_path.name} was found at start but {problem}, "
+                              "so auto-review stays locked until the Principal runs /autoreview unlock")
+        st.lockdown_role = ""
+        st.lockdown_at = self._clock()
+
+    def _save_lockdown(self) -> bool:
+        """Write the lockdown atomically (a temporary file renamed over it); False if it could not be written."""
+        st = self._state
+        try:
+            self.lockdown_path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_json(self.lockdown_path, {"reason": st.lockdown_reason, "role": st.lockdown_role, "at": st.lockdown_at})
+            return True
+        except Exception:  # noqa: BLE001 - the lockdown holds in memory regardless
+            return False
+
+    def _enter_lockdown(self, session_id: str, role: str, reason: str) -> bool:
+        """Lock auto-review for the coordinator and every helper; True if this started a lockdown.
+
+        A trip while already locked changes nothing (the first reason, role and time stay; no second event)."""
+        st = self._state
+        if st.lockdown:
+            return False
+        st.lockdown = True
+        st.lockdown_reason = _clause(reason)
+        st.lockdown_role = role
+        st.lockdown_at = self._clock()
         st.lockdown_denials = 0
+        saved = self._save_lockdown()
         _call_quietly(
             self.on_lockdown,
-            {"type": "lockdown", "session_id": session_id, "role": role, "reason": reason},
+            {"type": "lockdown", "session_id": session_id, "role": role, "reason": st.lockdown_reason,
+             "at": st.lockdown_at, "saved": saved},
         )
+        return True
+
+    def _lockdown_denial_reason(self) -> str:
+        return f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {self._state.lockdown_reason})."
 
     def _count_lockdown_denial(self, session_id: str, role: str) -> None:
-        st = self._sessions.get(session_id)
-        if st is None or not st.lockdown:
+        st = self._state
+        if not st.lockdown:
             return
         if st.skip_next_lockdown_count:
             st.skip_next_lockdown_count = False
@@ -799,7 +899,7 @@ class AutoApprovalService:
         self._last_review_failure = {"kind": kind, "stage": stage, "model": model}
         return {"failure": kind}
 
-    def _failed_review_verdict(self, st: SessionApprovalState, failure: ReviewFailure) -> ReviewVerdict:
+    def _failed_review_verdict(self, st: ApprovalState, failure: ReviewFailure) -> ReviewVerdict:
         """The deny of a review stage that ended without an accepted verdict (not the deadline: see _evaluate).
 
         Its reason names the failure's kind, stage and model only, never the command or the reviewer's words. An
@@ -839,7 +939,7 @@ class AutoApprovalService:
         reason = f"{why} This action needs review, so it was denied. {FALLBACK_GUIDANCE}"
         return self._audited_denial(ctx or {}, reason, tier=2, source=f"fallback:{kind}")
 
-    def _breaker_after_denial(self, st: SessionApprovalState, safety_verdict: ReviewVerdict) -> bool:
+    def _breaker_after_denial(self, st: ApprovalState, safety_verdict: ReviewVerdict) -> bool:
         """Count one classifier-stage denial toward the circuit breaker; True if it trips the breaker."""
         counts = counts_toward_circuit_breaker(safety_verdict)
         if counts:
@@ -887,7 +987,7 @@ class AutoApprovalService:
         self.arm_transcript(transcript, cwd)
         fp = evidence_fingerprint(tool_name, args, str(cwd))
         ctx = {"session_id": session_id, "role": role, "tool": tool_name, "fingerprint": fp, "started": started}
-        st = self._session_state(session_id)
+        st = self._state  # shared by the coordinator and every helper
         self.challenges.prune(
             session_id=session_id,
             prefix_revision=transcript.prefix_revision,
@@ -912,6 +1012,13 @@ class AutoApprovalService:
         challengeable_deny = t0.decision == "deny" and bool(getattr(t0, "challengeable", False))
         if t0.decision != "review" and not challengeable_deny:
             decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"
+            if decision == "auto_approve" and st.lockdown and tool_name == MCP_HANSA_HELPER:
+                # Tier 0 allows starting a helper; in lockdown it is denied, or a helper would carry the work on.
+                self.metrics.lockdown_denials += 1
+                return self._audited_denial(
+                    ctx, self._lockdown_denial_reason(), tier=0, source="lockdown",
+                    audit_reason="Auto-review is in lockdown after a circuit-breaker trip; starting a helper denied.",
+                )
             if decision == "auto_approve":
                 result = self._audited_approval(ctx, {"decision": decision, "reason": t0.reason},
                                                 tier=0, source=t0.source)
@@ -927,7 +1034,7 @@ class AutoApprovalService:
         # From here the Tier-0 hard floor has passed: the action is a challengeable deny or needs review.
         mode_rev = self._mode_revision
 
-        # ---- Session lockdown after a circuit-breaker trip: deny every non-Tier-0 call at once ----
+        # ---- Lockdown after a circuit-breaker trip (coordinator and all helpers): deny every non-Tier-0 call ----
         # (a Principal grant is not redeemed in lockdown; it stays for the identical retry after `/autoreview unlock`)
         if st.lockdown:
             if challengeable_deny:
@@ -935,8 +1042,8 @@ class AutoApprovalService:
                                                prefix_revision=transcript.prefix_revision, mode_revision=mode_rev)
             self.metrics.lockdown_denials += 1
             return self._audited_denial(
-                ctx, f"{LOCKDOWN_GUIDANCE} (Lockdown cause: {st.lockdown_reason})", tier=2, source="lockdown",
-                audit_reason="Session is in lockdown after a circuit-breaker trip; action denied.",
+                ctx, self._lockdown_denial_reason(), tier=2, source="lockdown",
+                audit_reason="Auto-review is in lockdown after a circuit-breaker trip; action denied.",
             )
 
         # ---- Authoritative one-time Principal grant (`/approve`): exact fingerprint, session, role, revisions ----
@@ -1072,6 +1179,14 @@ class AutoApprovalService:
                 verdict = self._failed_review_verdict(st, failure)
                 failure_details.update(self._note_review_failure(failure.kind, failure.stage, failure.model))
 
+        # ---- A lockdown that began while this call waited for or was in review (another session's trip) ----
+        if verdict.decision == "allow" and st.lockdown:
+            self.metrics.lockdown_denials += 1
+            return self._audited_denial(
+                ctx, self._lockdown_denial_reason(), tier=2, source="lockdown",
+                audit_reason="Auto-review went into lockdown during this review; action denied.",
+            )
+
         # ---- TOCTOU stillCurrent() verification ----
         still_current = (
             self._mode_revision == mode_rev
@@ -1106,7 +1221,7 @@ class AutoApprovalService:
             "source": verdict.source,
             "stage": verdict.stage_reached,
             **failure_details,
-            "model": verdict.model,
+            "model": safe_model_name(verdict.model),  # the same check a failed review's model name gets
             "cost_usd": round(verdict.cost_usd, 6),
             "override_used": False,
             "circuit_breaker_tripped": tripped,
@@ -1163,16 +1278,13 @@ class AutoApprovalService:
 
         if tripped:
             self.metrics.circuit_breaker_trips += 1
-            cause = f"repeated safety denials, last: {safety_verdict.reason}"
-            self._enter_lockdown(session_id, role, cause)
-            # The tripping denial itself is not one of the "additional" lockdown denials.
-            st.skip_next_lockdown_count = True
+            last = _clause(safety_verdict.reason)
+            if self._enter_lockdown(session_id, role, f"repeated safety denials, last: {last}"):
+                # The tripping denial itself is not one of the "additional" lockdown denials.
+                st.skip_next_lockdown_count = True
             return {
                 "decision": "deny",
-                "reason": (
-                    f"Auto-review circuit breaker tripped after repeated safety denials "
-                    f"({safety_verdict.reason}). {LOCKDOWN_GUIDANCE}"
-                ),
+                "reason": f"Auto-review circuit breaker tripped after repeated safety denials ({last}). {LOCKDOWN_GUIDANCE}",
             }
 
         msg = f"Auto-review denied this action: {verdict.reason} {denial_guidance(verdict.source, override_available=challenge_registered)}"

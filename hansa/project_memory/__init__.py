@@ -7,8 +7,17 @@ from __future__ import annotations
 
 from .project import DEFAULT_CONFIG, ProjectContext, get_data_root, load_config, resolve_project
 from .prompts import build_checkpoint_reason, build_session_start_context
-from .store import apply_checkpoint, index_stats, read_index, rebuild_search_index, redact_text, search_memory
+from .store import (
+    apply_checkpoint,
+    index_stats,
+    item_origins,
+    read_index,
+    rebuild_search_index,
+    redact_text,
+    search_memory,
+)
 from .trigger import (
+    abandon_checkpoint,
     build_pre_compact_prompt,
     clear_awaiting_checkpoint,
     evaluate_stop,
@@ -19,12 +28,14 @@ from .trigger import (
     prune_stale_runtime,
     record_active_conversation,
     record_tool_use,
+    save_origin_for,
     set_turn_origin,
 )
 
 __all__ = [
     "DEFAULT_CONFIG",
     "ProjectContext",
+    "abandon_checkpoint",
     "apply_checkpoint",
     "build_checkpoint_reason",
     "build_pre_compact_prompt",
@@ -35,6 +46,7 @@ __all__ = [
     "get_data_root",
     "index_stats",
     "is_awaiting_checkpoint",
+    "item_origins",
     "load_config",
     "load_runtime_state",
     "mark_pre_compact_flushed",
@@ -45,6 +57,7 @@ __all__ = [
     "record_tool_use",
     "redact_text",
     "resolve_project",
+    "save_origin_for",
     "search_memory",
     "set_turn_origin",
 ]
