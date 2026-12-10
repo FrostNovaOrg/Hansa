@@ -115,6 +115,27 @@ Built-in TUI/CLI slash commands:
 - `/paste-image` — save the clipboard's PNG image as a private (0600) attachment under the desk's state folder. pi-tui inserts its path at the editor cursor. The plain CLI prints the path. It uses `pngpaste` or `osascript` on macOS and `wl-paste` or `xclip` on Linux.
 - `/status` / `/cancel` / `/quit`
 
+### What the coordinator writes under `.agents/`
+
+Each start writes Hansa's own files in the desk's `.agents/` folder, and nothing else there:
+
+- **Rules.** `.agents/rules/hansa-card-part1.md`, `hansa-card-part2.md` and so on hold the coordinator card. `hansa-project.md` imports `notes/PROJECT.md`. A start removes card parts beyond the current count. Other rule files, including your own, stay as they are.
+- **Hooks.** `.agents/hooks.json` gets two hook groups: `hansa-auto-approve` (the policy hook and steering) and `hansa-project-memory`. A start writes or replaces only these two groups. Every other group in the file stays as it was, and those groups run beside Hansa's hooks. When the file holds such groups, the start prints one line naming them. The file may be reformatted. Hansa writes it without group and other write permission, and keeps the rest of its mode. If a start takes that permission off, it says so in the terminal.
+- **Memory.** With project memory on, a start also creates the `.agents/memory/` folder.
+- **Commands.** Each hook runs the checkout's `bin/hansa agy-hook ...`, a command for `agy`'s hooks. It is not a guard: an agent's shell can run it, just as it can run the hook scripts themselves. It asks the coordinator only what the hook asks. `bin/hansa` finds its Python itself, so rebuilding the virtual environment does not leave the file stale. The file names no socket. Each `agy` finds its coordinator's socket in its own environment. With no socket or no answer, the policy hook denies the tool call.
+- **Hook check at start.** Before any `agy` starts, Hansa runs the policy hook's command once. It runs with no socket and a sample tool call, and it must print a deny. If it prints nothing, allows the call, fails, or gives no answer within 30 seconds, the coordinator does not start. Typical causes are a missing Python, an import error, or a `bin/hansa` that is no longer executable. Hansa prints the command and what it did, and writes none of its files under `.agents/`. `hansa coordinator` runs this check before it records the start, and the TUI runs it before any frontend opens. Every frontend shows the refusal as one message and exits with status 1. The check usually takes about a tenth of a second, and a start reuses a check that passed within the last minute.
+- **On exit.** When the coordinator exits, Hansa takes its two groups out of `hooks.json` again, so a plain `agy` session in the desk is not refused every tool call. This covers a normal quit, `/quit` and a start that fails after the files were written. Your groups stay. If nothing else is left in the file, Hansa removes it. While another coordinator (such as `hansa coordinator -p`) still runs on the desk, the groups stay until the last one exits. After a crash they stay until the next start writes them again. They also stay when stopping the coordinator's, a helper's or the reviewing model's `agy` fails at exit, because that `agy` may still be running and needs its hooks. The next start writes them again.
+- **A file Hansa cannot read.** An empty `hooks.json`, or one holding only whitespace, counts as a file with no groups. The coordinator does not start if `hooks.json` is any of the following:
+  - a folder;
+  - a file that cannot be read, for example because of permission denied;
+  - not UTF-8 text;
+  - not valid JSON;
+  - not a JSON object;
+  - a file that gives a name twice in one object: a repeated group, an event repeated in a group, or a name repeated inside a hook entry (a rewrite would keep only the last);
+  - a file where one of your groups is not an object of hook event lists.
+
+  `hansa coordinator` checks this before it records the start, and the TUI before any frontend opens. Hansa prints the file's path and what is wrong, and writes none of its files under `.agents/`. Fix the file, or move it out of `.agents/`, then start again.
+
 ### pi-tui queue, steering and live progress
 
 - **Pending queue panel.** Prompts waiting for a turn appear in a numbered panel above the editor. The panel shows one-line previews of the first 5 queued prompts and a count of any others. `/queue` opens a scrollable picker for the entire queue. Press Enter to move the selected prompt to the front and interrupt the current turn, `t` to move it to the front, `e` to edit it, `d` to drop it or Esc to close the picker. A prompt enters the transcript when its own turn starts, so the transcript follows execution order. Inbox, system and keepalive turns never appear as the Principal's words.

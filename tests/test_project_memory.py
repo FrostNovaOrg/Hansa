@@ -420,6 +420,68 @@ class VendoredMemoryTest(unittest.TestCase):
         self.assertEqual(stop(True)["decision"], "continue")
         self.assertEqual(len(asked), 3)
 
+    def test_the_stop_hook_run_through_the_launcher_asks_the_host_on_the_socket_in_its_environment(self) -> None:
+        """`hansa agy-hook memory stop`, as hooks.json runs it: the launcher reaches the Stop hook, which sends the
+        checkpoint notice on the hook socket named in its own environment; only {"ok": true} gives a checkpoint, and
+        with no socket or any other answer it asks for none."""
+        import io
+
+        from hansa.acp_host import hook_shim
+
+        conv = "conv-launcher"
+        payload = json.dumps({"cwd": str(self.desk_dir), "conversationId": conv})
+        for name in ("a.py", "b.py"):
+            record_tool_use(conv, "write_file", {"Path": name}, data_root=self.data_root)
+        set_turn_origin(conv, "principal", data_root=self.data_root)
+        sent: list = []
+
+        def run(env: dict, reply) -> dict:
+            def roundtrip(path, request, **kw):
+                sent.append((path, request))
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), mock.patch.object(hook_shim, "_roundtrip", roundtrip), \
+                    mock.patch.object(sys, "stdin", io.StringIO(payload)), mock.patch.object(sys, "stdout", out):
+                self.assertEqual(hook_shim.launch(["memory", "stop"]), 0)
+            return json.loads(out.getvalue())
+
+        os.environ.pop("HANSA_HOOK_RPC_SOCKET", None)
+        os.environ.pop("HANSA_CLASSIFIER_BYPASS", None)
+        self.assertEqual(run({}, '{"ok": true}'), {})  # no socket: the host is not asked, no checkpoint
+        self.assertEqual(sent, [])
+        sock = str(self.tmp / "hook.sock")
+        for reply in ('{"ok": false}', '{"ok": "true"}', "", "not json", OSError("refused")):
+            with self.subTest(reply=reply):
+                self.assertEqual(run({"HANSA_HOOK_RPC_SOCKET": sock}, reply), {})
+                path, request = sent[-1]
+                self.assertEqual(path, sock)
+                self.assertEqual((request["event"], request["payload"]), ("memory_checkpoint", {"conversationId": conv}))
+        out = run({"HANSA_HOOK_RPC_SOCKET": sock}, '{"ok": true}')
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn("[Memory Checkpoint |", out["reason"])
+        self.assertEqual(sent[-1][0], sock)
+
+        # the checkout's bin/hansa as a process, as agy runs the hook: no socket, or one nobody answers, is no
+        # checkpoint (a socket that answers needs a bind, which this test does not make)
+        conv2 = "conv-launcher-process"
+        for name in ("c.py", "d.py"):
+            record_tool_use(conv2, "write_file", {"Path": name}, data_root=self.data_root)
+        set_turn_origin(conv2, "principal", data_root=self.data_root)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HANSA_")}
+        env.update(HANSA_PYTHON=sys.executable, PROJECT_MEMORY_HOME=str(self.data_root))
+        command = [str(REPO_ROOT / "bin" / "hansa"), "agy-hook", "memory", "stop"]
+        for extra in ({}, {"HANSA_HOOK_RPC_SOCKET": str(self.tmp / "nobody.sock")}):
+            with self.subTest(env=extra):
+                r = subprocess.run(command, input=json.dumps({"cwd": str(self.desk_dir), "conversationId": conv2}),
+                                   capture_output=True, text=True, env={**env, **extra}, cwd=self.desk_dir,
+                                   timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(json.loads(r.stdout), {})
+        log = (self.data_root / "logs" / "hook.log").read_text(encoding="utf-8")
+        self.assertIn(f"conversation={conv2} checkpoint not confirmed by the host", log)
+
     def _hold_lock(self, name: str):
         """Hold the runtime lock for name through a second open file, as another process would."""
         import fcntl

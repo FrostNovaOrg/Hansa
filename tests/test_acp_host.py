@@ -7250,6 +7250,47 @@ class UIBridgeHardeningTest(DeskCase):
         self.assertIn("agy acp is not reachable", err.getvalue())
         self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
 
+    def test_a05_a_refused_start_is_one_message_with_no_traceback_and_exit_status_1(self) -> None:
+        """A refusal the host's start raises (the hook check, a hooks.json or policy file it cannot read): the
+        frontend gets the message once and closes, the terminal gets it once after, with no traceback."""
+        import contextlib
+        import io
+        import logging
+
+        from hansa import coord_antigravity
+
+        message = ("hansa: the Antigravity coordinator did not start: its policy hook did not deny a sample tool "
+                   "call when run with no socket\n  command: /x/bin/hansa agy-hook policy pre-tool-use")
+
+        async def refused(host):
+            raise coord_antigravity.HookCheckError(message)
+
+        class Kept(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__()
+                self.records: list = []
+
+            def emit(self, record) -> None:
+                self.records.append(record)
+
+        kept = Kept()
+        logging.getLogger("asyncio").addHandler(kept)
+        self.addCleanup(logging.getLogger("asyncio").removeHandler, kept)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result, rec = self._launch(host_start=refused)
+            import gc
+            gc.collect()  # a task whose exception nobody read would be reported now
+        self.assertEqual(result, 1)
+        logs = [f["text"] for f in rec["frames"] if f.get("type") == "system_log"]
+        self.assertEqual(logs, [message])
+        self.assertIn({"type": "shutdown"}, rec["frames"])
+        self.assertFalse(any(f.get("type") == "init" for f in rec["frames"]))
+        self.assertEqual(err.getvalue(), message + "\n")
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual([r.getMessage() for r in kept.records], [])
+        self.assertEqual(rec["closed"], 1)
+
     def test_a05_node_exiting_before_it_connects_raises_a_start_error(self) -> None:
         result, rec = self._launch(node_exit_code=3)
         self.assertIsInstance(result, self.ub.PiTuiStartError)
