@@ -105,6 +105,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -180,6 +181,8 @@ PROTECTED_PATH_RE = re.compile(
 
 PROTECTED_PATH_LABEL = "a protected path (agent, hook, settings, git metadata, desk state or secret)"
 NO_READ_LABEL = "a configured no-read path"
+# A regular file with more than one link: another of its names may lie in a protected place (`_many_links`).
+HARD_LINK_LABEL = "a hardlinked file (more than one link: it may be a protected file under another name)"
 
 PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
@@ -744,6 +747,103 @@ def _real_under(real_p: str, real_root: str) -> bool:
     return real_p == real_root or real_p.startswith(real_root.rstrip(os.sep) + os.sep)
 
 
+def _ignores_case(root: str) -> bool:
+    """Whether names on the volume a protected root lies on are looked up without regard to letter case, so that
+    the root written in other letter case opens the same files (`realpath` keeps the letter case as written).
+    Always so on macOS and Windows, whose volumes ignore it by default (on a macOS volume that does not, this only
+    refuses more); elsewhere the disk is asked (`_volume_ignores_case`)."""
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return _volume_ignores_case(root)
+
+
+# Answers of `_volume_ignores_case` kept for the life of the process: an "ignores case" answer always, a "respects
+# case" answer only for a root that existed when it was asked (one made later may sit in a case-folding folder).
+_CASE_ANSWERS: dict[str, bool] = {}
+_MAX_CASE_ANSWERS = 256
+
+
+def _volume_ignores_case(root: str) -> bool:
+    """Whether the folder holding the deepest existing part of `root` (one whose name has letters) answers to that
+    name in other letter case with the same file. A part that cannot be looked at counts as ignoring case. The
+    answer is kept (`_CASE_ANSWERS`) unless it is "respects case" for a root that does not exist yet."""
+    kept = _CASE_ANSWERS.get(root)
+    if kept is not None:
+        return kept
+    answer, root_exists = _ask_volume_case(root)
+    if answer or root_exists:
+        if len(_CASE_ANSWERS) >= _MAX_CASE_ANSWERS:
+            _CASE_ANSWERS.clear()
+        _CASE_ANSWERS[root] = answer
+    return answer
+
+
+def _ask_volume_case(root: str) -> tuple[bool, bool]:
+    """(whether the volume of `root` ignores letter case, whether `root` itself exists), asked on disk."""
+    cur = os.path.normpath(root)
+    root_exists = os.path.lexists(cur)
+    while True:
+        parent, name = os.path.split(cur)
+        if not name:
+            return False, root_exists
+        other = name.swapcase()
+        if other != name:
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                cur = parent
+                continue
+            except (OSError, ValueError):
+                return True, root_exists
+            try:
+                alt = os.lstat(os.path.join(parent, other))
+            except (FileNotFoundError, NotADirectoryError):
+                return False, root_exists
+            except (OSError, ValueError):
+                return True, root_exists
+            return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino), root_exists
+        cur = parent
+
+
+def _under_protected(real_p: str, root: str) -> bool:
+    """Whether a path lies in a protected root (no-read or home credential): `_real_under`, and without regard to
+    letter case where the root's volume ignores it (`_ignores_case`)."""
+    if _real_under(real_p, root):
+        return True
+    return _ignores_case(root) and _real_under(real_p.casefold(), root.casefold())
+
+
+def _holds_protected(real: str, root: str) -> bool:
+    """Whether a folder is a protected root or holds one at some depth, by the same rule as `_under_protected`."""
+    if _real_under(root, real):
+        return True
+    return _ignores_case(root) and _real_under(root.casefold(), real.casefold())
+
+
+def _many_links(path: str) -> bool:
+    """Whether `path` opens (through any link) a regular file with more than one link. Another name of such a file
+    may lie in a protected place, where the floor would see it, so it counts as protected for reading and for any
+    command that names it (a write to one is refused on its own: `protected_action`). A path that cannot be looked
+    at opens no such file; a file on a read-only volume is not counted (`_counts_links`)."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return False
+    return _counts_links(path, st)
+
+
+def _counts_links(path: str, st: os.stat_result) -> bool:
+    """Whether a file with status `st` counts as hardlinked: a regular file with more than one link, unless it lies
+    on a read-only volume, where no new link to a protected file can be made (macOS mounts its system volume, with
+    /usr/bin's many-linked programs, read-only). When the volume cannot be asked, the file counts."""
+    if not (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        return False
+    try:
+        return not os.statvfs(path).f_flag & os.ST_RDONLY
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tuple[str, str]]:
     """(label, real path) of every no-read root and home credential folder.
 
@@ -763,8 +863,16 @@ def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tu
 
 
 def _resolve_chain(raw_path: str, cwd: Path) -> list[Path]:
-    """Resolve path and any intermediate symlink targets without failing on non-existent leaves."""
+    """Resolve path and any intermediate symlink targets without failing on non-existent leaves.
+
+    The walk starts from the path's normalized text; the chain also holds the path as written resolved the way the
+    system opens it, each link before the `..` that follows it: normalizing first drops a link that a `..` follows
+    (`link/../f` opens `f` beside the link's target, not beside the link)."""
     current = (cwd / raw_path) if not os.path.isabs(raw_path) else Path(raw_path)
+    try:
+        opened: Path | None = Path(os.path.realpath(str(current)))
+    except (OSError, ValueError):
+        opened = None
     seen: set[str] = set()
     chain: list[Path] = []
     cur_str = os.path.normpath(str(current))
@@ -789,6 +897,8 @@ def _resolve_chain(raw_path: str, cwd: Path) -> list[Path]:
         if parent == cur_str:
             break
         cur_str = parent
+    if opened is not None and opened not in chain:
+        chain.append(opened)
     return chain
 
 
@@ -812,6 +922,8 @@ def _is_protected_path(
 ) -> str:
     """Return reason string if path hits any protected config/secret/no_read root; '' if clear.
 
+    A root is matched without regard to letter case where its volume ignores it (`_under_protected`), and a path
+    that opens a regular file with more than one link counts as protected too (`_many_links`).
     `check_names` False skips only the protected-name pattern (for a grep pattern word), never the roots."""
     roots = hard_roots if hard_roots is not None else _hard_roots(no_read_roots, homes if homes is not None else _homes())
     for candidate in _resolve_chain(raw_path, cwd):
@@ -820,8 +932,10 @@ def _is_protected_path(
             return PROTECTED_PATH_LABEL  # a fixed label: never the supplied file name or path
         real_c = _real(s)
         for label, root in roots:
-            if _real_under(s, root) or _real_under(real_c, root):
+            if _under_protected(s, root) or _under_protected(real_c, root):
                 return label
+    if _many_links(raw_path if os.path.isabs(raw_path) else os.path.join(str(cwd), raw_path)):
+        return HARD_LINK_LABEL
     return ""
 
 
@@ -863,20 +977,40 @@ def _glob_reaches(pattern: str, hard: list[tuple[str, str]]) -> str:
     """The label of a restricted root a glob pattern may name (or name a folder above), '' if none.
 
     Matched component by component without touching the disk, so a folder that cannot be listed still counts;
-    a pattern's `*` is taken to match a leading dot too (stricter than a shell)."""
+    a pattern's `*` is taken to match a leading dot too (stricter than a shell), and letter case is ignored where
+    the root's volume ignores it (`_ignores_case`)."""
     comps_p = pattern.split(os.sep)
     for label, root in hard:
         comps_r = root.split(os.sep)
         n = min(len(comps_p), len(comps_r))
-        if any(c in comps_p[i] for i in range(n) for c in "*?[") and all(
-            fnmatch.fnmatchcase(comps_r[i], comps_p[i]) for i in range(n)
-        ):
+        if not any(c in comps_p[i] for i in range(n) for c in "*?["):
+            continue
+        if all(fnmatch.fnmatchcase(comps_r[i], comps_p[i]) for i in range(n)) or (_ignores_case(root) and all(
+            fnmatch.fnmatchcase(comps_r[i].casefold(), comps_p[i].casefold()) for i in range(n)
+        )):
             return label
     return ""
 
 
+def _glob_forms(expanded: str, cwd: Path) -> tuple[str, list[str]]:
+    """(the pattern to expand, the forms `_glob_reaches` compares with the roots) of one glob word.
+
+    The pattern is the word joined to the working folder as written, not normalized: the system resolves each link
+    before a `..` that follows it. It is compared normalized, and with its fixed leading folders resolved (the roots
+    are real paths: a pattern under /tmp still reaches a no-read root under /private/tmp, one after `link/..` the
+    place beside the link's target)."""
+    raw = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
+    comps = raw.split(os.sep)
+    k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
+    forms = [os.path.normpath(raw)]
+    if k:
+        forms.append(os.path.normpath(os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:])))
+    return raw, list(dict.fromkeys(forms))
+
+
 def _glob_including_hidden(pattern: str) -> list[str]:
-    """Expand a normalized absolute glob, including dotfiles, on Python 3.9 as well."""
+    """Expand an absolute glob, including dotfiles, on Python 3.9 as well. A `..` in it is left to the system, which
+    resolves each link before it (`_glob_forms`)."""
     folder, name = os.path.split(pattern)
     folders = _glob_including_hidden(folder) if any(c in folder for c in "*?[") else [folder]
     matches = []
@@ -923,19 +1057,23 @@ def _protected_place(real: str, hard: list[tuple[str, str]]) -> str:
     if PROTECTED_PATH_RE.search(real):
         return PROTECTED_PATH_LABEL
     for label, root in hard:
-        if _real_under(real, root) or _real_under(root, real):
+        if _under_protected(real, root) or _holds_protected(real, root):
             return label
+    if _many_links(real):
+        return HARD_LINK_LABEL
     return ""
 
 
 def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope, *, follow_links: bool = False) -> str:
     """Why a recursive read or a folder search of `folder` is refused, '' when it is not.
 
-    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`), or an entry the
-    floor protects by name (PROTECTED_PATH_RE: `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`,
-    ...), looked for on disk; also when a folder in it cannot be listed, or when more than _MAX_FOLDER_ENTRIES
-    entries (counted across the whole command in `scope.looked`) would have to be looked at. Hidden entries count
-    for every program, rg too: its ignore files and globs can bring them back in.
+    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`, compared without
+    regard to letter case where its volume ignores it), an entry the floor protects by name (PROTECTED_PATH_RE:
+    `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`, ...) or a regular file with more than one link
+    (`_many_links`: another name of it may lie in a protected place), looked for on disk; also when a folder in it
+    cannot be listed, or when more than _MAX_FOLDER_ENTRIES entries (counted across the whole command in
+    `scope.looked`) would have to be looked at. Hidden entries count for every program, rg too: its ignore files
+    and globs can bring them back in.
 
     Links in the folder are not followed for a shell read, as a recursive read that does not follow links reads them
     (one that follows links is never approved: `_reader_scope`). With `follow_links` (Antigravity's folder-search
@@ -943,7 +1081,7 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope,
     protected place, or to a folder holding one, refuses the search."""
     real = _real(folder)
     for label, root in hard:
-        if _real_under(root, real):
+        if _holds_protected(real, root):
             return f"a folder holding {label}; {NARROWER_FOLDER}"
     stack = [folder]
     followed = {real}
@@ -967,6 +1105,9 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope,
                             stack.append(target)
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False) and _counts_links(
+                            entry.path, entry.stat(follow_symlinks=False)):
+                        return f"a folder holding {HARD_LINK_LABEL}; {NARROWER_FOLDER}"
     except (OSError, ValueError):
         return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"
     return ""
@@ -993,8 +1134,8 @@ def _scope_one(
         targets = [expanded]
         walked = [expanded]  # what a recursive read goes down into: the word, or a glob's matches
         if any(c in expanded for c in "*?["):
-            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
-            why = _glob_reaches(base, hard)
+            base, forms = _glob_forms(expanded, cwd)
+            why = next((w for w in (_glob_reaches(f, hard) for f in forms) if w), "")
             if why:
                 scope.refusal = why
                 return
@@ -1219,7 +1360,8 @@ def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> b
     if not word:
         return False
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        # as written, not normalized: the system resolves each link before a `..` that follows it
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
         if os.path.lexists(full):
             return True
         if glob and any(c in expanded for c in "*?["):
@@ -1272,7 +1414,7 @@ def _existing_refusal(
     if scope.refusal or not word:
         return
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)  # as written: `link/..`
         if not os.path.lexists(full):
             continue
         why = _is_protected_path(full, cwd, no_read_roots, hard_roots=hard)
@@ -1473,7 +1615,7 @@ def _reader_scope(
 def _names_folder(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> bool:
     """Whether a word names a folder on disk: itself, or (`glob`, an unquoted glob) any folder it matches."""
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)  # as written: `link/..`
         if os.path.isdir(full):
             return True
         if glob and any(c in expanded for c in "*?["):
@@ -2369,15 +2511,10 @@ def _candidate_refusal(
         if why:
             return why
         if any(c in expanded for c in "*?["):
-            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
-            # the roots are real paths: compare the pattern as written and with its fixed leading folders resolved
-            # (a pattern under /tmp still reaches a no-read root under /private/tmp)
-            comps = base.split(os.sep)
-            k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
-            if k is None:  # normalizing removed the pattern part (`dir[1]/../x`): a plain path, checked above
-                continue
-            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:]) if k > 0 else base
-            for pattern in dict.fromkeys((base, real_base)):
+            # the roots are real paths: the pattern is compared normalized and with its fixed leading folders
+            # resolved, and expanded as written (`_glob_forms`)
+            base, forms = _glob_forms(expanded, cwd)
+            for pattern in forms:
                 why = _glob_reaches(pattern, hard)
                 if why:
                     return why
@@ -2393,10 +2530,12 @@ def _candidate_refusal(
 
 
 def _command_cwd(raw: str, cwd: Path, homes: list[Path]) -> Path:
+    """A command's working folder as written, joined to the call's: not normalized, as the system resolves each link
+    before a `..` that follows it (`link/..`); the protected-path checks look at both readings (`_resolve_chain`)."""
     if not raw:
         return cwd
     expanded = _expand_home(raw, homes)[0]
-    return Path(os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)))
+    return Path(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
 
 
 # The coordinator's read-only view of the desk's own settings.json (as Claude Code's coordinator has: hansa/cli.py

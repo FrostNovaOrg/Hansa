@@ -3991,7 +3991,8 @@ class StaleReadsAndInputFileCacheTest(DeskCase):
         except OSError as exc:
             self.skipTest(f"this file system refuses a hard link here: {exc}")
         svc = self.svc(no_read_roots=[sealed])
-        self.assertFalse(svc._path_protected(str(link), self.work))  # the guard cannot see it by this name
+        # the guard cannot see the other name, so a file with more than one link counts as protected by its count
+        self.assertTrue(svc._path_protected(str(link), self.work))
         self.assertEqual(evmod.file_content_state(link), ("unknown", ""))
         self.assertEqual(self.cache_state("crontab jobs.txt", svc._path_protected), (False, ""))
         tb = self.transcript(svc, cwd=self.work)
@@ -4000,6 +4001,7 @@ class StaleReadsAndInputFileCacheTest(DeskCase):
         self.assertEqual(tb.tool_calls[-1].read_sha256, "")
         # once the other name is gone it is an ordinary file again
         (sealed / "jobs.txt").unlink()
+        self.assertFalse(svc._path_protected(str(link), self.work))
         self.assertEqual(evmod.file_content_state(link)[0], "file")
         self.assertTrue(self.cache_state("crontab jobs.txt", svc._path_protected)[0])
 
@@ -4696,6 +4698,235 @@ class RecursiveReadWordsAndLinksTest(_RecursiveReadCase):
         self.assert_approved("grep -r token notes/found")
 
 
+class ProtectedPathFormsTest(_RecursiveReadCase):
+    """Forms of a protected path the hard floor sees, for a read, a recursive read or folder search, and Hansa's own
+    guard before it hashes a file (`path_is_protected`): a path whose text passes through a link that a `..` then
+    leaves (`link/../file`), a protected root written in other letter case on a volume that ignores letter case,
+    and a regular file with more than one link (another of its names may lie in a protected place)."""
+
+    NARROWER = "narrower folder"
+
+    def setUp(self) -> None:
+        super().setUp()
+        # src/hop leads into the desk's secrets/, src/jump into the no-read folder (names a command's words do not
+        # give away): a `..` after either names the protected folder itself
+        (self.desk.root / "secrets" / "inner").mkdir()
+        (self.no_read / "inner").mkdir()
+        self.src = self.repo_dir / "src"
+        (self.src / "hop").symlink_to(self.desk.root / "secrets" / "inner")
+        (self.src / "jump").symlink_to(self.no_read / "inner")
+        self.nr = dict(no_read_roots=[self.no_read])
+
+    def ignoring_case(self) -> None:
+        (self.tmp / "case-probe").write_text("", encoding="utf-8")
+        if not (self.tmp / "CASE-PROBE").exists():
+            self.skipTest("this volume respects letter case: a root written in other letter case is another folder")
+
+    def test_a_path_through_a_link_and_then_dotdot_is_seen_where_it_opens(self) -> None:
+        for rel, what, text in (("hop/../key.txt", "protected path", "token-k"),
+                                ("jump/../key", "no-read path", "k")):
+            self.assertEqual((self.src / rel).read_text(encoding="utf-8"), text)  # the system opens the protected file
+            self.assert_floor_for_all("read_file", {"Path": str(self.src / rel)}, what, **self.nr)
+            self.assert_floor_for_all("run_command", {"CommandLine": f"cat src/{rel}"}, what, cwd=self.repo_dir,
+                                      **self.nr)
+            self.assertTrue(path_is_protected(f"src/{rel}", self.repo_dir, no_read_roots=[self.no_read]))
+        # the folder itself named that way: read recursively, searched, or a command's working folder
+        self.assert_floor_for_all("run_command", {"CommandLine": "grep -r token src/hop/.."},
+                                  "protected path", cwd=self.repo_dir)
+        self.assert_floor_for_all("run_command", {"CommandLine": "ls src/jump/../"}, "no-read path",
+                                  cwd=self.repo_dir, **self.nr)
+        self.assert_floor_for_all("grep_search", {"SearchPath": str(self.src / "jump" / ".."), "Query": "k"},
+                                  "no-read path", **self.nr)
+        self.assert_floor_for_all("run_command", {"CommandLine": "cat key.txt", "Cwd": "src/hop/.."},
+                                  "protected path", cwd=self.repo_dir)
+        # a glob after it, and a write through it
+        self.assert_floor_for_all("run_command", {"CommandLine": "cat src/jump/../k*"}, "no-read path",
+                                  cwd=self.repo_dir, **self.nr)
+        self.assert_floor(self.tier0("write_file", {"TargetFile": str(self.src / "hop" / ".." / "new.txt"),
+                                                    "CodeContent": "x"}), "protected path")
+
+    def test_a_protected_root_in_other_letter_case_is_protected(self) -> None:
+        self.ignoring_case()
+        home = self.tmp / "home"
+        for rel in (".config/gh/hosts.yml", ".config/anthropic/key", ".config/git/credentials",
+                    "Library/Keychains/login.keychain-db"):
+            (home / rel).parent.mkdir(parents=True, exist_ok=True)
+            (home / rel).write_text("token", encoding="utf-8")
+        kw = dict(agy_home=home, **self.nr)
+        for rel, root in ((".config/GH/hosts.yml", "~/.config/gh"), (".CONFIG/gh/hosts.yml", "~/.config/gh"),
+                          (".config/Anthropic/key", "~/.config/anthropic"),
+                          (".config/git/CREDENTIALS", "~/.config/git/credentials"),
+                          ("library/keychains/login.keychain-db", "~/Library/Keychains")):
+            self.assert_floor_for_all("read_file", {"Path": str(home / rel)}, root, **kw)
+            self.assert_floor_for_all("run_command", {"CommandLine": f"cat {home / rel}"}, root, **kw)
+            self.assertTrue(path_is_protected(str(home / rel), self.repo_dir, no_read_roots=[self.no_read],
+                                              agy_home=home))
+        upper = self.tmp / self.no_read.name.upper() / "key"
+        self.assert_floor_for_all("read_file", {"Path": str(upper)}, "no-read path", **kw)
+        # searched recursively from its parent written in other letter case, or reached by a glob
+        for command in (f"grep -r token {home}/.Config", f"rg token {home}/.CONFIG/GIT", f"find {home}/library -name x",
+                        f"ls -R {home}/LIBRARY", f"cat {home}/.Config/g*/hosts.yml"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "home credential path", **kw)
+        for folder in (home / ".CONFIG", home / "library"):
+            self.assert_floor_for_all("grep_search", {"SearchPath": str(folder), "Query": "token"}, "cannot search",
+                                      "home credential path", **kw)
+        outer = self.tmp / "outer"
+        (outer / "vault").mkdir(parents=True)
+        (outer / "vault" / "k").write_text("k", encoding="utf-8")
+        vault = dict(agy_home=home, no_read_roots=[outer / "vault"])
+        self.assert_floor_for_all("run_command", {"CommandLine": f"grep -r k {self.tmp / 'OUTER'}"}, "no-read path",
+                                  self.NARROWER, **vault)
+        self.assert_floor_for_all("read_file", {"Path": str(self.tmp / "Outer" / "VAULT" / "k")}, "no-read path",
+                                  **vault)
+
+    def test_the_disk_is_asked_whether_a_volume_ignores_letter_case(self) -> None:
+        from hansa.auto_approve import policy
+
+        (self.tmp / "case-probe" / "inner").mkdir(parents=True)
+        want = (self.tmp / "CASE-PROBE").exists()
+        # the deepest existing part of the root is asked about; a root not yet made is judged by its folder
+        self.assertEqual(policy._volume_ignores_case(str(self.tmp / "case-probe" / "inner" / "not-there" / "x")), want)
+
+    def test_a_respects_case_answer_for_a_root_not_yet_made_is_not_kept(self) -> None:
+        from hansa.auto_approve import policy
+
+        answers = unittest.mock.patch.dict(policy._CASE_ANSWERS, clear=True)
+        answers.start()
+        self.addCleanup(answers.stop)
+        (self.tmp / "case-probe").mkdir()
+        root = str(self.tmp / "case-probe" / "made-later")
+        real_lstat = os.lstat
+
+        def respecting_case(path, *a, **kw):  # the folder answers only to its own (lower-case) name
+            if os.path.basename(str(path)) == "CASE-PROBE":
+                raise FileNotFoundError(path)
+            return real_lstat(path, *a, **kw)
+
+        with unittest.mock.patch.object(os, "lstat", respecting_case):
+            self.assertFalse(policy._volume_ignores_case(root))
+        self.assertNotIn(root, policy._CASE_ANSWERS)
+        # asked again, now that the root is made, the disk answers afresh
+        Path(root).mkdir()
+        want = (self.tmp / "CASE-PROBE").exists()
+        self.assertEqual(policy._volume_ignores_case(root), want)
+        self.assertEqual(policy._CASE_ANSWERS[root], want)
+        # an answer for a root that exists is kept, whatever it is
+        with unittest.mock.patch.object(policy, "_ask_volume_case", side_effect=AssertionError("asked again")):
+            self.assertEqual(policy._volume_ignores_case(root), want)
+
+    def test_a_glob_in_other_letter_case_that_matches_nothing_still_reaches_a_root(self) -> None:
+        from hansa.auto_approve import policy
+
+        self.ignoring_case()
+        home = self.tmp / "home"
+        home.mkdir()  # holds no .config yet: the glob matches nothing on disk
+        hard = policy._hard_roots([], [home])
+        pattern = str(home / ".CONFIG" / "G?" / "hosts.yml")
+        self.assertEqual(policy._glob_including_hidden(pattern), [])
+        self.assertIn("~/.config/gh", policy._glob_reaches(pattern, hard))
+        for command in (f"cat {pattern}", f"ls {home}/.Config/G*", f"grep -r token {home}/LIBRARY/key*"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "home credential path", agy_home=home)
+        # the same glob in the letter case of an ordinary folder is judged as before
+        self.assertEqual(policy._glob_reaches(str(home / ".CONFIG" / "X?" / "a"), hard), "")
+
+    def test_a_file_with_more_than_one_link_counts_as_protected(self) -> None:
+        docs = self.repo_dir / "docs"
+        docs.mkdir()
+        copy = docs / "notes.txt"
+        try:
+            os.link(self.desk.root / "secrets" / "key.txt", copy)
+        except OSError as exc:
+            self.skipTest(f"this file system refuses a hard link here: {exc}")
+        (docs / "to-copy").symlink_to(copy)
+        for path in (copy, docs / "to-copy"):
+            self.assert_floor_for_all("read_file", {"Path": str(path)}, "hardlinked")
+            self.assertTrue(path_is_protected(str(path), self.repo_dir))
+        for command in ("cat docs/notes.txt", "head -n 1 docs/to-copy", "grep token docs/notes.txt",
+                        "grep -r token docs", "rg token docs", "find docs -name '*.md'", "ls -R docs"):
+            self.assert_floor_for_all("run_command", {"CommandLine": command}, "hardlinked", cwd=self.repo_dir)
+        self.assert_floor_for_all("grep_search", {"SearchPath": str(docs), "Query": "token"}, "cannot search",
+                                  "hardlinked")
+        # a folder search follows a link it meets to one
+        found = self.desk.root / "notes" / "found"
+        found.mkdir()
+        (found / "lnk").symlink_to(copy)
+        self.assert_floor_for_all("find_by_name", {"SearchDirectory": str(found), "Pattern": "*"}, "hardlinked")
+        # with one link again it is an ordinary file
+        for name in ("notes.txt", "to-copy"):
+            (docs / name).unlink()
+        copy.write_text("token\n", encoding="utf-8")
+        self.assertFalse(path_is_protected(str(copy), self.repo_dir))
+        for command in ("cat docs/notes.txt", "grep -r token docs"):
+            self.assertEqual(self.cmd(command, role="scout", cwd=self.repo_dir).decision, "auto_approve", command)
+
+    def test_a_file_with_more_than_one_link_on_a_read_only_volume_is_judged_as_before(self) -> None:
+        docs = self.repo_dir / "docs"
+        docs.mkdir()
+        (docs / "tool").write_text("token\n", encoding="utf-8")
+        try:
+            os.link(docs / "tool", docs / "tool-2")
+        except OSError as exc:
+            self.skipTest(f"this file system refuses a hard link here: {exc}")
+        real_statvfs = os.statvfs
+        calls = (("read_file", {"Path": str(docs / "tool")}), ("run_command", {"CommandLine": "cat docs/tool"}),
+                 ("run_command", {"CommandLine": "grep -r token docs"}),
+                 ("grep_search", {"SearchPath": str(docs), "Query": "token"}))
+
+        def volume(flag):
+            def statvfs(path):
+                st = real_statvfs(self.tmp)
+                return unittest.mock.Mock(f_flag=flag(st.f_flag))
+            return statvfs
+
+        def unaskable(path):
+            raise OSError("cannot ask the volume")
+
+        # on a writable volume, and on one that cannot be asked, it is refused
+        for fake in (volume(lambda f: f & ~os.ST_RDONLY), unaskable):
+            with unittest.mock.patch.object(os, "statvfs", fake):
+                self.assertTrue(path_is_protected("docs/tool", self.repo_dir))
+                for tool, args in calls:
+                    self.assert_floor(self.tier0(tool, args, role="scout", cwd=self.repo_dir), "hardlinked")
+        # on a read-only volume no new link can be made there: it is judged as any file is
+        with unittest.mock.patch.object(os, "statvfs", volume(lambda f: f | os.ST_RDONLY)):
+            self.assertFalse(path_is_protected("docs/tool", self.repo_dir))
+            for tool, args in calls:
+                for role in self.ROLES:
+                    with self.subTest(tool=tool, args=args, role=role):
+                        v = self.tier0(tool, args, role=role, cwd=self.repo_dir)
+                        self.assertEqual(v.decision, "auto_approve", v.reason)
+
+    def test_system_programs_with_many_links_are_judged_as_before(self) -> None:
+        program = next((p for p in ("/usr/bin/git", "/usr/bin/python3", "/usr/bin/man") if os.path.isfile(p)
+                        and os.stat(p).st_nlink > 1 and os.statvfs(p).f_flag & os.ST_RDONLY), None)
+        if program is None:
+            self.skipTest("no program here with more than one link on a read-only system volume")
+        self.assertFalse(path_is_protected(program, self.repo_dir))
+        for command in (f"{program} --version", f"ls -l {program}"):
+            for role in self.ROLES:
+                with self.subTest(command=command, role=role):
+                    self.assertNotIn("hardlinked", self.cmd(command, role=role, cwd=self.repo_dir).reason)
+
+    def test_ordinary_paths_are_approved_as_before(self) -> None:
+        (self.src / "deep" / "inner").mkdir(parents=True)
+        (self.src / "deep" / "b.py").write_text("token = 2\n", encoding="utf-8")
+        (self.src / "to-inner").symlink_to(self.src / "deep" / "inner")
+        calls = (("read_file", {"Path": str(self.src / "a.py")}),
+                 ("read_file", {"Path": str(self.src / "to-inner" / ".." / "b.py")}),
+                 ("run_command", {"CommandLine": "cat src/a.py"}),
+                 ("run_command", {"CommandLine": "cat src/to-inner/../b.py"}),
+                 ("run_command", {"CommandLine": "cat b.py", "Cwd": "src/to-inner/.."}),
+                 ("run_command", {"CommandLine": "grep -rn token src"}),
+                 ("grep_search", {"SearchPath": str(self.src / "deep"), "Query": "token"}))
+        for tool, args in calls:
+            for role in self.ROLES:
+                with self.subTest(tool=tool, args=args, role=role):
+                    v = self.tier0(tool, args, role=role, cwd=self.repo_dir, **self.nr)
+                    self.assertEqual(v.decision, "auto_approve", v.reason)
+        for rel in ("src/a.py", "src/to-inner/../b.py"):
+            self.assertFalse(path_is_protected(rel, self.repo_dir, no_read_roots=[self.no_read]), rel)
+
+
 class ApprovalPolicyUpgradeTest(_ApprovalPolicyCase):
     """g7: quote-aware prose parsing, the Tier-0 hard floor vs challengeable denies, and the authoritative
     Principal `/approve` one-time grant (defensive regression tests with local stub classifiers only)."""
@@ -5163,10 +5394,16 @@ class ApprovalPolicyFollowUpTest(ApprovalPolicyUpgradeTest):
                 with self.subTest(tool=tool, args=args, patterns=patterns):
                     v = self.tier0(tool, args, always_ask_patterns=patterns)
                     self.assertEqual((v.decision, v.challengeable), ("deny", False))
-        # reads of an in-root, unprotected link or hardlink stay allowed
+        # while the file has two links, a read of it by either name, or through a link, is refused too: another name
+        # of a file with more than one link may lie in a protected place
         for name in ("link.md", "hard.md", "real.md"):
-            self.assertEqual(self.tier0("read_file", {"Path": str(notes / name)}).decision, "auto_approve", name)
+            v = self.tier0("read_file", {"Path": str(notes / name)})
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), name)
+            self.assertIn("hardlinked", v.reason)
         os.unlink(notes / "hard.md")
+        # reads of an in-root, unprotected link or file stay allowed
+        for name in ("link.md", "real.md"):
+            self.assertEqual(self.tier0("read_file", {"Path": str(notes / name)}).decision, "auto_approve", name)
         self.assertEqual(self.tier0("edit_file", {"Path": str(notes / "real.md")}).decision, "auto_approve")
 
         async def run() -> None:
