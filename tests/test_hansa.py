@@ -5181,10 +5181,15 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertIn("not recorded: started before hansa gave its sessions turn hooks", up.turn_line(self.desk, me, "p"))
 
     def fake_claude(self):
-        """A stand-in claude that writes the words it was started with to a file, one after another: (it, file)."""
+        """A stand-in claude that records launch words and answers the follower's agents lookup: (it, file)."""
         seen = self.tmp / "claude-words"
         fake = self.tmp / "fake-claude"
-        fake.write_text(f"#!/bin/sh\nprintf '%s\\0' \"$@\" > {shlex.quote(str(seen))}\n")
+        fake.write_text("#!/bin/sh\n"
+                        "if [ \"${1-}\" = agents ]; then\n"
+                        "    printf '%s\\n' '[]'\n"
+                        "    exit 0\n"
+                        "fi\n"
+                        f"printf '%s\\0' \"$@\" > {shlex.quote(str(seen))}\n")
         fake.chmod(0o755)
         return fake, seen
 
