@@ -2444,6 +2444,12 @@ def cli_example_sample(name: str) -> str:
     return (SAMPLE / name).read_text(encoding="utf-8")
 
 
+def assert_no_pulse_thread(case):
+    """No hansa serve run in `case` left its pulse writer running (see UpTest.setUp)."""
+    left = [t for t in threading.enumerate() if t.name == "hansa-pulse" and t not in case.pulse_threads]
+    case.assertEqual(left, [], "a hansa serve pulse writer started by this test is still running")
+
+
 class UpTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -2465,6 +2471,13 @@ class UpTest(unittest.TestCase):
         self.desk.secrets_dir.mkdir()
         self.desk.state_dir.mkdir()
         write_json(self.desk.settings_path, {})
+        # hansa serve in this process must not leave its pulse writer behind: its daemon thread writes every
+        # few seconds for the process's whole life, and another test's writer can land in a writer's recording.
+        self.pulse_threads = {t for t in threading.enumerate() if t.name == "hansa-pulse"}
+        pulse = unittest.mock.patch.object(cli, "pulse")
+        pulse.start()
+        self.addCleanup(pulse.stop)
+        self.addCleanup(assert_no_pulse_thread, self)
         self.options = types.SimpleNamespace(host="127.0.0.2", port=9123, every=1.25)
         self.gone = {"state": "gone", "pid": None, "answers": False}
         self.running = {"state": "up", "pid": 123, "answers": True}

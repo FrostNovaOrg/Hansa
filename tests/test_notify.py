@@ -426,14 +426,19 @@ class NotifyTest(DeskCase):
             def tick(self):
                 raise KeyboardInterrupt
         err = io.StringIO()
+        # no pulse writer left running: its daemon thread would write for the rest of the process
+        before = {t for t in threading.enumerate() if t.name == "hansa-pulse"}
         with unittest.mock.patch.dict(os.environ, self.SESSION_ENV), \
                 unittest.mock.patch.object(web, "start_web", lambda *a: types.SimpleNamespace(server_address=("h", 1))), \
                 unittest.mock.patch.object(cli, "Dispatcher", Once), \
+                unittest.mock.patch.object(cli, "pulse"), \
                 unittest.mock.patch.object(cli, "try_srt_at_start", lambda d: {}), \
                 unittest.mock.patch.object(cli.alert, "start_thread", lambda d: None), \
                 unittest.mock.patch.object(cli.signal, "signal"), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
             main(["--desk", str(self.desk.root), "serve", "--port", "0"])
+        self.assertEqual({t for t in threading.enumerate() if t.name == "hansa-pulse"} - before, set(),
+                         "a hansa serve pulse writer started by this test is still running")
         said = [x for x in err.getvalue().splitlines() if "Claude Code session" in x]
         self.assertEqual(len(said), 1, err.getvalue())
         self.assertTrue(said[0].startswith("hansa serve: hansa serve was started inside a Claude Code session"))

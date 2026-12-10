@@ -506,9 +506,12 @@ class BenchIntegrationTest(unittest.TestCase):
 
             def tick(self):
                 raise KeyboardInterrupt
+        # no pulse writer left running: its daemon thread would write for the rest of the process
+        before = {t for t in threading.enumerate() if t.name == "hansa-pulse"}
         with patch.object(bench.broker, "revoke", side_effect=teardown), \
                 patch.object(web, "start_web", return_value=Mock(server_address=("h", 1))), \
-                patch.object(cli, "Dispatcher", Once), patch.object(cli, "try_srt_at_start", return_value={}), \
+                patch.object(cli, "Dispatcher", Once), patch.object(cli, "pulse"), \
+                patch.object(cli, "try_srt_at_start", return_value={}), \
                 patch.object(cli.alert, "start_thread"), patch.object(cli.signal, "signal"), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertFalse(bench.revoke(tid))  # the run is already ending when serve shuts down
@@ -519,6 +522,8 @@ class BenchIntegrationTest(unittest.TestCase):
                 return result(timeout=10)
             with patch.object(future, "result", side_effect=join):
                 cli.main(["--desk", str(self.desk.root), "serve", "--port", "0"])
+        self.assertEqual({t for t in threading.enumerate() if t.name == "hansa-pulse"} - before, set(),
+                         "a hansa serve pulse writer started by this test is still running")
         self.assertNotIn(tid, bench.workers)
         self.assertEqual(worker.directories, [])  # closed after the guest was revoked
         machine.stop.assert_called_once()  # the off poll that close runs stops the VM
