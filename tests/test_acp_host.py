@@ -329,6 +329,15 @@ class LocalHandoffTest(DeskCase):
                                           agy_command_override=[sys.executable, str(agent)], **kwargs)
         host.env = {**os.environ, "HOME": str(self.tmp / "new-home")}
         host.driver = host._create_coordinator_driver()
+        # the origin each coordinator prompt is sent with (the driver's own is untrusted again once a turn ended)
+        host.prompt_origins = []
+        real_prompt = host._driver_prompt
+
+        async def recording(text, *, origin, **kw):
+            host.prompt_origins.append(origin)
+            return await real_prompt(text, origin=origin, **kw)
+
+        host._driver_prompt = recording
         return host, events
 
     def _record_source(self):
@@ -347,8 +356,11 @@ class LocalHandoffTest(DeskCase):
         self.assertEqual(host.replayed_history, handoff["replayed_messages"])
         # the recap quotes old posts and helper results: an untrusted origin of its own, never "system"
         from hansa.acp_host.runtime import RECAP_ORIGIN
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
 
-        self.assertEqual(host.driver.turn_origin, RECAP_ORIGIN)
+        self.assertEqual(host.prompt_origins[-1:], [RECAP_ORIGIN])
+        self.assertNotIn("principal", host.prompt_origins)
+        self.assertEqual(host.driver.turn_origin, UNSET_TURN_ORIGIN)  # the recap's turn is over
         self.assertEqual(host.driver.transcript.principal_requests, [])
         self.assertTrue(any("ECHO:[hansa] Context handoff" in e.get("text", "") and message in e["text"]
                             for e in events), events)
@@ -2441,8 +2453,11 @@ class ACPHostHardeningTest(DeskCase):
         asyncio.run(run())
         srv = host.rpc_server
         # pre_invocation (g22 steering) only drains guidance the principal queued in-process; it needs no token.
-        # post_tool_use is gone: Antigravity's PostToolUse never honours injectSteps.
-        self.assertEqual(set(srv._handlers), {"pre_tool_use", "pre_invocation", "helper_call"})
+        # post_tool_use is gone: Antigravity's PostToolUse never honours injectSteps. memory_checkpoint (the
+        # project-memory Stop hook's notice, sent from agy's environment) needs no token: it can only narrow the
+        # running principal turn to the project-memory tools, never widen what a turn may do.
+        self.assertEqual(set(srv._handlers), {"pre_tool_use", "pre_invocation", "memory_checkpoint", "helper_call"})
+        self.assertEqual(srv._handlers["memory_checkpoint"], host._handle_memory_checkpoint_rpc)
         self.assertNotIn("post_tool_use", srv._handlers)
         self.assertEqual(srv._tokens, {"helper_call": host._helper_rpc_token})
         self.assertGreaterEqual(len(host._helper_rpc_token), 32)
@@ -3926,14 +3941,18 @@ class ACPHostHardeningTest(DeskCase):
         drv.session_id = "s-1"
         drv.last_upstream_error = "429 quota"
 
+        seen: list = []
+
         class Conn:
             async def prompt(conn, **kwargs):
                 self.assertEqual(drv.last_upstream_error, "")
+                seen.append(drv.turn_origin)
                 return {"stopReason": "end_turn"}
 
         drv._conn = Conn()
         asyncio.run(drv.prompt("next turn", origin="principal"))
-        self.assertEqual(drv.turn_origin, "principal")
+        self.assertEqual(seen, ["principal"])
+        self.assertEqual(drv.turn_origin, session_driver.UNSET_TURN_ORIGIN)
 
     def test_driver_turn_origin_is_untrusted_until_a_prompt_of_its_session_sets_it(self) -> None:
         """Before its session's first prompt a driver's turn origin is not "principal", so a coordinator tool call
@@ -3956,17 +3975,79 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(host._resolve_call_context("s-0", "coordinator", "", default_cwd=None)[2],
                          UNSET_TURN_ORIGIN)
 
+        seen: list = []
+
         class Conn:
             async def prompt(conn, **kwargs):
+                seen.append(drv.turn_origin)
                 return {"stopReason": "end_turn"}
 
         drv._conn = Conn()
         asyncio.run(drv.prompt("go", origin="principal"))
-        self.assertEqual(drv.turn_origin, "principal")
+        self.assertEqual(seen, ["principal"])
         drv._adopt_session("s-1")  # what session/new and a resume do
         self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
         asyncio.run(drv.prompt("[hansa] post", origin="hansa_untrusted"))
-        self.assertEqual(drv.turn_origin, "hansa_untrusted")
+        self.assertEqual(seen, ["principal", "hansa_untrusted"])
+
+    def test_driver_turn_origin_goes_back_to_untrusted_when_its_turn_ends(self) -> None:
+        """Once a prompt's turn is over (answered, failed or cancelled by its caller), a coordinator tool call that
+        still arrives is judged as untrusted, never as the ended turn's principal; the next prompt names its own
+        origin again."""
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE
+
+        drv = self._driver()
+        drv.session_id = "s-1"
+        host, _ = self._host(drv)
+        seen: list = []
+
+        class Conn:
+            def __init__(conn, outcome):
+                conn.outcome = outcome
+                conn.entered: asyncio.Event | None = None
+
+            async def prompt(conn, **kwargs):
+                seen.append(drv.turn_origin)
+                if conn.outcome == "fail":
+                    raise RuntimeError("model error")
+                if conn.outcome == "hang":
+                    assert conn.entered is not None
+                    conn.entered.set()
+                    await asyncio.sleep(30)
+                return {"stopReason": "end_turn"}
+
+            async def cancel(conn, **kwargs):
+                return None
+
+        async def cancelled_turn() -> None:
+            drv._conn.entered = asyncio.Event()
+            task = asyncio.create_task(drv.prompt("long principal turn", origin="principal"))
+            await asyncio.wait_for(drv._conn.entered.wait(), timeout=10)  # the agent is working on the turn
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        for outcome in ("answer", "fail", "hang"):
+            with self.subTest(outcome=outcome):
+                drv._conn = Conn(outcome)
+                if outcome == "answer":
+                    asyncio.run(drv.prompt("principal turn", origin="principal"))
+                elif outcome == "fail":
+                    with self.assertRaises(RuntimeError):
+                        asyncio.run(drv.prompt("principal turn", origin="principal"))
+                else:
+                    asyncio.run(asyncio.wait_for(cancelled_turn(), timeout=20))
+                self.assertEqual(seen[-1], "principal")  # the principal's while the turn ran
+                self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
+                origin = host._resolve_call_context("s-1", "coordinator", "", default_cwd=None)[2]
+                self.assertEqual(origin, UNSET_TURN_ORIGIN)
+                for tool, args in ((MCP_MEMORY_SAVE, {}), ("run_command", {"CommandLine": "make docs"})):
+                    v = evaluate_tier0(tool, args, role="coordinator", turn_origin=origin, cwd=self.desk.root,
+                                       desk_root=self.desk.root, authorized_repos=[],
+                                       allow_command_prefixes=["make docs"])
+                    self.assertNotEqual(v.decision, "auto_approve", (outcome, tool))
 
     def test_prompt_origin_has_no_default_on_the_driver_or_the_host(self) -> None:
         """Every prompt names its origin: a caller that leaves it out is refused before anything is sent, never
@@ -8467,6 +8548,18 @@ class _SteerDriver(_HostDriver):
         self.closed += 1
 
 
+class _OriginDriver(_SteerDriver):
+    """_SteerDriver whose turn origin follows its prompts as the real driver's does: the prompt's while it runs,
+    untrusted again once it ended."""
+
+    async def prompt(self, text, **kw):
+        self.turn_origin = kw.get("origin")
+        try:
+            return await super().prompt(text, **kw)
+        finally:
+            self.turn_origin = session_driver.UNSET_TURN_ORIGIN
+
+
 class MidTurnSteeringTest(DeskCase):
     """g22: principal mid-turn steering through Antigravity PreInvocation injectSteps (gates, schema, Stop-hook
     Memory Checkpoint deferral, cleanup, shim). PostToolUse never honours injectSteps, so it is not used."""
@@ -8968,6 +9061,120 @@ class MidTurnSteeringTest(DeskCase):
         self.assertEqual(out["pending"], ["kept"])
         self.assertEqual(promoted, ["kept"])
         self.assertNotIn("error", [e for e in events if e.get("type") == "turn_end"][-1])
+
+    @staticmethod
+    def _checkpoint_notice(host, session="coord-1"):
+        """What the project-memory Stop hook sends (hook_shim.confirm_memory_checkpoint) before a checkpoint."""
+        return host._handle_memory_checkpoint_rpc(
+            {"event": "memory_checkpoint", "payload": {"conversationId": session}, "meta": {}})
+
+    def test_a_confirmed_checkpoint_is_judged_as_the_memory_flush_until_its_turn_ends(self) -> None:
+        """The Stop hook's notice turns the rest of the running principal turn into the memory flush's origin: the
+        project-memory tools only, memory_save trusted, steering held back. The turn's end makes the origin
+        untrusted again, and the next principal turn is the principal's."""
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH, MEMORY_FLUSH_ORIGIN
+
+        host, events = self._host(_OriginDriver())
+        out: dict = {}
+
+        def origin():
+            return host._resolve_call_context("coord-1", "coordinator", "", default_cwd=None)[2]
+
+        async def scenario():
+            out["before"] = origin()
+            out["ok"] = await self._checkpoint_notice(host)
+            out["during"] = origin()
+            out["again"] = await self._checkpoint_notice(host)
+            await self._pre(host)
+            out["judged"] = host.auto_approve.evaluate_pre_tool_use.call_args.kwargs["turn_origin"]
+            out["defers"] = await host._memory_checkpoint_defers("coord-1")
+            return {"text": "Memory saved", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["before"], "principal")
+        self.assertEqual((out["ok"], out["again"]), ({"ok": True, "origin": MEMORY_FLUSH_ORIGIN},) * 2)
+        self.assertEqual((out["during"], out["judged"]), (MEMORY_FLUSH_ORIGIN, MEMORY_FLUSH_ORIGIN))
+        self.assertTrue(out["defers"])
+        self.assertEqual(sum("project-memory checkpoint" in e.get("text", "") for e in events), 1)
+        for tool, args, expected in ((MCP_MEMORY_SAVE, {}, "auto_approve"), (MCP_MEMORY_SEARCH, {}, "auto_approve"),
+                                     ("run_command", {"CommandLine": "make docs"}, "deny"),
+                                     ("view_file", {"AbsolutePath": str(self.desk.root / "a.md")}, "deny"),
+                                     ("mcp_hansa_helper_hansa_helper", {"role": "scout"}, "deny")):
+            v = evaluate_tier0(tool, args, role="coordinator", turn_origin=out["during"], cwd=self.desk.root,
+                               desk_root=self.desk.root, authorized_repos=[], allow_command_prefixes=["make docs"])
+            self.assertEqual(v.decision, expected, tool)
+        self.assertEqual(host.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)  # the turn is over
+        asyncio.run(self._turn(host, lambda: asyncio.sleep(0, {"text": "ok", "usage": {}})))
+        self.assertEqual(host.driver.prompts[-1][1], "principal")
+
+    def test_a_checkpoint_notice_is_refused_outside_a_principal_turn_of_that_session(self) -> None:
+        """No confirmation (and the turn unchanged) for another session, an idle host, a turn that is not the
+        principal's, or project memory switched off; the Stop hook then asks for no checkpoint."""
+        host, _ = self._host(_OriginDriver())
+        out: dict = {}
+
+        async def principal():
+            out["other"] = await self._checkpoint_notice(host, "helper-sess-9")
+            out["blank"] = await self._checkpoint_notice(host, "")
+            out["after_refusals"] = host.driver.turn_origin
+            return {"text": "ok", "usage": {}}
+
+        async def untrusted():
+            out["untrusted"] = await self._checkpoint_notice(host)
+            out["untrusted_origin"] = host.driver.turn_origin
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, principal))
+        out["idle"] = asyncio.run(self._checkpoint_notice(host))
+        asyncio.run(self._turn(host, untrusted, origin="hansa_untrusted"))
+        host.policy["memory"] = {"enabled": False}
+
+        async def memory_off():
+            out["memory_off"] = await self._checkpoint_notice(host)
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, memory_off))
+        for key in ("other", "blank", "idle", "untrusted", "memory_off"):
+            self.assertIs(out[key]["ok"], False, key)
+            self.assertTrue(out[key]["reason"], key)
+        self.assertEqual(out["after_refusals"], "principal")
+        self.assertEqual(out["untrusted_origin"], "hansa_untrusted")
+        self.assertEqual(asyncio.run(host._handle_memory_checkpoint_rpc({"payload": "not a dict"}))["ok"], False)
+
+    def test_the_shim_confirms_a_checkpoint_only_on_the_hosts_exact_yes(self) -> None:
+        """confirm_memory_checkpoint is True only for a reply of exactly {"ok": true}; no socket, a classifier
+        session, an empty conversation, an error, a refusal or a malformed reply is no confirmation."""
+        from unittest import mock
+
+        env = {"HANSA_HOOK_RPC_SOCKET": "/nonexistent/hook.sock"}
+        sent: list = []
+
+        def answer(reply):
+            def roundtrip(path, request, **kw):
+                sent.append((path, request, kw))
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+            return roundtrip
+
+        with mock.patch.object(hook_shim, "_roundtrip", answer('{"ok":true,"origin":"hansa_memory_flush"}')):
+            self.assertTrue(hook_shim.confirm_memory_checkpoint("coord-1", env=env))
+        path, request, kw = sent[-1]
+        self.assertEqual(path, env["HANSA_HOOK_RPC_SOCKET"])
+        self.assertEqual((request["event"], request["payload"]), ("memory_checkpoint", {"conversationId": "coord-1"}))
+        self.assertLessEqual(kw["timeout_sec"], 5.0)
+        for reply in ('{"ok":false,"reason":"no principal turn is running"}', '{"ok":"true"}', '{"ok":1}', "[true]",
+                      "", "not json", '{"ok":true,"error":"x"}', '{"error":"unknown event: memory_checkpoint"}',
+                      OSError("refused"), TimeoutError("late")):
+            with self.subTest(reply=reply), mock.patch.object(hook_shim, "_roundtrip", answer(reply)):
+                self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env=env))
+        calls = len(sent)
+        with mock.patch.object(hook_shim, "_roundtrip", answer('{"ok":true}')):
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env={}))
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env={**env, "HANSA_CLASSIFIER_BYPASS": "1"}))
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("  ", env=env))
+        self.assertEqual(len(sent), calls)  # none of those asked the host at all
 
     # ------------------------------------------------------------------ fallback and cleanup
 
@@ -9936,6 +10143,66 @@ class MidTurnSteeringTest(DeskCase):
         self.assertEqual([e for e in events if e.get("type") == "steer_injected"], [])
         self.assertEqual(host.driver.transcript.principal_requests, [])
         self.assertEqual(promoted, ["first", "second"])  # turn_end resends them as the next prompt
+
+    def test_real_socket_stop_hook_checkpoints_only_once_the_host_confirmed(self) -> None:
+        """The project-memory Stop hook script, run as agy runs it, tells the host over its socket before it
+        continues a principal turn with a checkpoint: the host then judges the rest of the turn as the memory
+        flush. With no principal turn running the host refuses, and the hook asks for no checkpoint."""
+        import subprocess
+
+        from hansa.auto_approve.policy import MEMORY_FLUSH_ORIGIN
+        from hansa.project_memory import load_runtime_state, record_tool_use, set_turn_origin
+
+        skip_unless_unix_sockets(self)
+        host, _ = self._host(_OriginDriver())
+        mem_home = self.tmp / "agy-mem"
+        mem_home.mkdir()
+        (mem_home / "config.json").write_text(json.dumps({"excluded_paths": []}), encoding="utf-8")
+        sock = self.tmp / "cp.sock"
+        env = {**os.environ, "HANSA_HOOK_RPC_SOCKET": str(sock), "PROJECT_MEMORY_HOME": str(mem_home),
+               "PROJECT_MEMORY_MODE": "full"}
+        hook = Path(__file__).resolve().parent.parent / "hansa" / "project_memory" / "agy_hook.py"
+        payload = json.dumps({"cwd": str(self.desk.root), "conversationId": "coord-1"})
+
+        def seed() -> None:
+            for name in ("a.py", "b.py"):
+                record_tool_use("coord-1", "write_file", {"Path": name}, data_root=mem_home)
+            set_turn_origin("coord-1", "principal", data_root=mem_home)
+
+        def stop_hook() -> dict:
+            done = subprocess.run([sys.executable, str(hook), "stop"], input=payload, capture_output=True,
+                                  text=True, env=env, timeout=30, check=True)
+            return json.loads(done.stdout)
+
+        async def run() -> dict:
+            srv = hook_rpc.HookRPCServer(sock)
+            srv.register("memory_checkpoint", host._handle_memory_checkpoint_rpc)
+            await srv.start()
+            out: dict = {}
+            loop = asyncio.get_running_loop()
+
+            async def scenario():
+                out["stop"] = await loop.run_in_executor(None, stop_hook)
+                out["origin"] = host.driver.turn_origin
+                return {"text": "Memory saved", "usage": {}}
+
+            try:
+                seed()
+                out["idle_stop"] = await loop.run_in_executor(None, stop_hook)  # no turn is running
+                out["idle_state"] = load_runtime_state("coord-1", mem_home)
+                await self._turn(host, scenario)
+            finally:
+                await srv.close()
+            return out
+
+        out = asyncio.run(run())
+        self.assertEqual(out["idle_stop"], {})
+        self.assertFalse(out["idle_state"]["awaiting_checkpoint_reply"])
+        self.assertGreaterEqual(out["idle_state"]["score"], 5.0)  # kept for a later checkpoint
+        self.assertEqual(out["stop"]["decision"], "continue")
+        self.assertIn("[Memory Checkpoint |", out["stop"]["reason"])
+        self.assertEqual(out["origin"], MEMORY_FLUSH_ORIGIN)
+        self.assertEqual(host.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)
 
     # ------------------------------------------------------------------ t0221: drop notice after the session frame
 

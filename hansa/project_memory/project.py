@@ -23,6 +23,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "snapshot_retain": 10,
     # Hard UTF-8 byte budget for the whole SessionStart injection (wrapper + L1 + instructions).
     "max_session_start_bytes": 16384,
+    # Seconds that must pass after a checkpoint, a memory flush or a memory_save before the Stop hook asks for
+    # another checkpoint (each costs model calls over the whole context); the score keeps adding up meanwhile.
+    "min_checkpoint_interval_sec": 600.0,
     "excluded_paths": ["/tmp", "/private/tmp", "/var/folders"],
 }
 
@@ -39,6 +42,7 @@ _NUMERIC_BOUNDS: Dict[str, Tuple[type, float, float]] = {
     "compact_warn_ratio": (float, 0.1, 1.0),
     "snapshot_retain": (int, 1, 1000),
     "max_session_start_bytes": (int, 1, 262_144),
+    "min_checkpoint_interval_sec": (float, 0.0, 86_400.0),
 }
 
 ALLOWED_ROOTS_ENV = "HANSA_MEMORY_ALLOWED_ROOTS"

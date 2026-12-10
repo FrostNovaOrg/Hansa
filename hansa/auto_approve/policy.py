@@ -150,7 +150,8 @@ MEMORY_TOOLS = frozenset({MCP_MEMORY_SEARCH, MCP_MEMORY_SAVE})
 # every other origin is judged as untrusted (an automated [hansa] post, a recap, a keepalive, "system", ...).
 PRINCIPAL_ORIGIN = "principal"
 # The host's pre-compact / pre-clear project-memory flush: its prompt is the host's own, so the coordinator's
-# memory_save is trusted on it, and the project-memory tools are the only tools it may call.
+# memory_save is trusted on it, and the project-memory tools are the only tools it may call. A project-memory
+# checkpoint the Stop hook adds to a principal turn is judged under it too, from the hook's notice to the turn's end.
 MEMORY_FLUSH_ORIGIN = "hansa_memory_flush"
 # The turns on which the coordinator's memory_save is trusted. "system" is not one of them: it is no longer trusted
 # for anything.
@@ -3090,10 +3091,11 @@ def _matches_allowed_prefix(command: str, prefixes: list[str]) -> bool:
 
 
 def _memory_flush_verdict(tool_name: str, turn_origin: str) -> Tier0Verdict | None:
-    """A memory flush turn may call the project-memory tools and nothing else (a hard deny, never a challenge)."""
+    """A memory flush turn (or checkpoint) may call the project-memory tools and nothing else (a hard deny, never a
+    challenge)."""
     if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN or tool_name in MEMORY_TOOLS:
         return None
-    return Tier0Verdict("deny", "A project-memory flush turn may only call the project-memory tools "
+    return Tier0Verdict("deny", "A project-memory flush or checkpoint may only call the project-memory tools "
                                 "(memory_search, memory_save); do this in a principal turn.")
 
 

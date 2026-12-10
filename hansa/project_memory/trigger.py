@@ -11,7 +11,16 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .project import ProjectContext, coerce_number, get_data_root, load_config, prompt_cwd_for, readonly_mode
+from .project import (
+    DEFAULT_CONFIG,
+    ProjectContext,
+    coerce_number,
+    get_data_root,
+    load_config,
+    prompt_cwd_for,
+    readonly_mode,
+)
+from .store import ORIGIN_CHECKPOINT, ORIGIN_MEMORY_FLUSH, ORIGIN_PRINCIPAL, ORIGIN_UNKNOWN
 
 HIGH_SIGNAL_TOOLS = (
     "edit_file",
@@ -419,6 +428,26 @@ def set_turn_origin(
         return state
 
 
+# The ACP host's turn origin for its own memory-flush prompt (hansa.auto_approve.policy.MEMORY_FLUSH_ORIGIN): the
+# host records each prompt's origin here with set_turn_origin.
+MEMORY_FLUSH_TURN_ORIGIN = "hansa_memory_flush"
+
+
+def save_origin_for(conversation_id: str, *, data_root: Optional[Path] = None) -> str:
+    """The kind of turn a memory_save in conversation_id runs on, as far as the runtime state the host and the
+    Stop hook keep can tell (read only): the memory flush, a checkpoint the Stop hook asked for during a principal
+    turn, a principal turn, else store.ORIGIN_UNKNOWN (no conversation, no state, any other origin)."""
+    if not conversation_id or not _state_path(conversation_id, data_root).is_file():
+        return ORIGIN_UNKNOWN
+    state = load_runtime_state(conversation_id, data_root)
+    origin = str(state.get("turn_origin") or "").strip().lower()
+    if origin == MEMORY_FLUSH_TURN_ORIGIN:
+        return ORIGIN_MEMORY_FLUSH
+    if origin == "principal":
+        return ORIGIN_CHECKPOINT if state.get("awaiting_checkpoint_reply") is True else ORIGIN_PRINCIPAL
+    return ORIGIN_UNKNOWN
+
+
 def is_awaiting_checkpoint(
     conversation_id: str,
     *,
@@ -656,11 +685,26 @@ def _evaluate_stop_locked(
         save_runtime_state(state, data_root)
         return False, trigger_why, state
 
+    # each checkpoint costs model calls over the whole context: none sooner than min_checkpoint_interval_sec after
+    # the last checkpoint, flush or memory_save. The score is kept, so the first Stop after the interval asks.
+    # A last time in the future (a clock set back) does not hold checkpoints off.
+    min_gap = float(cfg.get("min_checkpoint_interval_sec", DEFAULT_CONFIG["min_checkpoint_interval_sec"]))
+    since = time.time() - float(state.get("last_checkpoint_ts") or 0.0)
+    if min_gap > 0 and 0 <= since < min_gap:
+        save_runtime_state(state, data_root)
+        return False, f"min_interval:{since:.0f}<{min_gap:.0f}", state
+
     snapshot_for_prompt = {
         "touched_files": list(state.get("touched_files", [])),
         "score": score,
         "turns": turns,
         "trigger_why": trigger_why,
+        # what the checkpoint resets, so abandon_checkpoint can put it back when the checkpoint does not run
+        "read_score": float(state.get("read_score", 0.0)),
+        "has_write_signal": bool(state.get("has_write_signal")),
+        "tool_calls": int(state.get("tool_calls_since_checkpoint", 0)),
+        "had_command_error": bool(state.get("had_command_error")),
+        "last_checkpoint_ts": float(state.get("last_checkpoint_ts") or 0.0),
     }
 
     state["score"] = 0.0
@@ -676,3 +720,30 @@ def _evaluate_stop_locked(
     save_runtime_state(state, data_root)
 
     return True, trigger_why, snapshot_for_prompt
+
+
+def abandon_checkpoint(
+    conversation_id: str,
+    snapshot: Dict[str, Any],
+    *,
+    data_root: Optional[Path] = None,
+) -> None:
+    """A checkpoint evaluate_stop asked for does not run (the host did not confirm it): drop the awaiting flag and
+    put back what evaluate_stop reset (from its returned snapshot), so a later Stop or flush still sees the score."""
+    if not conversation_id or readonly_mode():
+        return
+    with _runtime_lock(conversation_id, data_root):
+        state = load_runtime_state(conversation_id, data_root)
+        state["awaiting_checkpoint_reply"] = False
+        state["score"] = float(state.get("score", 0.0)) + float(snapshot.get("score") or 0.0)
+        state["read_score"] = float(state.get("read_score", 0.0)) + float(snapshot.get("read_score") or 0.0)
+        state["has_write_signal"] = bool(state.get("has_write_signal")) or bool(snapshot.get("has_write_signal"))
+        state["had_command_error"] = bool(state.get("had_command_error")) or bool(snapshot.get("had_command_error"))
+        state["turns_since_checkpoint"] = int(state.get("turns_since_checkpoint", 0)) + int(snapshot.get("turns") or 0)
+        state["tool_calls_since_checkpoint"] = (int(state.get("tool_calls_since_checkpoint", 0))
+                                                + int(snapshot.get("tool_calls") or 0))
+        files = [f for f in snapshot.get("touched_files") or [] if isinstance(f, str)]
+        state["touched_files"] = list(dict.fromkeys(files + list(state.get("touched_files", []))))[-20:]
+        state["checkpoints_count"] = max(0, int(state.get("checkpoints_count", 0)) - 1)
+        state["last_checkpoint_ts"] = float(snapshot.get("last_checkpoint_ts") or 0.0)
+        save_runtime_state(state, data_root)
