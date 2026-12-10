@@ -1907,12 +1907,14 @@ _COMMAND_WRAPPERS = frozenset({"sudo", "doas", "nice", "nohup", "timeout", "gtim
 class _WrapperOptions(NamedTuple):
     """A wrapper's own options as getopt reads them, up to the first word that is not one: short option letters
     that take no value, short letters that take one (the rest of the word, else the next word), short letters whose
-    value can only be attached (`-hHOST`, xargs' `-i{}`), long options without and with a value (`--name VALUE` or
-    `--name=VALUE`), and how many words the wrapper takes before the program (timeout's duration, chroot's folder,
-    flock's lock file)."""
+    value can only be attached (xargs' `-i{}`), short letters that may or may not take the next word (sudo's `-h`,
+    help alone and a host before other words: read with certainty only with the value attached, `-hHOST`), long
+    options without and with a value (`--name VALUE` or `--name=VALUE`), and how many words the wrapper takes before
+    the program (timeout's duration, chroot's folder, flock's lock file)."""
     flags: str = ""
     valued: str = ""
     attached: str = ""
+    uncertain: str = ""
     long_flags: frozenset[str] = frozenset()
     long_valued: frozenset[str] = frozenset()
     operands: int = 0
@@ -1927,10 +1929,11 @@ _ENV_OPTIONS = _WrapperOptions(
     long_flags=_HELP | {"--ignore-environment", "--null", "--debug", "--list-signal-handling", "--block-signal",
                         "--default-signal", "--ignore-signal"},
     long_valued=frozenset({"--unset", "--chdir", "--split-string", "--argv0"}))
-# `--host` is left out of sudo's: whether it takes the next word is not certain, so it reads every word
+# `--host` is left out of sudo's, and `-h` is uncertain there: whether it takes the next word is not certain (its
+# manual gives both `-h` alone for help and `-h host`), so a wrapper written so reads every word
 _WRAPPER_OPTIONS: dict[str, _WrapperOptions] = {
     "sudo": _WrapperOptions(
-        flags="AbBEeHiKklnNPSsVv", valued="aCcDgpRrTtUu", attached="h",
+        flags="AbBEeHiKklnNPSsVv", valued="aCcDgpRrTtUu", uncertain="h",
         long_flags=_HELP | {"--askpass", "--background", "--bell", "--preserve-env", "--edit", "--set-home",
                             "--login", "--remove-timestamp", "--reset-timestamp", "--list", "--non-interactive",
                             "--preserve-groups", "--stdin", "--shell", "--validate", "--no-update"},
@@ -1963,7 +1966,7 @@ _WRAPPER_OPTIONS: dict[str, _WrapperOptions] = {
     "env": _ENV_OPTIONS,
     "genv": _ENV_OPTIONS,
 }
-# Wrappers that take NAME=value assignments between their options and the program
+# Wrappers that take NAME=value assignments between their options and the program (`_wrapper_assigns`)
 _ASSIGNING_WRAPPERS = frozenset({"sudo", "env", "genv"})
 _FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 # npm's run command and its aliases: `npm run env` runs npm's own env script, which prints the environment
@@ -2125,11 +2128,21 @@ def _shell_script(args: list[str]) -> str | None:
     return args[j] if runs and j < len(args) else None
 
 
+def _wrapper_assigns(prog: str, word: str) -> bool:
+    """Whether a wrapper that takes assignments (`_ASSIGNING_WRAPPERS`) reads this word as NAME=value rather than as
+    its program: env takes every word holding `=` (`env 1=x prog`, `env 'A B=1' prog`), sudo every one that does not
+    start with `/`."""
+    if prog == "sudo":
+        return "=" in word and not word.startswith("/")
+    return "=" in word
+
+
 def _wrapper_program_at(prog: str, args: list[str]) -> tuple[int | None, list[str]]:
     """(the index in `args` of the program a wrapper (`_COMMAND_WRAPPERS`) runs, -1 when it runs none, None when its
     options cannot be read with certainty (`_WRAPPER_OPTIONS`); the command text it runs as a script: flock's
     `-c TEXT` after its lock file). Options end at `--` or at the first word that is not one, as getopt reads a
-    wrapper's options; nice also takes its old `-N` form, and sudo and env NAME=value assignments after them."""
+    wrapper's options; nice also takes its old `-N` form, and sudo and env NAME=value assignments
+    (`_wrapper_assigns`): sudo among its options as well, as its own parser reads them."""
     spec = _WRAPPER_OPTIONS.get(prog)
     if spec is None:
         return None, []
@@ -2159,16 +2172,20 @@ def _wrapper_program_at(prog: str, args: list[str]) -> tuple[int | None, list[st
                     break
                 if ch in spec.attached:
                     break  # its value, if any, is the rest of this word
+                if ch in spec.uncertain:
+                    if pos == len(w) - 2:
+                        return None, []  # whether the next word is its value is not certain
+                    break
                 if ch not in spec.flags:
                     return None, []
             i += step
             continue
-        if prog in ("env", "genv") and w == "-":
+        if prog in ("env", "genv") and w == "-" or prog == "sudo" and _wrapper_assigns(prog, w):
             i += 1
             continue
         break
     if prog in _ASSIGNING_WRAPPERS:
-        while i < len(args) and _ASSIGNMENT_RE.fullmatch(args[i]):
+        while i < len(args) and _wrapper_assigns(prog, args[i]):
             i += 1
     i += spec.operands
     if prog == "flock" and i < len(args) and args[i] in ("-c", "--command"):
@@ -2176,20 +2193,18 @@ def _wrapper_program_at(prog: str, args: list[str]) -> tuple[int | None, list[st
     return (i if i < len(args) else -1), []
 
 
-def _run_positions(words: list[str], k: int) -> tuple[list[int], list[str]]:
-    """(the indexes of the words of one command that run as programs, starting from its command word `k`; the
-    command texts its wrappers run as scripts). Behind a wrapper, the program it runs (`_wrapper_program_at`), and
-    so on through wrappers in a row; every word after a wrapper whose options cannot be read with certainty, after
-    find's first -exec (-execdir, -ok, -okdir), and after the shell's `time`."""
+def _run_positions(words: list[str], k: int) -> list[int]:
+    """The indexes of the words of one command that run as programs, starting from its command word `k`. Behind a
+    wrapper, the program it runs (`_wrapper_program_at`), and so on through wrappers in a row; every word after a
+    wrapper whose options cannot be read with certainty, after find's first -exec (-execdir, -ok, -okdir), and after
+    the shell's `time`."""
     positions: list[int] = []
-    scripts: list[str] = []
     p = k
     while 0 <= p < len(words):
         positions.append(p)
         prog, args = os.path.basename(words[p]).lower(), words[p + 1:]
         if prog in _COMMAND_WRAPPERS:
-            at, texts = _wrapper_program_at(prog, args)
-            scripts.extend(texts)
+            at, _ = _wrapper_program_at(prog, args)
             if at is None:
                 positions.extend(range(p + 1, len(words)))
                 break
@@ -2200,7 +2215,16 @@ def _run_positions(words: list[str], k: int) -> tuple[list[int], list[str]]:
             if runs is not None:
                 positions.extend(range(runs + 1, len(words)))
         break
-    return positions, scripts
+    return positions
+
+
+def _flock_texts(args: list[str]) -> list[str]:
+    """The command text flock runs with these arguments as a script (`flock FILE -c TEXT`). Where its options cannot
+    be read with certainty, the word after every `-c` or `--command` (fail closed)."""
+    at, texts = _wrapper_program_at("flock", args)
+    if at is not None:
+        return texts
+    return [args[j + 1] for j in range(len(args) - 1) if args[j] in ("-c", "--command")]
 
 
 def _trap_action(args: list[str]) -> str | None:
@@ -2226,8 +2250,8 @@ def _segment_prints(
     words: list[str], *, loose: bool = False, here_strings: Iterable[str] = (),
 ) -> tuple[bool, list[str]]:
     """(whether one command's words print the environment, the command texts it runs as scripts: a shell's `-c`
-    script, the command's here-strings when a shell program reads them (`bash <<< TEXT`), eval's words, trap's
-    action, `env -S` text and flock's `-c` text).
+    script, the command's here-strings when a shell program, `.` or `source` reads them (`bash <<< TEXT`,
+    `. /dev/stdin <<< TEXT`), eval's words, trap's action, `env -S` text and flock's `-c` text).
 
     printenv, and ps with its environment option, count at any word (with each `=` also read as a word break for
     printenv, as for a push). env, a shell program and `npm run env` count only where a command runs: the command
@@ -2258,11 +2282,9 @@ def _segment_prints(
             action = _trap_action(words[k + 1:])
             if action is not None:
                 scripts.append(action)
-        if timed:
-            positions = range(k, len(words))
-        else:
-            positions, texts = _run_positions(words, k)
-            scripts.extend(texts)
+        elif name in (".", "source"):
+            scripts.extend(here_strings)  # the file it reads may be the here-string (`. /dev/stdin <<< TEXT`)
+        positions = range(k, len(words)) if timed else _run_positions(words, k)
     for i in positions:
         prog, args = os.path.basename(words[i]).lower(), words[i + 1:]
         if prog in _ENV_PROGRAMS:
@@ -2275,6 +2297,8 @@ def _segment_prints(
             if script is not None:
                 scripts.append(script)
             scripts.extend(here_strings)  # a shell reads a here-string fed to it as a script
+        elif prog == "flock":
+            scripts.extend(_flock_texts(args))
         elif prog == "npm" and _npm_runs_env(args):
             return True, []
     return False, scripts
@@ -3039,10 +3063,14 @@ def _command_substitution_end(command: str, i: int) -> int:
     return -1
 
 
+_DESCRIPTOR_RE = re.compile(r"\d+|\{[A-Za-z_][A-Za-z0-9_]*\}")  # `2>x`; `{fd}>x` opens a descriptor named fd
+
+
 def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> list[tuple[str, bool]] | None:
     """(word, is_operator) tokens of a shell command, quote-aware: a run of UNQUOTED, unescaped `();<>|&` is one
     operator token and an unquoted line break is a `;`; the same characters quoted or escaped are part of a word
-    (so `grep '>' app.txt` has no redirection). A descriptor number right before a redirection (`2>`) is dropped.
+    (so `grep '>' app.txt` has no redirection). A descriptor number or a named descriptor right before a
+    redirection (`2>`, `{fd}>`) is dropped.
     Single quotes keep everything; in double quotes a backslash escapes `\\ " $` and a backtick. A command
     substitution `$(...)`, unquoted or in double quotes, stays part of its word as written, and its body is added
     to `subs` with the index of that word. None when a quote or a `$(` is left open (the caller then reads the
@@ -3121,8 +3149,8 @@ def _shell_tokens(command: str, subs: list[tuple[int, str]] | None = None) -> li
             j = i
             while j < n and command[j] in "();<>|&":
                 j += 1
-            if has_word and "".join(word).isdigit() and command[i] in "<>":
-                word, has_word = [], False  # `2>file`: the descriptor, not a word
+            if has_word and _DESCRIPTOR_RE.fullmatch("".join(word)) and command[i] in "<>":
+                word, has_word = [], False  # `2>file`, `{fd}>file`: the descriptor, not a word
             end_word()
             out.append((command[i:j], True))
             i = j

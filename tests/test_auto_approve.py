@@ -6561,6 +6561,39 @@ class EnvironmentPrintFloorTest(_ApprovalPolicyCase):
             "flock notes/lock env", "flock -n notes/lock -c env", "caffeinate -i env", "busybox env",
         )
 
+    def test_env_takes_every_word_holding_an_equals_sign_as_an_assignment(self) -> None:
+        self.assert_floor_refuses("env 1=x env", "env 'A B=1' env", "genv 1=x env", "genv 'A B=1' env",
+                                  "env -i 1=x env")
+        self.assert_judged_as_before(("env 1=x make env",))
+
+    def test_sudo_takes_assignments_among_its_options(self) -> None:
+        self.assert_floor_refuses("/usr/bin/sudo A=1 -s env", "sudo A=1 -u x env")
+        self.assert_judged_as_before(("sudo A=1 -u x make env",))
+
+    def test_sudo_h_with_a_separate_word_reads_every_word(self) -> None:
+        """sudo's `-h` alone is help, and `-h host` names a host: which one is not certain, so every later word may
+        be the program; with the host attached it is read with certainty."""
+        self.assert_floor_refuses("/usr/bin/sudo -h host env", "sudo -h env")
+        self.assert_judged_as_before(("sudo -hhost make env",))
+
+    def test_a_named_descriptor_before_a_redirection_is_not_the_command_word(self) -> None:
+        self.assert_floor_refuses("{fd}>x env", "true; {fd}>>notes/x env", "{fd}<notes/x env")
+        self.assert_judged_as_before(("{fd}>notes/x make env",))
+
+    def test_a_here_string_read_by_dot_or_source_is_read_as_a_script(self) -> None:
+        self.assert_floor_refuses(". /dev/stdin <<< env", "source /dev/stdin <<< env", "source /dev/stdin <<< 'export -p'")
+        self.assert_judged_as_before(("source notes/x.sh", "grep -c x <<< env"))
+
+    def test_flocks_command_text_is_read_where_flock_runs(self) -> None:
+        self.assert_floor_refuses("time flock notes/lock -c 'true;env'", "time -p flock notes/lock -c 'true; env'",
+                                  "flock notes/lock --command 'true; env'", "flock --bogus notes/lock -c 'true;env'")
+        self.assert_judged_as_before(("time flock notes/lock -c 'make env'",))
+
+    def test_env_as_an_argument_behind_a_wrapper_still_goes_to_review(self) -> None:
+        for command in ("xargs grep env", "timeout 60 pytest -k env"):
+            with self.subTest(command=command):
+                self.assertEqual(self.cmd(command).decision, "review")
+
 
 class UntrustedReleaseQuotedWordsTest(_ApprovalPolicyCase):
     """On a [hansa] turn a `hansa release` inside a chained or wrapped command is refused as the shell reads it:
