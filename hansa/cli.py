@@ -3011,10 +3011,11 @@ def _antigravity_preflight(desk: Desk, rest: list[str]) -> dict:
         )
     # the principal's policy file, read by the host's own checked loader: a file the host would refuse ends the
     # start here, before the desk is prepared or the start recorded, so hansa up has no refused start to replay
-    from .acp_host.runtime import checked_coordinator_policy
-    checked_coordinator_policy(desk)
-    # and so does a .agents/hooks.json the host could not merge its hook groups into
-    coord_antigravity.read_hooks_file(desk)
+    from .acp_host.runtime import check_start_hooks, checked_coordinator_policy
+    policy = checked_coordinator_policy(desk)
+    # and so do a .agents/hooks.json the host could not merge its hook groups into and a policy hook that does not
+    # deny a sample call (check_start_hooks): refused here, before anything is recorded or a frontend opens
+    check_start_hooks(desk, policy)
     return opts
 
 

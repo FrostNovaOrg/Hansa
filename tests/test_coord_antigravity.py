@@ -338,8 +338,15 @@ class CoordAntigravityTest(DeskCase):
                 self.assertEqual(list(json.loads(path.read_text(encoding="utf-8"))),
                                  ["hansa-auto-approve", "hansa-project-memory"])
         rules = self.desk.root / ".agents" / "rules"
-        for text, name in (('{"mine": {"Stop": []}, "mine": {"PreToolUse": []}}', '"mine"'),
-                           ('{"mine": {"Stop": [], "Stop": []}}', '"Stop"')):
+        entry = '{"type": "command", "command": "a", "command": "b"}'
+        for text, name, where in (
+                ('{"mine": {"Stop": []}, "mine": {"PreToolUse": []}}', '"mine"', 'the group "mine" is given'),
+                ('{"mine": {"Stop": [], "Stop": []}}', '"Stop"', 'the event "Stop" is given more than once in the '
+                                                                'group "mine"'),
+                ('{"mine": {"Stop": [%s]}}' % entry, '"command"', 'the name "command" is given more than once '
+                                                                  'inside a hook entry of the group "mine"'),
+                ('{"mine": {"PreToolUse": [{"matcher": "*", "hooks": [%s]}]}}' % entry, '"command"',
+                 'inside a hook entry of the group "mine"')):
             with self.subTest(text=text):
                 path.write_text(text, encoding="utf-8")
                 before = {p.name: p.stat().st_mtime_ns for p in rules.iterdir()}
@@ -347,10 +354,25 @@ class CoordAntigravityTest(DeskCase):
                     coord_antigravity.prepare_antigravity_desk(self.desk)
                 message = str(caught.exception.code)
                 self.assertIn(name, message)
-                self.assertIn("more than once", message)
+                self.assertIn(where, message)
+                self.assertIn("a rewrite would keep only the last", message)
+                self.assertNotIn("repeated group or event", message)
                 self.assertIn(str(path), message)
                 self.assertEqual(path.read_text(encoding="utf-8"), text)
                 self.assertEqual({p.name: p.stat().st_mtime_ns for p in rules.iterdir()}, before)
+
+    def test_a_hooks_file_that_cannot_be_read_is_refused_and_says_so(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file whatever its mode")
+        path = self._hooks_path()
+        path.parent.mkdir(parents=True)
+        path.write_text('{"mine": {"Stop": []}}', encoding="utf-8")
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        with self.assertRaises(coord_antigravity.HooksFileError) as caught:
+            coord_antigravity.prepare_antigravity_desk(self.desk)
+        self.assertIn("cannot be read (permission denied)", str(caught.exception.code))
+        self.assertFalse((self.desk.root / ".agents" / "rules").exists())
 
     def test_a_broken_hooks_file_is_refused_before_the_start_record_and_before_a_frontend_opens(self) -> None:
         import contextlib
@@ -564,6 +586,178 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(groups(), ["my-audit"])
         self.assertEqual(host._hooks_user, "")
         self.assertEqual(host.close_errors, [])
+
+    def test_a_policy_hook_that_does_not_deny_is_refused_before_the_start_record_and_before_a_frontend_opens(
+            self) -> None:
+        import contextlib
+        import io
+        from types import SimpleNamespace
+
+        from hansa import acp_host, cli, plugin, up
+        from hansa.acp_host import tui
+
+        self._antigravity_coordinator_for_doctor()
+        launcher = self.tmp / "silent launcher"
+        launcher.write_text("#!/bin/sh\ncat >/dev/null\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        silent = mock.patch.object(coord_antigravity, "hook_launcher", return_value=str(launcher))
+        for words in (["--plain"], ["-p", "hello"]):
+            with self.subTest(words=words):
+                with silent, mock.patch.object(acp_host, "acp_available", return_value=True), \
+                        mock.patch.object(cli, "coordinator_desk", wraps=cli.coordinator_desk) as prepared, \
+                        mock.patch.object(plugin, "record", wraps=plugin.record) as recorded, \
+                        mock.patch.object(up, "record_coordinator", wraps=up.record_coordinator) as rec_up, \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(coord_antigravity.HookCheckError) as caught:
+                    cli.cmd_coordinator(SimpleNamespace(desk=str(self.desk.root), rest=list(words)))
+                self.assertIn(str(launcher), str(caught.exception.code))
+                self.assertIn("printed nothing", str(caught.exception.code))
+                for step in (prepared, recorded, rec_up):
+                    step.assert_not_called()
+                self.assertEqual(up.read_coordinator(self.desk), {})
+        with silent, mock.patch.object(tui, "run_plain_cli") as plain, \
+                mock.patch.object(tui, "pi_tui_available") as pi_probe, \
+                mock.patch.object(tui, "AntigravityCoordinatorHost") as host, \
+                self.assertRaises(coord_antigravity.HookCheckError) as launched:
+            tui.launch_tui(self.desk, plain=True)
+        self.assertIn(str(launcher), str(launched.exception.code))
+        for frontend in (plain, pi_probe, host):
+            frontend.assert_not_called()
+        self.assertFalse((self.desk.root / ".agents").exists())
+
+    def _env_the_host_checks_the_hook_in(self):
+        """Start a host whose hook launcher records the environment it is run in and denies; the host's own
+        environment and the recorded one."""
+        import asyncio
+
+        from hansa.acp_host import runtime
+
+        seen = self.tmp / "hook-env.json"
+        launcher = self.tmp / "recording launcher"
+        launcher.write_text(
+            "#!/bin/sh\ncat >/dev/null\n"
+            f"{sys.executable} -c 'import json, os; print(json.dumps(dict(os.environ)))' > '{seen}'\n"
+            "echo '{\"decision\": \"deny\", \"reason\": \"r\"}'\n", encoding="utf-8")
+        launcher.chmod(0o755)
+
+        class Stop(Exception):
+            pass
+
+        class StopServer:
+            def __init__(self, *_a, **_k) -> None:
+                raise Stop()
+
+        in_desk = mock.patch.object(runtime.AntigravityCoordinatorHost, "_safe_unix_socket_path",
+                                    staticmethod(lambda state_dir, filename: state_dir / filename))
+        with in_desk, mock.patch.dict(os.environ, {"HANSA_CLASSIFIER_BYPASS": "1"}):
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk, enable_notify_follower=False, enable_keepalive=False, write_status_file=False,
+                agy_command_override=[sys.executable, "-c", "pass"])
+            with mock.patch.object(coord_antigravity, "hook_launcher", return_value=str(launcher)), \
+                    mock.patch.object(runtime, "HookRPCServer", StopServer), self.assertRaises(Stop):
+                asyncio.run(host.start())
+        return host.env, json.loads(seen.read_text(encoding="utf-8"))
+
+    def test_the_host_checks_its_hook_in_the_agents_environment(self) -> None:
+        host_env, checked = self._env_the_host_checks_the_hook_in()
+        self.assertEqual(checked.get("HANSA_DESK"), str(self.desk.root))
+        self.assertEqual(checked.get("HANSA_ROLE"), "coordinator")
+        self.assertEqual(checked.get("HOME"), host_env["HOME"])
+        self.assertTrue(checked["PATH"].startswith(str(REPO_ROOT / "bin") + os.pathsep), checked["PATH"])
+
+    def test_the_hook_check_takes_the_socket_out_of_the_agents_environment(self) -> None:
+        host_env, checked = self._env_the_host_checks_the_hook_in()
+        self.assertTrue(host_env.get("HANSA_HOOK_RPC_SOCKET"))  # the agents get it ...
+        self.assertNotIn("HANSA_HOOK_RPC_SOCKET", checked)  # ... the check runs the hook without it
+
+    def test_the_hook_check_takes_the_reviewers_bypass_out_of_the_agents_environment(self) -> None:
+        host_env, checked = self._env_the_host_checks_the_hook_in()
+        self.assertEqual(host_env.get("HANSA_CLASSIFIER_BYPASS"), "1")
+        self.assertNotIn("HANSA_CLASSIFIER_BYPASS", checked)
+
+    def test_hooks_json_loses_group_and_other_write_and_the_start_says_so(self) -> None:
+        path = self._hooks_path()
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"my-audit": self._principal_group()}), encoding="utf-8")
+        path.chmod(0o666)
+        notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)  # the rest of the mode kept
+        said = [n for n in notices if "mode 0666" in n]
+        self.assertEqual(len(said), 1, notices)
+        self.assertIn(str(path), said[0])
+        self.assertIn("0644", said[0])
+        # the file already holds these groups (nothing to rewrite): the mode is still put right, and said
+        path.chmod(0o620)
+        notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(any("mode 0620" in n for n in notices), notices)
+        # a mode without group or other write: kept as it is, and nothing said about it
+        path.chmod(0o640)
+        notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(any("mode" in n for n in notices), notices)
+        # a new file is never written group or other writable, whatever the umask
+        path.unlink()
+        old = os.umask(0o002)
+        try:
+            notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        finally:
+            os.umask(old)
+        self.assertEqual(path.stat().st_mode & 0o022, 0)
+        self.assertEqual(notices, [])
+
+    def test_a_start_names_the_hook_groups_it_keeps_that_are_not_hansas(self) -> None:
+        import asyncio
+        import contextlib
+        import io
+
+        from hansa.acp_host import runtime
+
+        path = self._hooks_path()
+        notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        self.assertEqual(notices, [])  # only hansa's groups: nothing to say
+        groups = json.loads(path.read_text(encoding="utf-8"))
+        groups.update({"my-audit": self._principal_group(), "ünïcode": {"Stop": []}})
+        path.write_text(json.dumps(groups), encoding="utf-8")
+        path.chmod(0o644)
+        notices = coord_antigravity.prepare_antigravity_desk(self.desk)["notices"]
+        self.assertEqual(len(notices), 1, notices)
+        self.assertIn('"my-audit", "ünïcode"', notices[0])
+        self.assertIn("run beside hansa's hooks", notices[0])
+        self.assertNotIn("hansa-auto-approve", notices[0])
+
+        # the host shows it in its frontend (a system_log event) at the start, and -p prints it on stderr
+        events: list = []
+
+        async def on_event(ev):
+            events.append(ev)
+
+        class StopServer:
+            def __init__(self, *_a, **_k) -> None:
+                raise OSError("stop here")
+
+        in_desk = mock.patch.object(runtime.AntigravityCoordinatorHost, "_safe_unix_socket_path",
+                                    staticmethod(lambda state_dir, filename: state_dir / filename))
+        with in_desk:
+            host = runtime.AntigravityCoordinatorHost(
+                self.desk, enable_notify_follower=False, enable_keepalive=False, write_status_file=False,
+                agy_command_override=[sys.executable, "-c", "pass"], on_event=on_event)
+        with mock.patch.object(runtime, "HookRPCServer", StopServer), self.assertRaises(OSError):
+            asyncio.run(host.start())
+        logs = [ev["text"] for ev in events if ev.get("type") == "system_log"]
+        self.assertEqual([t for t in logs if "not hansa's" in t], [notices[0]])
+
+        async def started(h):
+            h.start_notices = list(notices)
+
+        err = io.StringIO()
+        with in_desk, mock.patch.object(runtime.AntigravityCoordinatorHost, "start", started), \
+                mock.patch.object(runtime.AntigravityCoordinatorHost, "send_prompt",
+                                  mock.AsyncMock(return_value={"text": "ok"})), \
+                mock.patch.object(runtime.AntigravityCoordinatorHost, "close", mock.AsyncMock()), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(asyncio.run(runtime.run_one_off(self.desk, "hi")), 0)
+        self.assertEqual(err.getvalue().count("not hansa's"), 1)
 
     def test_hansas_hook_groups_stay_when_an_agy_did_not_close(self) -> None:
         import asyncio

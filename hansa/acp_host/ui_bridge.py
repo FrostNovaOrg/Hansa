@@ -489,6 +489,7 @@ async def _run_pi_tui_async(
     from .runtime import _classify_turn_error
     from .tui import (
         _handle_slash_command,
+        refusal_text,
         _turns_held,
         after_turns_released,
         approval_detail,
@@ -1078,21 +1079,29 @@ async def _run_pi_tui_async(
 
     async def start_host() -> None:
         nonlocal host, start_error
-        h = AntigravityCoordinatorHost(
-            desk,
-            provider_name=provider_name,
-            model_override=model,
-            effort_override=effort,
-            clear_daily=clear_daily,
-            on_event=on_host_event,
-            resume_session_id=resume_session_id,
-            continue_last=continue_last,
-        )
-        host = h
         try:
+            h = AntigravityCoordinatorHost(
+                desk,
+                provider_name=provider_name,
+                model_override=model,
+                effort_override=effort,
+                clear_daily=clear_daily,
+                on_event=on_host_event,
+                resume_session_id=resume_session_id,
+                continue_last=continue_last,
+            )
+            host = h
             snap = await h.start()
         except asyncio.CancelledError:
             raise
+        except SystemExit as exc:
+            # a refused start (policy file, hooks.json, the hook check): its own message, once, on the frontend and
+            # on the terminal after it closes, with no traceback; the launch exits 1
+            refusal = refusal_text(exc)
+            start_error = refusal.removeprefix("hansa: ")
+            await bridge.send({"type": "system_log", "level": "error", "text": refusal})
+            request_quit()
+            return
         except Exception as exc:  # noqa: BLE001
             # A05: a host that cannot start ends the launch (non-zero) and closes the frontend: no live empty pane
             start_error = f"无法启动 Antigravity ACP 协调席：{exc}"

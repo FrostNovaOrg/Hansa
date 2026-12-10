@@ -53,6 +53,8 @@ from ..coord_antigravity import (
     map_effort,
     one_off_refusal,
     policy_path,
+    check_policy_hook,
+    policy_hook_command,
     prepare_antigravity_desk,
     read_hooks_file,
     release_antigravity_desk,
@@ -469,6 +471,19 @@ def checked_coordinator_policy(desk: Desk) -> dict[str, Any]:
     raise SystemExit("\n".join(lines))
 
 
+def check_start_hooks(desk: Desk, policy: dict[str, Any] | None = None, provider_name: str = "") -> None:
+    """The hook checks of a start, made where the policy file's is, before anything is recorded or a frontend opens:
+    a .agents/hooks.json hansa could not merge its groups into (HooksFileError), and a policy hook that does not
+    deny a sample call with no socket, run in the environment the host's agents get (HookCheckError). The host's
+    own start makes both again (prepare_antigravity_desk), for a start that comes no other way."""
+    read_hooks_file(desk)
+    pol = policy if isinstance(policy, dict) else checked_coordinator_policy(desk)
+    s = desk.settings()
+    provider = provider_entry(s, provider_name or s["coordinator"]["provider"])
+    env = coordinator_antigravity_env(desk, provider, policy=pol)
+    check_policy_hook(policy_hook_command(), cwd=desk.root, env=env)
+
+
 def desk_coordinator_spec(s: dict[str, Any]) -> tuple[str, str, str] | None:
     """(provider, model, thought_level) the desk's settings choose for the coordinator, normalized as the host's own
     start normalizes them (coordinator.* falling back to the provider's; 'max' -> 'xhigh'; a legacy '<model>-high'
@@ -637,6 +652,7 @@ class AntigravityCoordinatorHost:
         # A12: this session's usage counters showed running totals (sticky until the session changes)
         self._usage_is_cumulative = False
         self.close_errors: list[str] = []  # RT-10: steps of the last close() that failed
+        self.start_notices: list[str] = []  # lines the last start() had for the terminal (prepare_antigravity_desk)
         # Mid-turn steering: principal texts waiting for the running principal turn's next PreInvocation hook. Only
         # queue_midturn_steer (in-process, the principal's own frontend) adds to it; the hook socket only drains it.
         self._pending_steers: deque[PendingSteer] = deque(maxlen=MAX_PENDING_STEERS)
@@ -1668,8 +1684,12 @@ class AntigravityCoordinatorHost:
         )
         self._hooks_user = str(prep.get("hooks_user") or "")
         self.card_append_prompt = str(prep.get("card_append_prompt") or "")
+        # for the terminal: a hooks.json mode hansa changed, the hook groups kept that are not hansa's
+        self.start_notices = [str(n) for n in prep.get("notices") or []]
 
         try:
+            for notice in self.start_notices:
+                await self._emit({"type": "system_log", "level": "warn", "text": notice})
             # 1. Start Hook + Helper RPC server. Its path is in every agent's environment (and so its shells'):
             #    it answers policy decisions, and helper_call only with the per-launch token helper_mcp.py
             #    alone holds. Principal-only controls (approve a challenge, status, challenges) are never served
@@ -3534,6 +3554,8 @@ async def run_one_off(
         settings_sync_interval_sec=None,  # one prompt and out: nothing to follow live
     )
     await host.start()
+    for notice in getattr(host, "start_notices", None) or []:  # no frontend shows the host's events here
+        print(notice, file=sys.stderr, flush=True)
     try:
         res = await host.send_prompt(prompt_text, origin="principal")
         sys.stdout.write(str(res.get("text") or "") + "\n")
