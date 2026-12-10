@@ -28,14 +28,41 @@ SUITES = ("tests.test_hansa", "tests.test_push_services", "tests.test_docs", "te
           "contrib.antigravity.tests", "contrib.projectmap.tests")
 
 
-def load_tests(names):
+def print_annotations(names):
+    names = list(dict.fromkeys(names))  # multiple subtests or worker crashes can name the same entry
+    for name in names[:9]:
+        escaped = name.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=Failed test::{escaped}", flush=True)
+    if len(names) > 9:
+        print(f"::error title=Failed tests::and {len(names) - 9} more", flush=True)
+
+
+def load_tests(names, *, report_load_error=False):
     # TestProgram also understands file paths and unittest's discovery spelling. A loader of its own:
     # -k sets its pattern on the loader, and unittest's shared one would keep it for later loads.
     class Collect:
         def run(self, suite):
             return suite
 
-    suite = unittest.TestProgram(module=None, argv=["unittest"] + names, testLoader=unittest.TestLoader(),
+    class AnnotationLoader(unittest.TestLoader):
+        def loadTestsFromName(self, name, module=None):
+            previous_errors = len(self.errors)
+            try:
+                suite = super().loadTestsFromName(name, module)
+            except Exception:
+                # Import errors usually become failed tests, but a syntax error can abort collection.
+                if report_load_error:
+                    print_annotations([name])
+                raise
+            if len(self.errors) > previous_errors:
+                for test in suite:
+                    if isinstance(test, unittest.loader._FailedTest):
+                        # unittest may keep only the last component of a dotted module name.
+                        test.annotation_name = name
+            return suite
+
+    loader = AnnotationLoader() if os.environ.get("GITHUB_ACTIONS") == "true" else unittest.TestLoader()
+    suite = unittest.TestProgram(module=None, argv=["unittest"] + names, testLoader=loader,
                                  testRunner=Collect(), exit=False).test
 
     def flatten(suite):
@@ -47,8 +74,19 @@ def load_tests(names):
     return list(flatten(suite))
 
 
-def describe(test):
-    return [str(test), test.shortDescription()]
+def annotation_name(test):
+    if isinstance(test, unittest.loader._FailedTest):
+        return getattr(test, "annotation_name", test._testMethodName)
+    if isinstance(test, unittest.suite._ErrorHolder):
+        # Fixture errors have IDs such as "tearDownModule (package.module)".
+        return test.id().partition(" (")[2].removesuffix(")")
+    if isinstance(test, unittest.case._SubTest):
+        test = test.test_case
+    return test.id()
+
+
+def describe(test, annotate=False):
+    return [str(test), test.shortDescription(), annotation_name(test) if annotate else None]
 
 
 def source_length(test):
@@ -63,7 +101,7 @@ class RemoteTest:
     failureException = AssertionError
 
     def __init__(self, description):
-        self.name, self.doc = description
+        self.name, self.doc, self.annotation_name = description
 
     def __str__(self):
         return self.name
@@ -89,6 +127,7 @@ def worker(read_fd, write_fd, guard_fd, names):
                       str(guard_fd), str(os.getpgrp())], pass_fds=(guard_fd,),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(guard_fd)
+    github_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     tests = load_tests(names)
     commands = os.fdopen(read_fd)
     replies = os.fdopen(write_fd, "w")
@@ -100,8 +139,9 @@ def worker(read_fd, write_fd, guard_fd, names):
                 "count": result.testsRun, "progress": progress.getvalue()}
         for field in FIELDS:
             values = getattr(result, field)
+            annotate = github_actions and field in ("errors", "failures")
             data[field] = ([describe(t) for t in values] if field == "unexpectedSuccesses" else
-                           [[describe(t), detail] for t, detail in values])
+                           [[describe(t, annotate), detail] for t, detail in values])
             values.clear()
         result.testsRun = 0
         progress.seek(0)
@@ -234,7 +274,7 @@ def stop_workers(workers):
 class Parallel:
     def __init__(self, names, jobs):
         self.names = names
-        self.tests = load_tests(names)
+        self.tests = load_tests(names, report_load_error=True)
         self.order = list(range(len(self.tests)))
         if jobs > 1:
             self.order.sort(key=lambda index: -source_length(self.tests[index]))
@@ -287,8 +327,9 @@ class Parallel:
                         if not isinstance(item, list) or len(item) != 2 or not isinstance(item[1], str):
                             raise ValueError("unreadable test result")
                         item = item[0]
-                    if (not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str) or
-                            (item[1] is not None and not isinstance(item[1], str))):
+                    if (not isinstance(item, list) or len(item) != 3 or not isinstance(item[0], str) or
+                            (item[1] is not None and not isinstance(item[1], str)) or
+                            (item[2] is not None and not isinstance(item[2], str))):
                         raise ValueError("unreadable test description")
             if kind == "done" and (not isinstance(data.get("seconds"), (int, float)) or
                                    not math.isfinite(data["seconds"]) or data["seconds"] < 0):
@@ -301,7 +342,9 @@ class Parallel:
             if w.current is not None and w.current != index:
                 pending.appendleft(w.current)
             count = index == w.current and index not in completed and index is not None
-            test = self.tests[index] if index is not None else RemoteTest(["worker shutdown", None])
+            test = self.tests[index] if index is not None else RemoteTest(["worker shutdown", None, "worker shutdown"])
+            if index is not None and os.environ.get("GITHUB_ACTIONS") == "true":
+                test.annotation_name = type(test).__module__
             error(test, message, count=count)
             if count:
                 completed.add(index)
@@ -404,7 +447,7 @@ class Parallel:
                 for test in active:
                     error(test, f"{message} while running {test}")
                 if not active:
-                    error(RemoteTest(["interrupted runner", None]), message, count=False)
+                    error(RemoteTest(["interrupted runner", None, "interrupted runner"]), message, count=False)
         finally:
             stop_workers(workers)
             for w in workers:
@@ -438,6 +481,8 @@ def main():
             print(f"{seconds:.3f}s {name}", file=sys.stderr)
     failed = result.errors + result.failures  # the order TextTestResult.printErrors uses
     if failed:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print_annotations(getattr(test, "annotation_name", None) or test.id() for test, _ in failed)
         names = [str(test) for test, _ in failed[:10]]
         if len(failed) > 10:
             names.append(f"and {len(failed) - 10} more")

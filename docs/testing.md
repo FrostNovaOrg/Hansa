@@ -41,6 +41,11 @@ by `and N more` for any remaining entries. Skipped tests do not count, and a
 run without failures or errors has no such line. This keeps failing test names
 visible in the last lines shown by lane checks and release reports.
 
+On GitHub Actions, the run page and `gh run view` also show error annotations
+for up to nine failing tests, each named by its dotted ID. A crashed or
+unloadable module appears once under its module name. If more entries fail,
+a final annotation gives the remaining count.
+
 ## What the runner runs
 
 `python3 tests/run_parallel.py` with no names runs the modules in its `SUITES`:

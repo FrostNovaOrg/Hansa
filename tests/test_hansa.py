@@ -18614,6 +18614,7 @@ class ParallelRunnerTest(unittest.TestCase):
         self.runner = Path(__file__).resolve().with_name("run_parallel.py")
         self.env = dict(os.environ, PYTHONPATH=os.pathsep.join(
             [str(self.tmp), str(self.runner.parent.parent), os.environ.get("PYTHONPATH", "")]))
+        self.env.pop("GITHUB_ACTIONS", None)
 
     def module(self, source):
         (self.tmp / "parallel_sample.py").write_text(textwrap.dedent(source))
@@ -18700,6 +18701,71 @@ class ParallelRunnerTest(unittest.TestCase):
         names = re.findall(r"^FAIL: (.+)$", r.stdout, re.MULTILINE)
         self.assertEqual(len(names), 12, r.stdout)
         self.assertEqual(r.stdout.splitlines()[-1], "Failed tests: " + ", ".join(names[:10]) + ", and 2 more")
+
+    def check_annotations(self, expected, *args):
+        for setting in ("true", None, "false"):
+            with self.subTest(github_actions=setting):
+                env = self.env.copy()
+                if setting is not None:
+                    env["GITHUB_ACTIONS"] = setting
+                run = self.run_sample("--jobs", "1", *args, env=env)
+                self.assertEqual(run.returncode, int(bool(expected)), run.stdout)
+                lines = [line for line in run.stdout.splitlines() if line.startswith("::error")]
+                self.assertEqual(lines, expected if setting == "true" else [])
+
+    def test_github_annotations_for_failure_error_and_pass(self):
+        self.module(r'''
+            import unittest
+            class Case(unittest.TestCase):
+                def test_error(self): raise ValueError()
+                def test_pass(self): pass
+                def fail_sample(self): self.fail()
+            setattr(Case, "test_fail%\r\n", Case.fail_sample)
+        ''')
+        self.check_annotations(["::error title=Failed test::parallel_sample.Case.test_error",
+                                "::error title=Failed test::parallel_sample.Case.test_fail%25%0D%0A"])
+        self.module("import unittest\nclass Case(unittest.TestCase):\n    def test_pass(self): pass\n")
+        self.check_annotations([])
+
+    def test_github_annotations_name_unloadable_modules(self):
+        (self.tmp / "package").mkdir()
+        (self.tmp / "package/__init__.py").touch()
+        self.module("")
+        self.check_annotations(["::error title=Failed test::package.missing"], "package.missing")
+        self.module("raise SyntaxError('broken module')")
+        self.check_annotations(["::error title=Failed test::parallel_sample"])
+
+    def test_github_annotations_name_a_crashed_module_once(self):
+        self.module('''
+            import os, unittest
+            class Case(unittest.TestCase):
+                def test_a(self): os._exit(3)
+                def test_b(self): os._exit(3)
+        ''')
+        self.check_annotations(["::error title=Failed test::parallel_sample"])
+
+    def test_github_annotations_for_teardown_and_subtest_failures(self):
+        self.module('''
+            import unittest
+            def tearDownModule(): raise ValueError()
+            class Case(unittest.TestCase):
+                def test_parts(self):
+                    for part in range(2):
+                        with self.subTest(part=part): self.fail()
+        ''')
+        self.check_annotations(["::error title=Failed test::parallel_sample",
+                                "::error title=Failed test::parallel_sample.Case.test_parts"])
+
+    def test_github_annotations_limit_names_to_nine(self):
+        self.module('''
+            import unittest
+            class Case(unittest.TestCase):
+                def fail_sample(self): self.fail()
+            for i in range(12):
+                setattr(Case, f"test_fail_{i:02d}", Case.fail_sample)
+        ''')
+        self.check_annotations([f"::error title=Failed test::parallel_sample.Case.test_fail_{i:02d}"
+                                for i in range(9)] + ["::error title=Failed tests::and 3 more"])
 
     def test_2_success_and_skip_exit_zero(self):
         self.module('''
