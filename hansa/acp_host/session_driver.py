@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional, Union
 
 from .. import __version__ as HANSA_VERSION
+from .agy_transcript import ERROR_KIND, is_error_record, known_record
 
 try:
     from acp import (
@@ -379,7 +380,11 @@ class ACPStallTimeoutError(TimeoutError):
 
 
 class _TranscriptErrorTailer:
-    """Read-only incremental tailer surfacing hidden `agy acp` ERROR_MESSAGE entries."""
+    """Read-only incremental tailer surfacing hidden `agy acp` ERROR_MESSAGE entries.
+
+    It also notices when agy's private transcript layout seems to have changed: `layout_unrecognised_after_turn`
+    reads what the session appended (from where the tailer started) until it finds one record of a kind Hansa
+    knows (agy_transcript.known_record), and reports lines without any such record."""
 
     def __init__(self, home_dir: Path, session_id: str) -> None:
         self.path = (
@@ -399,6 +404,46 @@ class _TranscriptErrorTailer:
                 self._offset = self.path.stat().st_size
         except OSError:
             self._offset = 0
+        # the layout check: where its own read stands, whether a known record was found, whether lines were read
+        self._layout_offset: int = self._offset
+        self.layout_known: bool = False
+        self._layout_lines: int = 0
+        self.layout_warned: bool = False
+
+    def layout_unrecognised_after_turn(self, max_scan: int = 4 * 1024 * 1024) -> bool:
+        """After a finished turn: True when the session's transcript has gained complete lines since the tailer
+        started and none of them is a record of a kind Hansa knows. Once one is found the check stops reading."""
+        if self.layout_known:
+            return False
+        try:
+            if not self.path.is_file():
+                return False
+            size = self.path.stat().st_size
+            if size < self._layout_offset:
+                self._layout_offset = 0
+            if size > self._layout_offset:
+                with open(self.path, "rb") as fh:
+                    fh.seek(self._layout_offset)
+                    data = fh.read(max_scan)
+                end = data.rfind(b"\n")
+                if end < 0 and len(data) >= max_scan:
+                    end = len(data) - 1  # one line longer than the scan: skip past what was read
+                if end >= 0:
+                    self._layout_offset += end + 1
+                    for raw in data[: end + 1].splitlines():
+                        if not raw.strip():
+                            continue
+                        self._layout_lines += 1
+                        try:
+                            record = json.loads(raw)
+                        except (ValueError, RecursionError):
+                            continue
+                        if known_record(record):
+                            self.layout_known = True
+                            return False
+        except OSError:
+            return False
+        return self._layout_lines > 0
 
     def poll_new_errors(self, max_bytes: int = 65_536) -> list[str]:
         try:
@@ -443,14 +488,15 @@ class _TranscriptErrorTailer:
                     self._offset += len(complete)
                     for raw_line in complete.decode("utf-8", errors="replace").splitlines():
                         line = raw_line.strip()
-                        if not line or "ERROR_MESSAGE" not in line:
+                        if not line or ERROR_KIND not in line:
                             continue
                         try:
                             rec = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if not isinstance(rec, dict) or rec.get("type") != "ERROR_MESSAGE":
+                        if not is_error_record(rec):
                             continue
+                        self.layout_known = True
                         msg = (
                             rec.get("error")
                             or rec.get("message")
@@ -1378,6 +1424,8 @@ class ACPProcessDriver:
             self.stall_elapsed_sec = 0.0
 
         dumped = _to_plain_dict(resp)
+        if inspect_transcript_errors:
+            await self._check_transcript_layout()
         return {
             "text": "".join(self._text_chunks),
             "stop_reason": str(dumped.get("stopReason") or ""),
@@ -1388,6 +1436,26 @@ class ACPProcessDriver:
             "model": self.current_model,
             "thought_level": self.current_thought_level,
         }
+
+    async def _check_transcript_layout(self) -> None:
+        """After a finished turn: report once per session (event `transcript_unrecognised`) that the error tailer
+        found no record of a kind it knows in what the session appended, so quota errors would go unnoticed."""
+        tailer = self._error_tailer
+        if tailer is None or getattr(tailer, "layout_warned", False):
+            return
+        try:
+            # read in place (bounded, and only until one known record turns up): no await between the finished
+            # turn and its result, so a cancellation cannot drop the reply here
+            if not tailer.layout_unrecognised_after_turn():
+                return
+        except Exception:  # noqa: BLE001 - the check never fails a finished turn
+            return
+        tailer.layout_warned = True
+        try:
+            await self._emit({"type": "transcript_unrecognised", "source": "error_tailer", "role": self.role,
+                              "session_id": self.session_id})
+        except Exception:  # noqa: BLE001 - a failing observer never fails a finished turn
+            pass
 
     async def compact(
         self,
