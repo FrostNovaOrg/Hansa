@@ -638,6 +638,7 @@ class CoordAntigravityTest(DeskCase):
                   ("helpers", "max_wall_sec"), ("memory", "min_pre_compact_score"),
                   ("watchdog", "stall_warn_sec"), ("watchdog", "stall_repeat_sec"),
                   ("watchdog", "stall_abort_sec"), ("watchdog", "helper_stall_abort_sec"),
+                  ("watchdog", "turn_deadline_sec"),
                   ("keepalive", "max_idle_minutes"), ("keepalive", "interval_sec"),
                   ("auto_approve", "cache_ttl_sec"), ("context", "warn_tokens"))
         for section, field in fields:
@@ -742,6 +743,7 @@ class CoordAntigravityTest(DeskCase):
         self.assertEqual(reloaded["watchdog"]["stall_warn_sec"], 90)
         self.assertEqual(reloaded["watchdog"]["stall_abort_sec"], 210)
         self.assertEqual(reloaded["watchdog"]["helper_stall_abort_sec"], 150)
+        self.assertEqual(reloaded["watchdog"]["turn_deadline_sec"], 3600)
         self.assertEqual(reloaded["ui"]["busy_submit_mode"], "steer")
 
         # Validation rejects inverted context thresholds and invalid watchdog settings
@@ -756,6 +758,7 @@ class CoordAntigravityTest(DeskCase):
         ok_disabled = coord_antigravity.load_policy(self.desk)
         ok_disabled["context"]["hard_rotate_tokens"] = 0
         ok_disabled["watchdog"]["stall_abort_sec"] = 0
+        ok_disabled["watchdog"]["turn_deadline_sec"] = 0  # no turn deadline
         self.assertEqual(coord_antigravity.validate_policy(ok_disabled), [])
 
     def test_validate_policy_checks_every_field_the_host_and_the_reviewer_read(self) -> None:
@@ -795,6 +798,10 @@ class CoordAntigravityTest(DeskCase):
             ({"memory": {"pre_compact_flush": 0}}, "memory.pre_compact_flush"),
             ({"memory": {"min_pre_compact_score": "1"}}, "memory.min_pre_compact_score"),
             ({"watchdog": {"inspect_transcript_errors": None}}, "watchdog.inspect_transcript_errors"),
+            ({"watchdog": {"turn_deadline_sec": -1}}, "watchdog.turn_deadline_sec"),
+            ({"watchdog": {"turn_deadline_sec": "3600"}}, "watchdog.turn_deadline_sec"),
+            ({"watchdog": {"turn_deadline_sec": True}}, "watchdog.turn_deadline_sec"),
+            ({"watchdog": {"turn_deadline_sec": float("inf")}}, "watchdog.turn_deadline_sec"),
             ({"keepalive": {"enabled": None}}, "keepalive.enabled"),
             ({"auto_approve": {"window_denials_stop": 51}}, "auto_approve.window_denials_stop"),
             ({"auto_approve": {"window_denials_stop": 30, "window_size": 20}}, "auto_approve.window_denials_stop"),
@@ -829,6 +836,9 @@ class CoordAntigravityTest(DeskCase):
             ('{"auto_approve": {"ledger_ttl_sec": 1e400}}', "auto_approve.ledger_ttl_sec"),  # read as infinity
             ('{"auto_approve": {"ledger_ttl_sec": %s}}' % ("1" + "0" * 399), "auto_approve.ledger_ttl_sec"),
             ('["auto_approve"]', "JSON object"),
+            ('{"watchdog": {"turn_deadline_sec": -5}}', "watchdog.turn_deadline_sec"),
+            ('{"watchdog": {"turn_deadline_sec": "1h"}}', "watchdog.turn_deadline_sec"),
+            ('{"watchdog": {"turn_deadline_sec": 1e400}}', "watchdog.turn_deadline_sec"),  # read as infinity
             # more denials than the review service's window holds: the breaker could never trip
             ('{"auto_approve": {"window_denials_stop": 51}}', "auto_approve.window_denials_stop"),
             ('{"auto_approve": {"window_denials_stop": 11, "window_size": 5}}', "auto_approve.window_size"),

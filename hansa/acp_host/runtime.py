@@ -102,6 +102,9 @@ PRE_INVOCATION_DELIVERY_BUDGET_SEC = 3.5
 # How long a PreInvocation hook waits for the project-memory checkpoint flag (read off the event loop) before it
 # defers the steering (fail-safe: never inject into a checkpoint it could not rule out).
 MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC = 1.0
+# /reconnect ends a running turn rather than wait for it: seconds past the cancel grace period it then waits for that
+# turn to let go of the turn lock (a turn's work outside agy, such as opening a session, has its own timeouts)
+END_TURN_LOCK_MARGIN_SEC = 60.0
 STEER_PREAMBLE = "[Principal mid-turn guidance -- apply immediately in this turn without abandoning valid progress]"
 
 
@@ -656,6 +659,10 @@ class AntigravityCoordinatorHost:
         self._keepalive_preempted_by = ""
         self._keepalive_prompt_task: asyncio.Future[dict[str, Any]] | None = None
         self._keepalive_cancel_grace_sec = 5.0
+        # how long agy has to give its stop reason after a session/cancel before the turn is ended and agy restarted
+        self._cancel_grace_sec = 10.0
+        # a /reconnect is ending the running turn to restart agy itself: _guard_wedged then leaves the restart to it
+        self._reconnecting = False
         self._cancel_retry_delays = (0.25, 0.5, 1.0, 1.5, 2.0, 2.5)
         # Last usage counters a coordinator turn reported in this session (cumulative-counter detection).
         self._usage_baseline: dict[str, int] = {}
@@ -1185,6 +1192,9 @@ class AntigravityCoordinatorHost:
             "stall_repeat_sec": float(wd.get("stall_repeat_sec", 30) or 30),
             "stall_abort_sec": float(wd.get("stall_abort_sec", 210) or 0),
             "inspect_transcript_errors": bool(wd.get("inspect_transcript_errors", True)),
+            # counted from the prompt's start whatever is in flight; 0 turns it off
+            "turn_deadline_sec": float(wd.get("turn_deadline_sec", 3600) or 0),
+            "cancel_grace_sec": float(self._cancel_grace_sec),
         }
 
     async def _handle_driver_event(self, event: dict[str, Any]) -> None:
@@ -2317,37 +2327,86 @@ class AntigravityCoordinatorHost:
         return self._config_option_choices("thought_level", "thinking_level")
 
     async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str) -> dict[str, Any]:
-        """RT-3: every coordinator driver prompt runs through here: a wedged ACP process (it ignored session/cancel)
-        is respawned on every path (turn, keepalive ping, /compact, memory flush, post-clear status), then the
-        stall error is re-raised with `respawned` set."""
+        """RT-3: every coordinator driver prompt runs through here. When its agy must be restarted it is, on every
+        path (turn, keepalive ping, /compact, memory flush, post-clear status), and the error is re-raised with
+        `respawned` set: a wedged process (it ignored session/cancel), an agy that exited, a turn past its deadline,
+        a cancel agy did not confirm. A turn a running /reconnect ended is left to it: it restarts agy itself."""
         try:
             return await coro
         except ACPStallTimeoutError as exc:
             if exc.wedged and not getattr(exc, "respawned", False):
-                await self._emit(
-                    {
-                        "type": "system_log",
-                        "text": (
-                            f"hansa: coordinator ACP process wedged during {what} after {exc.elapsed_sec:.0f}s "
-                            "(did not respond to cancel); respawning clean ACP session..."
-                        ),
-                    }
-                )
-                try:
-                    await self._respawn_coordinator_driver()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as rexc:  # noqa: BLE001
-                    await self._emit({"type": "system_log", "level": "error",
-                                      "text": f"hansa: coordinator respawn failed ({_describe_error(rexc)})"})
                 exc.respawned = True  # type: ignore[attr-defined]
+                ended_for_reconnect = getattr(exc, "reason", "") == "ended" and self._reconnecting
+                if not ended_for_reconnect and not self._closed:
+                    await self._restart_agy(self._restart_notice(exc, what))
             raise
 
+    @staticmethod
+    def _restart_notice(exc: ACPStallTimeoutError, what: str) -> str:
+        """The terminal line that says why the coordinator's agy is being restarted."""
+        reason = getattr(exc, "reason", "")
+        if reason == "exited":
+            code = getattr(exc, "returncode", None)
+            how = f"exit code {code}" if code is not None else "its connection closed"
+            return f"hansa: agy exited during {what} ({how}); restarting agy..."
+        if reason == "deadline":
+            return (f"hansa: the coordinator {what} passed its deadline of {getattr(exc, 'deadline_sec', 0):g}s "
+                    "(watchdog.turn_deadline_sec); ended it, restarting agy...")
+        if reason == "cancel_unconfirmed":
+            return (f"hansa: agy did not stop the coordinator {what} within {getattr(exc, 'grace_sec', 0):g}s of "
+                    "the cancel; restarting agy...")
+        return (f"hansa: coordinator ACP process wedged during {what} after {exc.elapsed_sec:.0f}s "
+                "(did not respond to cancel); respawning clean ACP session...")
+
+    async def _restart_agy(self, notice: str) -> None:
+        """Say why, then restart the coordinator's agy: a fresh process and session, as for a wedge. A restart, once
+        begun, is finished even when its caller is cancelled meanwhile (one cut off halfway would leave the host
+        without a coordinator). A failed restart is logged and leaves no driver (A06)."""
+        await self._emit({"type": "system_log", "text": notice})
+        task = asyncio.ensure_future(self._respawn_coordinator_driver())
+        # retrieved here too, for a failure that ends after a caller stopped waiting
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                await asyncio.wait({task})  # a second cancellation stops this wait only, never the restart
+            if not task.cancelled() and task.exception() is not None:
+                self._log_in_background(f"hansa: coordinator respawn failed ({_describe_error(task.exception())})")
+            raise
+        except Exception as rexc:  # noqa: BLE001
+            await self._emit({"type": "system_log", "level": "error",
+                              "text": f"hansa: coordinator respawn failed ({_describe_error(rexc)})"})
+
+    async def _settle_coordinator_driver(self, what: str) -> None:
+        """Before a coordinator prompt, what an earlier prompt left behind is settled. A prompt abandoned while agy
+        still ran it (its caller was cancelled) gets the rest of its cancel grace period to stop. When agy gave no
+        stop reason, or has exited since, it is restarted now, so nothing of the old turn still runs when this
+        prompt starts."""
+        drv = self.driver
+        settle = getattr(drv, "settle", None)
+        if drv is None or not callable(settle) or self._closed:
+            return
+        if not await settle():
+            return
+        reason = str(getattr(drv, "restart_reason", "") or "")
+        if reason == "exited":
+            why = "agy exited since the last prompt"
+        elif reason == "abandoned":
+            why = "agy gave no stop reason for an abandoned prompt within the cancel grace period"
+        elif reason == "ended":
+            why = "an earlier /reconnect ended the coordinator's turns but did not restart agy"
+        else:
+            why = f"agy must be restarted ({reason or 'unknown reason'})"
+        await self._restart_agy(f"hansa: {why}; restarting agy before the {what}...")
+
     async def _driver_prompt(self, text: str, *, origin: str, what: str = "turn", **kwargs: Any) -> dict[str, Any]:
-        """Every coordinator prompt: project-memory learns its origin (PM-1, never blocking), then it runs under the
-        wedge guard (RT-3)."""
+        """Every coordinator prompt: what an earlier prompt left behind is settled first (agy restarted if it must
+        be), project-memory learns its origin (PM-1, never blocking), then it runs under the wedge guard (RT-3)."""
+        await self._settle_coordinator_driver(what)
         driver = self.driver
-        assert driver is not None
+        if driver is None:
+            raise RuntimeError("coordinator session is not running")
         delays = iter(self._cancel_retry_delays if origin != "hansa_keepalive" else ())
 
         def can_retry() -> bool:
@@ -2402,8 +2461,8 @@ class AntigravityCoordinatorHost:
         try:
             try:
                 await asyncio.wait_for(self.driver.cancel(), timeout=1.0)
-            except Exception:  # A failed notification still leaves the ping its grace period.
-                pass
+            except Exception as exc:  # noqa: BLE001 - a failed notification still leaves the ping its grace period
+                self._log_in_background(f"hansa: cancelling the keepalive ping failed ({_describe_error(exc)})")
             if task is not None and not task.done():
                 # session/cancel is a notification. The prompt reply signals that agy has settled.
                 grace = max(0.05, float(self._keepalive_cancel_grace_sec))
@@ -2496,6 +2555,8 @@ class AntigravityCoordinatorHost:
             self._end_turn_steering_state()  # a fresh turn: no invocation seen yet, no stale checkpoint flag
             await self._emit({"type": "turn_start", "origin": origin, "text": text})
             self._write_status_file()
+            # an agy that exited, or left an abandoned prompt unconfirmed, is restarted before this turn starts
+            await self._settle_coordinator_driver("turn")
             if not self._driver_has_live_session():
                 # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
                 # never a bare AssertionError that leaves a frontend busy
@@ -2562,6 +2623,8 @@ class AntigravityCoordinatorHost:
     def _keepalive_session_ready(self) -> bool:
         if self._closed or self.driver is None or not self.driver.is_running:
             return False
+        if getattr(self.driver, "restart_pending", False):
+            return False  # agy is about to be restarted: the next real turn does it, a ping would be wasted
         if self.lifecycle is not None and (self.lifecycle._running_action or self.lifecycle.idle_compact_pending()):
             return False
         if self.inbox_bridge is not None and not self.inbox_bridge.empty():
@@ -2621,6 +2684,9 @@ class AntigravityCoordinatorHost:
                 return {"ok": False, "error": "coordinator session not running"}
             if self.inbox_bridge is not None and not self.inbox_bridge.empty():
                 return {"ok": False, "skipped": True, "error": "coordinator busy"}
+            if getattr(self.driver, "restart_pending", False):
+                # agy is to be restarted: the next real turn does that, a ping on the old process would be wasted
+                return {"ok": False, "skipped": True, "error": "coordinator agy is being restarted"}
             driver = self.driver
             context_was_stale = getattr(driver, "context_used_stale", False)
             self._keepalive_in_progress = True
@@ -2630,7 +2696,8 @@ class AntigravityCoordinatorHost:
                 return {"ok": False, "skipped": True, "error": f"preempted by {self._keepalive_preempted_by}"}
 
             try:
-                # KA-4: the ping runs as its own task, so a principal prompt can cancel it outright
+                # KA-4: the ping runs as its own task, so a principal prompt can cancel it outright. Its cancel grace
+                # period is the one _preempt_keepalive waits, and the turn deadline applies to it too.
                 self._keepalive_prompt_task = asyncio.ensure_future(self._driver_prompt(
                     prompt_text,
                     origin="hansa_keepalive",
@@ -2638,6 +2705,8 @@ class AntigravityCoordinatorHost:
                     stall_warn_sec=0,
                     stall_abort_sec=35.0,
                     inspect_transcript_errors=False,
+                    cancel_grace_sec=float(self._keepalive_cancel_grace_sec),
+                    turn_deadline_sec=self._watchdog_kwargs()["turn_deadline_sec"],
                 ))
                 # A cancelled ping is returned as a result. Cancellation of this turn still raises directly.
                 [res] = await asyncio.gather(self._keepalive_prompt_task, return_exceptions=True)
@@ -2711,7 +2780,9 @@ class AntigravityCoordinatorHost:
         return True
 
     async def _compact_only_unlocked(self) -> dict[str, Any]:
-        assert self.driver is not None
+        await self._settle_coordinator_driver("/compact")
+        if self.driver is None:
+            raise RuntimeError("coordinator session is not running")
         if self.lifecycle is not None:
             self.lifecycle.tried_compact = True
         self._set_memory_turn_origin("system")
@@ -3288,17 +3359,46 @@ class AntigravityCoordinatorHost:
         """Reload all three `agy acp` process groups (coordinator, classifier, helper warm pool) with refreshed
         credentials after the principal switched accounts, without restarting the host.
 
-        Serialized with turns. The previous coordinator session is reattached when try_resume is set and the new
-        account can resume it; otherwise a fresh session opens. A failed replacement start leaves no half-started
-        driver (self.driver is None) and returns {'ok': False, 'error': ...}."""
+        Serialized with turns, but it never waits on a running turn, which may hang: that turn is ended first (see
+        _end_turn_and_take_lock), then agy is restarted here. The previous coordinator session is reattached when
+        try_resume is set and the new account can resume it; otherwise a fresh session opens. A failed replacement
+        start leaves no half-started driver (self.driver is None) and returns {'ok': False, 'error': ...}."""
         if self._closed:
             return {"ok": False, "error": "the coordinator host is closed"}
         await self._preempt_keepalive()
+        self._reconnecting = True
         try:
-            async with self._turn_lock:
+            if not await self._end_turn_and_take_lock("/reconnect"):
+                return {"ok": False, "error": (
+                    "the running coordinator turn did not end; agy was not restarted. Try /reconnect again, or quit")}
+            try:
                 return await self._reconnect_auth_unlocked(try_resume=try_resume)
+            finally:
+                self._turn_lock.release()
         finally:
+            self._reconnecting = False
             self._write_status_file()  # the lock is released: busy false again unless a turn took it
+
+    async def _end_turn_and_take_lock(self, why: str) -> bool:
+        """Take the turn lock for `why` (/reconnect, which restarts agy) without waiting on a running turn. A turn
+        that holds the lock is ended first: its driver's end_turn() sends session/cancel and gives agy the cancel
+        grace period to stop the prompt, then that prompt, and every later one of the driver, fails at once, so the
+        turn lets go of the lock. False when it still has not, a margin after that (a turn stuck outside agy)."""
+        if self._turn_lock.can_acquire_immediately():
+            await self._turn_lock.acquire()
+            return True
+        end_turn = getattr(self.driver, "end_turn", None)
+        if callable(end_turn):
+            await self._emit({"type": "system_log",
+                              "text": f"hansa: {why} ends the running coordinator turn and restarts agy..."})
+            await end_turn(why)
+        try:
+            await asyncio.wait_for(self._turn_lock.acquire(), timeout=self._cancel_grace_sec + END_TURN_LOCK_MARGIN_SEC)
+        except asyncio.TimeoutError:
+            await self._emit({"type": "system_log", "level": "error",
+                              "text": f"hansa: the running coordinator turn did not end; {why} gave up"})
+            return False
+        return True
 
     async def _reconnect_auth_unlocked(self, *, try_resume: bool = True) -> dict[str, Any]:
         """reconnect_auth's work; the caller holds self._turn_lock (reconnect_auth, or a TurnHold of hold_turns)."""

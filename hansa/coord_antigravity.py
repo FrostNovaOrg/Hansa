@@ -86,6 +86,7 @@ DEFAULT_POLICY: dict[str, Any] = {
         "helper_stall_abort_sec": 150,      # Abort helper silence before MCP ~180s drop (0 disables)
         "stall_max_retries": 1,             # Max automatic retries ONLY when 0 tool calls ran in the turn (idempotent)
         "inspect_transcript_errors": True,  # Read-only tail of agy transcript.jsonl for hidden ERROR_MESSAGE retries
+        "turn_deadline_sec": 3600,          # End a coordinator prompt this long after its start, whatever is in flight, and restart agy (0 disables)
     },
     "keepalive": {
         "enabled": True,                    # Keep agy's ~5-minute implicit prompt cache warm between turns / worker runs
@@ -365,7 +366,7 @@ def validate_policy(policy: dict[str, Any]) -> list[str]:
     if not isinstance(wd, dict):
         problems.append("watchdog must be an object")
     else:
-        for wfield in ("stall_warn_sec", "stall_abort_sec", "helper_stall_abort_sec"):
+        for wfield in ("stall_warn_sec", "stall_abort_sec", "helper_stall_abort_sec", "turn_deadline_sec"):
             val = wd.get(wfield)
             if val is not None and not (_is_number(val) and val >= 0):
                 problems.append(_must(f"watchdog.{wfield}", val, "non-negative number"))

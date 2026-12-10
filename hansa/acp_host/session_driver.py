@@ -380,6 +380,34 @@ class ACPStallTimeoutError(TimeoutError):
         self.last_upstream_error = last_upstream_error
 
 
+class ACPTurnEndedError(ACPStallTimeoutError):
+    """A prompt hansa ended itself, whatever was in flight. Always `wedged`: agy is restarted before another prompt.
+
+    reason: "exited" (the agy process exited or closed its connection), "deadline" (the turn deadline passed),
+    "cancel_unconfirmed" (agy gave no stop reason within the cancel grace period), or "ended" (the host ended the
+    turn to restart agy itself, as /reconnect does)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        elapsed_sec: float,
+        tool_calls_started: int,
+        context_used: int,
+        returncode: int | None = None,
+        deadline_sec: float = 0.0,
+        grace_sec: float = 0.0,
+        last_upstream_error: str = "",
+    ) -> None:
+        super().__init__(message, elapsed_sec=elapsed_sec, tool_calls_started=tool_calls_started,
+                         context_used=context_used, wedged=True, last_upstream_error=last_upstream_error)
+        self.reason = reason
+        self.returncode = returncode
+        self.deadline_sec = deadline_sec
+        self.grace_sec = grace_sec
+
+
 class _TranscriptErrorTailer:
     """Read-only incremental tailer surfacing hidden `agy acp` ERROR_MESSAGE entries."""
 
@@ -642,8 +670,26 @@ class ACPProcessDriver:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         # RT-14: the session a session/load replay streams (frames of any other session are ignored)
         self._replay_session_id: str = ""
-        self._waiting_permission: bool = False
+        # permission requests in flight: the stall watchdog stays paused until every one of them is answered
+        self._waiting_permissions: int = 0
         self._model_wait_since_mono: float | None = None
+        # agy must be restarted before another prompt: it exited, a turn passed its deadline, or it gave no stop reason
+        # within the grace period after a session/cancel
+        self.needs_restart: bool = False
+        self.restart_reason: str = ""  # why needs_restart was first set (an ACPTurnEndedError reason, "abandoned", ...)
+        # set once the host ended this driver's turns to restart agy itself (end_turn): every prompt then refuses
+        self.ended_reason: str = ""
+        self._closing = False  # close() has begun: an ended connection is then not an agy exit
+        self.last_cancel_error: str = ""  # why the last session/cancel could not be sent ("" when it was)
+        # the running prompt (only while one runs): its cancel grace period, deadline and why it is being ended
+        self._prompt_running = False
+        self._turn_grace_sec = 10.0
+        self._turn_deadline_sec = 0.0
+        self._turn_end_reason = ""
+        self._cancel_sent_mono: float | None = None
+        self._turn_wake: asyncio.Event | None = None
+        # an abandoned prompt agy may still be running: given the rest of its grace period to stop (settle())
+        self._settle_task: asyncio.Task[None] | None = None
         self._error_tailer: _TranscriptErrorTailer | None = None
         self.is_stalled: bool = False
         self.stall_elapsed_sec: float = 0.0
@@ -665,6 +711,21 @@ class ACPProcessDriver:
     @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
+
+    @property
+    def restart_pending(self) -> bool:
+        """agy is to be restarted, or an abandoned prompt is still settling (it may be soon)."""
+        return self.needs_restart or (self._settle_task is not None and not self._settle_task.done())
+
+    def _mark_restart(self, reason: str) -> None:
+        """agy is to be restarted before another prompt; the first reason is kept."""
+        if not self.needs_restart:
+            self.restart_reason = reason
+        self.needs_restart = True
+
+    def _proc_gone(self, proc: Any) -> bool:
+        """The agy process this prompt runs on has exited (and not because close() ended it)."""
+        return proc is not None and getattr(proc, "returncode", None) is not None and not self._closing
 
     def _armed(self, transcript: TranscriptBuffer, cwd: Path) -> TranscriptBuffer:
         """`transcript` with read hashing set up (when this driver was given the function for it)."""
@@ -697,6 +758,7 @@ class ACPProcessDriver:
 
     async def start(self) -> dict[str, Any]:
         """Spawn the `agy acp` subprocess and perform ACP `initialize` handshake."""
+        self._closing = False
         # Cancellation during pipe setup must leave close() the process handle and its group.
         spawn = asyncio.create_task(self._spawn_process())
         try:
@@ -1122,7 +1184,7 @@ class ACPProcessDriver:
     def _touch_model_activity(self) -> None:
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
-        if not self._in_flight_tool_calls and not self._waiting_permission:
+        if not self._in_flight_tool_calls and not self._waiting_permissions:
             self._model_wait_since_mono = time.monotonic()
 
     def _spawn_bg(self, coro: Awaitable[Any]) -> asyncio.Task[Any] | None:
@@ -1163,7 +1225,7 @@ class ACPProcessDriver:
 
     def _is_watchdog_paused(self) -> bool:
         self._expire_anon_tool_calls()
-        if self._waiting_permission or self._in_flight_tool_calls:
+        if self._waiting_permissions or self._in_flight_tool_calls:
             return True
         if self._pause_watchdog_fn is not None:
             try:
@@ -1183,6 +1245,7 @@ class ACPProcessDriver:
         stall_abort_sec: float = 0.0,
         inspect_transcript_errors: bool = False,
         cancel_grace_sec: float = 10.0,
+        turn_deadline_sec: float = 0.0,
         watchdog_poll_sec: float | None = None,
     ) -> dict[str, Any]:
         """Send one prompt turn and collect streamed reply text + usage summary.
@@ -1192,8 +1255,15 @@ class ACPProcessDriver:
         When `stall_warn_sec` / `stall_abort_sec` / `inspect_transcript_errors` are enabled,
         a background model-wait watchdog monitors silent gaps ONLY while waiting for the model
         (pausing during active tool calls, helper runs, or human permission prompts).
+
+        A turn guard runs whatever is in flight. It raises ACPTurnEndedError, after which agy is to be restarted,
+        when the agy process exits, when `turn_deadline_sec` (counted from the prompt's start; 0 for none) passes, or
+        when agy gives no stop reason within `cancel_grace_sec` of a session/cancel (cancel(), end_turn() or the
+        deadline). A prompt its caller abandons gets the same grace period in the background (settle()).
         """
         assert self._conn is not None and self.session_id
+        if self.ended_reason:
+            raise self._turn_ended("ended", time.monotonic(), None, tool_calls=0)
         self.turn_origin = origin
         if origin == "principal":
             self.transcript.record_principal_request(text)
@@ -1208,6 +1278,14 @@ class ACPProcessDriver:
         self.last_upstream_error = ""
         self._model_wait_since_mono = time.monotonic()
         cancel_sent = False
+        started = time.monotonic()
+        proc = self._proc
+        self._turn_grace_sec = max(0.1, float(cancel_grace_sec))
+        self._turn_deadline_sec = max(0.0, float(turn_deadline_sec or 0.0))
+        self._turn_end_reason = ""
+        self._cancel_sent_mono = None
+        self._turn_wake = asyncio.Event()
+        self._prompt_running = True
 
         prompt_task: asyncio.Task[Any] = asyncio.create_task(
             self._conn.prompt(
@@ -1215,6 +1293,8 @@ class ACPProcessDriver:
                 prompt=[TextContentBlock(text=text)],
             )
         )
+        # its outcome is always retrieved, also when it fails after this prompt stopped waiting (agy closed meanwhile)
+        prompt_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
         use_watchdog = (
             stall_warn_sec > 0.0
@@ -1306,19 +1386,21 @@ class ACPProcessDriver:
 
             watchdog_task = asyncio.create_task(_run_watchdog())
 
+        guard_poll = 1.0 if watchdog_poll_sec is None else min(1.0, max(0.02, float(watchdog_poll_sec)))
+        guard_task: asyncio.Task[str] = asyncio.create_task(self._guard_turn(proc, started, guard_poll))
+
         try:
-            if watchdog_task is None:
-                # shielded: a cancelled caller leaves prompt_task running, so finally can send session/cancel
-                resp = await asyncio.shield(prompt_task)
-            else:
-                done, _ = await asyncio.wait(
-                    {prompt_task, watchdog_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+            # prompt_task is only waited on, never awaited directly: a cancelled caller leaves it running, so finally
+            # can send session/cancel and give agy its grace period
+            while True:
+                waiting: set[asyncio.Task[Any]] = {prompt_task, guard_task}
+                if watchdog_task is not None and not watchdog_task.done():
+                    waiting.add(watchdog_task)
+                done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                 abort_info = watchdog_abort_info
                 if abort_info is None and watchdog_task in done and not watchdog_task.cancelled():
                     abort_info = watchdog_task.result()
-                if abort_info is not None:
+                if abort_info is not None and not self._turn_end_reason:
                     if not prompt_task.done():
                         cancel_sent = True
                         await self.cancel()
@@ -1334,6 +1416,10 @@ class ACPProcessDriver:
                             pass
                     except BaseException:
                         pass
+                    # an agy that exited meanwhile is restarted too, not left behind for the next turn to find
+                    wedged = wedged or self._proc_gone(proc)
+                    if wedged:
+                        self._mark_restart("wedged")
                     elapsed = float(abort_info["elapsed_sec"])
                     tc_n = int(abort_info["tool_calls_started"])
                     ctx_u = int(abort_info["context_used"])
@@ -1348,32 +1434,60 @@ class ACPProcessDriver:
                         wedged=wedged,
                         last_upstream_error=last_err,
                     )
-                if prompt_task in done:
-                    resp = prompt_task.result()
-                else:
-                    resp = await asyncio.shield(prompt_task)
-        finally:
-            if watchdog_task is not None:
-                if not watchdog_task.done():
-                    watchdog_task.cancel()
-                try:
-                    await watchdog_task
-                except BaseException:
-                    pass
+                if prompt_task.done() or guard_task.done():
+                    break
             if not prompt_task.done():
-                # RT-4: this turn is being abandoned (cancelled caller, deadline, error) while the agent still
-                # runs it: tell the agent (session/cancel) before dropping our side, so it does not keep working
-                # in the background. Shielded, so a second cancellation cannot skip it.
-                if not cancel_sent:
+                # the guard ended the turn: agy exited, or gave no stop reason within the grace period
+                raise self._turn_ended(guard_task.result(), started, proc)
+            failure = prompt_task.exception()
+            if failure is not None:
+                if await self._exited_after(proc, failure):
+                    raise self._turn_ended("exited", started, proc) from failure
+                if self._turn_end_reason:
+                    raise self._turn_ended(self._turn_end_reason, started, proc) from failure
+                raise failure
+            resp = prompt_task.result()
+            if self._turn_end_reason in ("deadline", "ended"):
+                # agy stopped the turn as asked, but it passed its deadline or the host ended it: agy is restarted
+                raise self._turn_ended(self._turn_end_reason, started, proc)
+        finally:
+            self._prompt_running = False
+            self._turn_wake = None
+            for side_task in (guard_task, watchdog_task):
+                if side_task is not None:
+                    if not side_task.done():
+                        side_task.cancel()
                     try:
-                        await asyncio.shield(self._spawn_bg(self.cancel()) or asyncio.sleep(0))
-                    except BaseException:  # noqa: BLE001 - the original exception propagates after finally
+                        await side_task
+                    except BaseException:
                         pass
-                prompt_task.cancel()
-                try:
-                    await prompt_task
-                except BaseException:
-                    pass
+            if not prompt_task.done():
+                if self._closing or self._proc_gone(proc) or self.needs_restart:
+                    # nothing left to settle: agy exited, is being closed, or is to be restarted (the turn was ended),
+                    # which stops what it still runs
+                    if self._proc_gone(proc):
+                        self._mark_restart("exited")
+                    prompt_task.cancel()
+                    try:
+                        await prompt_task
+                    except BaseException:
+                        pass
+                else:
+                    # RT-4: this turn is being abandoned (cancelled caller, deadline, error) while the agent still
+                    # runs it: tell the agent (session/cancel) before dropping our side, so it does not keep working
+                    # in the background. Shielded, so a second cancellation cannot skip it.
+                    if not cancel_sent and self._cancel_sent_mono is None:
+                        self._cancel_sent_mono = time.monotonic()
+                        try:
+                            await asyncio.shield(self._spawn_bg(self.cancel()) or asyncio.sleep(0))
+                        except BaseException:  # noqa: BLE001 - the original exception propagates after finally
+                            pass
+                    # agy has the rest of its grace period to give the stop reason; settle() waits for that
+                    sent = self._cancel_sent_mono if self._cancel_sent_mono is not None else time.monotonic()
+                    remaining = sent + self._turn_grace_sec - time.monotonic()
+                    self._settle_task = self._spawn_bg(self._settle_abandoned(prompt_task, proc, remaining))
+                    if self._settle_task is None:
+                        prompt_task.cancel()
             self._in_flight_tool_calls.clear()
             self._anon_in_flight.clear()
             self._model_wait_since_mono = None
@@ -1395,6 +1509,132 @@ class ACPProcessDriver:
             "thought_level": self.current_thought_level,
         }
 
+    async def _guard_turn(self, proc: Any, started: float, poll: float) -> str:
+        """Why the running prompt must end now, whatever is in flight: "exited" once the agy process has exited, or,
+        when a session/cancel got no stop reason within the grace period, why it was sent ("deadline" when the turn
+        passed its deadline, "ended" when the host ended it, else "cancel_unconfirmed"). Runs until one of these
+        holds; the prompt cancels it when it ends first."""
+        try:
+            while True:
+                if self._proc_gone(proc):
+                    return "exited"
+                now = time.monotonic()
+                deadline = self._turn_deadline_sec
+                if deadline > 0.0 and not self._turn_end_reason and now - started >= deadline:
+                    self._turn_end_reason = "deadline"
+                    await self.cancel()  # as after any cancel, agy now has the grace period to stop the turn
+                    continue
+                waits = [poll]
+                sent = self._cancel_sent_mono
+                if sent is not None:
+                    left = sent + self._turn_grace_sec - now
+                    if left <= 0.0:
+                        return self._turn_end_reason or "cancel_unconfirmed"
+                    waits.append(left)
+                if deadline > 0.0 and not self._turn_end_reason:
+                    waits.append(started + deadline - now)
+                wake = self._turn_wake
+                if wake is None:
+                    await asyncio.sleep(max(0.0, min(waits)))
+                    continue
+                wake.clear()  # cancel() sets it: the grace period is then counted at once
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=max(0.0, min(waits)))
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a fault here never ends a turn: the prompt runs on as without the guard
+            await asyncio.Event().wait()
+            return ""
+
+    async def _exited_after(self, proc: Any, failure: BaseException) -> bool:
+        """The prompt failed with `failure`: whether agy exited or closed its connection (the SDK fails a pending
+        request with ConnectionError once agy's output ends), so it must be restarted. Its exit is waited for
+        briefly, so the exit code can be named. agy's own error answers are not an exit."""
+        if self._closing or proc is None:
+            return False
+        if getattr(proc, "returncode", None) is not None:
+            return True
+        if not isinstance(failure, (ConnectionError, EOFError)):
+            return False
+        end = time.monotonic() + 2.0
+        while getattr(proc, "returncode", None) is None and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        return True
+
+    def _turn_ended(self, reason: str, started: float, proc: Any, *, tool_calls: int | None = None) -> ACPTurnEndedError:
+        """The error that ends the running prompt for `reason` (see ACPTurnEndedError); agy is to be restarted."""
+        self._mark_restart(reason)
+        returncode = getattr(proc, "returncode", None) if proc is not None else None
+        who = f"Antigravity ACP {self.role}"
+        if reason == "exited":
+            how = f"exited (exit code {returncode})" if returncode is not None else "closed its connection"
+            message = f"{who}: agy {how} during the prompt"
+        elif reason == "deadline":
+            message = f"{who} turn passed its deadline (watchdog.turn_deadline_sec) and was ended"
+        elif reason == "ended":
+            message = f"{who} turn was ended to restart agy ({self.ended_reason or 'by the host'})"
+        else:
+            message = f"{who}: agy gave no stop reason within the cancel grace period, so the turn was ended"
+        return ACPTurnEndedError(
+            message,
+            reason=reason,
+            elapsed_sec=max(0.0, time.monotonic() - started),
+            tool_calls_started=self._tool_calls_this_turn if tool_calls is None else tool_calls,
+            context_used=self.context_used,
+            returncode=returncode,
+            deadline_sec=self._turn_deadline_sec,
+            grace_sec=self._turn_grace_sec,
+            last_upstream_error=self.last_upstream_error,
+        )
+
+    async def _settle_abandoned(self, prompt_task: asyncio.Task[Any], proc: Any, remaining: float) -> None:
+        """An abandoned prompt agy may still be running gets the rest of its grace period to give its stop reason.
+        Without one agy is to be restarted (needs_restart), and its process group is stopped now, so nothing of the
+        old turn keeps running until the restart."""
+        try:
+            if remaining > 0.0 and not prompt_task.done():
+                await asyncio.wait({prompt_task}, timeout=remaining)
+            if prompt_task.done():
+                if not prompt_task.cancelled():
+                    prompt_task.exception()  # agy answered: nothing of the turn is left running
+                return
+            self._mark_restart("abandoned")
+            if proc is None or proc is not self._proc or self._closing or self._proc_gone(proc):
+                return
+            self._signal_proc(signal.SIGTERM)
+            end = time.monotonic() + 2.0
+            while getattr(proc, "returncode", None) is None and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+            if getattr(proc, "returncode", None) is None and proc is self._proc:
+                self._signal_proc(signal.SIGKILL)
+        finally:
+            if not prompt_task.done():
+                prompt_task.cancel()
+
+    async def settle(self) -> bool:
+        """Before a new prompt: wait for an abandoned prompt to settle (at most the rest of its grace period). True
+        when agy must be restarted first: it gave no stop reason in time, a turn was ended (also by end_turn()), or
+        it exited since."""
+        task = self._settle_task
+        if task is not None and not task.done():
+            await asyncio.wait({task})
+        proc = self._proc
+        if proc is not None and getattr(proc, "returncode", None) is not None and not self._closing:
+            self._mark_restart("exited")
+        return self.needs_restart
+
+    async def end_turn(self, why: str = "") -> None:
+        """The host ends this driver's turns to restart agy itself (/reconnect). The running prompt, if any, gets a
+        session/cancel and agy the grace period to stop it; it then raises ACPTurnEndedError("ended") either way, and
+        so does every later prompt of this driver, at once."""
+        self.ended_reason = why or "ended"
+        self._mark_restart("ended")
+        if self._prompt_running:
+            self._turn_end_reason = "ended"
+            await self.cancel()
+
     async def compact(
         self,
         *,
@@ -1402,6 +1642,8 @@ class ACPProcessDriver:
         stall_repeat_sec: float = 30.0,
         stall_abort_sec: float = 0.0,
         inspect_transcript_errors: bool = False,
+        cancel_grace_sec: float = 10.0,
+        turn_deadline_sec: float = 0.0,
     ) -> dict[str, Any]:
         """Trigger Antigravity's native /compact over ACP and bump transcript prefix revision."""
         before = self.context_used
@@ -1415,6 +1657,8 @@ class ACPProcessDriver:
                 stall_repeat_sec=stall_repeat_sec,
                 stall_abort_sec=stall_abort_sec,
                 inspect_transcript_errors=inspect_transcript_errors,
+                cancel_grace_sec=cancel_grace_sec,
+                turn_deadline_sec=turn_deadline_sec,
             )
         finally:
             self._in_compact = False
@@ -1423,11 +1667,27 @@ class ACPProcessDriver:
         return res
 
     async def cancel(self) -> None:
+        """session/cancel for the active session. While a prompt runs, agy then has the prompt's cancel grace period
+        to give its stop reason; past it the prompt raises ACPTurnEndedError and agy is to be restarted. A failure to
+        send it is reported as a system_log event, never dropped silently."""
+        if self._prompt_running and self._cancel_sent_mono is None:
+            self._cancel_sent_mono = time.monotonic()
+            if self._turn_wake is not None:
+                self._turn_wake.set()
         if self._conn and self.session_id:
             try:
                 await asyncio.wait_for(self._conn.cancel(session_id=self.session_id), timeout=3.0)
-            except Exception:
-                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reported; the grace period runs all the same
+                detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                self.last_cancel_error = detail
+                try:
+                    await self._emit({"type": "system_log", "level": "warn", "role": self.role,
+                                      "session_id": self.session_id,
+                                      "text": f"hansa: session/cancel to agy ({self.role}) failed: {detail}"})
+                except Exception:  # noqa: BLE001 - an observer failure never turns a cancel into an error
+                    pass
 
     async def close_session(self, *, timeout: float = 1.5) -> None:
         self.context_used_stale = False
@@ -1440,6 +1700,7 @@ class ACPProcessDriver:
                 pass
 
     async def close(self, *, terminate_timeout: float = 5.0, skip_close_session: bool = False) -> None:
+        self._closing = True  # a prompt failing from here on failed because of this close, not an agy exit
         if not skip_close_session:
             await self.close_session(timeout=min(1.5, max(0.2, terminate_timeout)))
         else:
@@ -1541,8 +1802,10 @@ class ACPProcessDriver:
             await res
 
     async def _handle_permission_request(self, ev: PermissionPromptEvent) -> bool | str | None:
-        """Resolve a permission request through the autonomous handler; reject on none, error or timeout."""
-        self._waiting_permission = True
+        """Resolve a permission request through the autonomous handler; reject on none, error or timeout.
+
+        Requests are counted: with several in flight the stall watchdog restarts only once the last is answered."""
+        self._waiting_permissions += 1
         self._model_wait_since_mono = None
         self.is_stalled = False
         self.stall_elapsed_sec = 0.0
@@ -1556,8 +1819,8 @@ class ACPProcessDriver:
             except Exception:  # noqa: BLE001 - timeout or handler failure rejects
                 return False
         finally:
-            self._waiting_permission = False
-            if not self._in_flight_tool_calls:
+            self._waiting_permissions = max(0, self._waiting_permissions - 1)
+            if not self._waiting_permissions and not self._in_flight_tool_calls:
                 self._model_wait_since_mono = time.monotonic()
 
     async def _handle_session_update(self, session_id: str, update: Any) -> None:
@@ -1682,7 +1945,7 @@ class ACPProcessDriver:
                     self._in_flight_tool_calls.discard(tc_id)
                 else:
                     self._close_anon_tool_call()
-                if not self._in_flight_tool_calls and not self._waiting_permission:
+                if not self._in_flight_tool_calls and not self._waiting_permissions:
                     self._model_wait_since_mono = time.monotonic()
             await self._emit(
                 {

@@ -2413,6 +2413,66 @@ class AntigravityReconnectTest(DeskCase):
         self.assertTrue(res["ok"])
         self.assertEqual(preempted, [True])
 
+    def test_reconnect_ends_a_hung_turn_instead_of_waiting_for_it(self) -> None:
+        """agy hangs inside a prompt and ignores session/cancel: /reconnect does not wait for the turn lock. It ends
+        the turn (session/cancel, then the cancel grace period) and restarts agy itself, once."""
+        import asyncio
+        import time as _time
+
+        from hansa.acp_host import session_driver
+
+        class Proc:
+            returncode, pid, stdin = None, 999_999, None
+
+            def send_signal(self, sig):
+                self.returncode = -int(sig)
+
+            async def wait(self):
+                return self.returncode
+
+        class HangingConn:
+            def __init__(self):
+                self.cancels: list = []
+                self.started = asyncio.Event()
+
+            async def prompt(self, **_kw):
+                self.started.set()
+                await asyncio.Event().wait()  # agy hangs, and ignores session/cancel
+
+            async def cancel(self, **kw):
+                self.cancels.append(kw["session_id"])
+
+        old = session_driver.ACPProcessDriver(command=["agy"], cwd=self.tmp)
+        old._proc, old.session_id = Proc(), SID_OLD
+        new = _ReconnectDriver()
+        host, events, _ = self._host(old, new)
+        host._cancel_grace_sec = 0.3
+        host._respawn_coordinator_driver = mock.AsyncMock()
+
+        async def run():
+            conn = old._conn = HangingConn()
+            turn = asyncio.create_task(host.send_prompt("long task", origin="principal"))
+            await asyncio.wait_for(conn.started.wait(), 10)
+            t0 = _time.monotonic()
+            res = await asyncio.wait_for(host.reconnect_auth(), 20)
+            took = _time.monotonic() - t0
+            [ended] = await asyncio.gather(turn, return_exceptions=True)
+            return res, took, ended, conn
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.tmp)}):
+            res, took, ended, conn = asyncio.run(run())
+        self.assertTrue(res["ok"], res)
+        self.assertLess(took, 10.0)  # the grace period and the reload, never the hung turn's whole length
+        self.assertIsInstance(ended, session_driver.ACPTurnEndedError)
+        self.assertEqual(ended.reason, "ended")
+        self.assertEqual(conn.cancels, [SID_OLD])
+        self.assertIs(host.driver, new)
+        self.assertIsNone(old._proc)  # the old agy was closed
+        host._respawn_coordinator_driver.assert_not_awaited()  # restarted once, by the reconnect itself
+        logs = [str(e.get("text")) for e in events if e.get("type") == "system_log"]
+        self.assertTrue(any("/reconnect ends the running coordinator turn and restarts agy" in t for t in logs), logs)
+        self.assertFalse(host._turn_lock.locked())
+
     def test_login_command_and_hold_turns(self) -> None:
         import asyncio
 
