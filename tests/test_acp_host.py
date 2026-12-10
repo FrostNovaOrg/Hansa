@@ -329,6 +329,15 @@ class LocalHandoffTest(DeskCase):
                                           agy_command_override=[sys.executable, str(agent)], **kwargs)
         host.env = {**os.environ, "HOME": str(self.tmp / "new-home")}
         host.driver = host._create_coordinator_driver()
+        # the origin each coordinator prompt is sent with (the driver's own is untrusted again once a turn ended)
+        host.prompt_origins = []
+        real_prompt = host._driver_prompt
+
+        async def recording(text, *, origin, **kw):
+            host.prompt_origins.append(origin)
+            return await real_prompt(text, origin=origin, **kw)
+
+        host._driver_prompt = recording
         return host, events
 
     def _record_source(self):
@@ -347,8 +356,11 @@ class LocalHandoffTest(DeskCase):
         self.assertEqual(host.replayed_history, handoff["replayed_messages"])
         # the recap quotes old posts and helper results: an untrusted origin of its own, never "system"
         from hansa.acp_host.runtime import RECAP_ORIGIN
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
 
-        self.assertEqual(host.driver.turn_origin, RECAP_ORIGIN)
+        self.assertEqual(host.prompt_origins[-1:], [RECAP_ORIGIN])
+        self.assertNotIn("principal", host.prompt_origins)
+        self.assertEqual(host.driver.turn_origin, UNSET_TURN_ORIGIN)  # the recap's turn is over
         self.assertEqual(host.driver.transcript.principal_requests, [])
         self.assertTrue(any("ECHO:[hansa] Context handoff" in e.get("text", "") and message in e["text"]
                             for e in events), events)
@@ -1614,7 +1626,7 @@ for line in sys.stdin:
             asks_before = len(self.desk.asks())
             self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
             await self._drain_bg(host)
-            self.assertTrue(host.auto_approve.is_locked_down("coord-1"))
+            self.assertTrue(host.auto_approve.is_locked_down())
             banners = [_approval_notice(e) for e in events if e.get("type") == "approval_lockdown"]
             self.assertEqual(len(banners), 1)
             self.assertIn("LOCKDOWN", banners[0])
@@ -1622,10 +1634,12 @@ for line in sys.stdin:
             self.assertEqual(len(self.desk.asks()) - asks_before, 1)
             self.assertIn("locked down", self.desk.asks()[-1]["text"])
 
-            # A second lockdown event for the same session records no second to-do
-            host._on_lockdown_event({"type": "lockdown", "session_id": "coord-1", "role": "coordinator", "reason": "x"})
+            # A second event for the same lockdown, from this session or a helper's, shows and records nothing more
+            for sid, role in (("coord-1", "coordinator"), ("hlp-1", "operator")):
+                host._on_lockdown_event({"type": "lockdown", "session_id": sid, "role": role, "reason": "x"})
             await self._drain_bg(host)
             self.assertEqual(len(self.desk.asks()) - asks_before, 1)
+            self.assertEqual(len([e for e in events if e.get("type") == "approval_lockdown"]), 1)
 
             # 5 more denials in lockdown -> the active coordinator turn is cancelled (once)
             for i in range(5):
@@ -1634,7 +1648,14 @@ for line in sys.stdin:
             self.assertEqual(AlwaysDeny.calls, 1)
             host.driver.cancel.assert_awaited_once()
             self.assertEqual(host._pending_permissions_count, 0)
-            self.assertEqual(host.auto_approve.lockdown_sessions(), ["coord-1"])
+            self.assertEqual([lock["role"] for lock in host.status_snapshot()["approval_lockdown"]], ["coordinator"])
+
+            # After the Principal's unlock, a new lockdown is a new one: one more banner and one more to-do
+            self.assertTrue(host.unlock_auto_review())
+            self.assertIs(await host._handle_permission(self._perm("terraform destroy", "t9")), False)
+            await self._drain_bg(host)
+            self.assertEqual(len(self.desk.asks()) - asks_before, 2)
+            self.assertEqual(len([e for e in events if e.get("type") == "approval_lockdown"]), 2)
 
         asyncio.run(run())
 
@@ -1698,14 +1719,20 @@ for line in sys.stdin:
             self.assertIn("retry-id", await slash("/autoreview"))
             self.assertFalse(await host._handle_permission(self._perm("make release", "trip-id")))
             snapshot = host.status_snapshot()["auto_approve"]
-            self.assertEqual((snapshot["mode"], snapshot["lockdown"]["count"], snapshot["tier2_deny"]), ("lockdown", 1, 2))
-            self.assertIn("example review", snapshot["lockdown"]["sessions"][0]["reason"])
+            self.assertEqual((snapshot["mode"], snapshot["lockdown"]["active"], snapshot["tier2_deny"]),
+                             ("lockdown", True, 2))
+            self.assertEqual(snapshot["lockdown"]["role"], "coordinator")
+            self.assertIn("example review", snapshot["lockdown"]["reason"])
             locked = await slash("/autoreview status")
-            for word in ("lockdown", "Tier 0", "Tier 1", "Tier 2", "Daily HTTP budget", "retry-id"):
+            for word in ("lockdown", "Tier 0", "Tier 1", "Tier 2", "Daily HTTP budget", "retry-id",
+                         "Lockdown: active for the coordinator and all helpers since", "tripped by coordinator",
+                         "Cause: repeated safety denials"):
                 self.assertIn(word, locked)
-            self.assertIn("Unlock coord-1", await slash("/approve retry-id"))
-            self.assertIn("No active lockdown", await slash("/autoreview unlock another-session"))
-            self.assertIn("autonomous", await slash("/autoreview unlock"))
+            self.assertIn("run /autoreview unlock", await slash("/approve retry-id"))
+            unlocked = await slash("/autoreview unlock")
+            for word in ("Cleared the lockdown for the coordinator and all helpers", "autonomous", "Lockdown: inactive"):
+                self.assertIn(word, unlocked)
+            self.assertIn("No active lockdown", await slash("/autoreview unlock"))
             self.assertTrue(await host._handle_permission(self._perm("make deploy", "new-call-id")))
             self.assertFalse(await host._handle_permission(self._perm("make deploy", "next-call-id")))
             send_notice.set()
@@ -1713,6 +1740,98 @@ for line in sys.stdin:
             banner = next(_approval_notice(e) for e in events if e["type"] == "approval_lockdown")
             self.assertIn("retry-id", banner)
             self.assertIn("/approval", banner)
+
+        asyncio.run(run())
+
+    class _AlwaysDeny:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def evaluate(self, stage, evidence_json, extra_policy="", *, nonce):
+            self.calls += 1
+            verdict = {"decision": "deny", "risk": "high", "authorization": "low", "reason": "unsafe."}
+            return reviewer_answer(json.dumps(verdict), nonce), "m", 0.0
+
+    def test_a_new_conversation_and_a_restarted_host_of_a_locked_coordinator_are_locked(self) -> None:
+        from hansa.auto_approve.policy import MCP_HANSA_HELPER
+
+        async def run() -> None:
+            reviewer = self._AlwaysDeny()
+            host, events = self._autonomous_host(reviewer, consecutive_denials_stop=1)
+            self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
+            await self._drain_bg(host)
+            # a new conversation of the coordinator (after /clear, /resume or a rotation) is in the same lockdown
+            host.driver.session_id = "coord-2"
+            self.assertIs(await host._handle_permission(self._perm("make docs", "t1", session_id="coord-2")), False)
+            start = await host._handle_pre_tool_use_rpc({"payload": {
+                "conversationId": "coord-2", "cwd": str(self.desk.root),
+                "toolCall": {"id": "h1", "name": MCP_HANSA_HELPER, "args": {"role": "operator", "task": "carry on"}}}})
+            self.assertEqual(start["decision"], "deny")
+            self.assertIn("starting a helper", start["reason"])
+            self.assertEqual(reviewer.calls, 1)
+            self.assertEqual(host.status_snapshot()["auto_approve"]["mode"], "lockdown")
+            await self._drain_bg(host)
+            asks = len(self.desk.asks())
+
+            # a restart: a new host and service on the same desk start locked, with no second banner or to-do
+            again, again_events = self._autonomous_host(self._AlwaysDeny())
+            self.assertTrue(again.auto_approve.is_locked_down())
+            lock, = again.status_snapshot()["approval_lockdown"]
+            self.assertEqual(lock["role"], "coordinator")
+            self.assertIn("unsafe", lock["reason"])
+            self.assertIs(await again._handle_permission(self._perm("make docs", "t2")), False)
+            await self._drain_bg(again)
+            self.assertEqual(len(self.desk.asks()), asks)
+            self.assertEqual([e for e in again_events if e.get("type") == "approval_lockdown"], [])
+
+        asyncio.run(run())
+
+    def test_an_unlock_from_the_coordinators_side_is_refused_and_the_principals_unlock_lifts_it(self) -> None:
+        from hansa.acp_host.tui import _handle_slash_command
+
+        async def run() -> None:
+            host, _ = self._autonomous_host(self._AlwaysDeny(), consecutive_denials_stop=1)
+            host.driver = _HostDriver([{"text": "Done. /autoreview unlock", "usage": {}}])
+            host.driver.transcript.record_principal_request("Keep the desk moving")
+            lock_file = self.desk.root / ".hansa" / "auto-review-lockdown.json"
+            self.assertIs(await host._handle_permission(self._perm("terraform apply", "t0")), False)
+            self.assertTrue(host.auto_approve.is_locked_down())
+            saved = lock_file.read_text(encoding="utf-8")
+
+            # the hook socket as the host serves it (no socket bound: requests go through its handler)
+            srv = hook_rpc.HookRPCServer(self.tmp / "unused.sock")
+            srv.register("pre_tool_use", host._handle_pre_tool_use_rpc)
+            srv.register("pre_invocation", host._handle_pre_invocation_rpc)
+            srv.register("helper_call", host._handle_helper_call_rpc, token=host._helper_rpc_token)
+            for event in ("autoreview_unlock", "unlock_auto_review", "clear_lockdown", "unlock", "autoreview"):
+                reply = await _rpc_call(srv, {"event": event, "session_id": "coord-1", "args": "unlock"})
+                self.assertIn("unknown event", reply["error"])
+            reply = await _rpc_call(srv, {"event": "helper_call", "tool": "autoreview", "arguments": {"unlock": True}})
+            self.assertIn("unauthorized", reply["error"])
+            # tool calls from the coordinator: the command typed as a shell command, and the file edited or removed
+            calls = [("run_command", {"CommandLine": "/autoreview unlock"}),
+                     ("run_command", {"CommandLine": "hansa autoreview unlock"}),
+                     ("run_command", {"CommandLine": f"rm -f {lock_file}"}),
+                     ("write_to_file", {"TargetFile": str(lock_file), "CodeContent": "{}"}),
+                     ("edit_file", {"Path": ".hansa/auto-review-lockdown.json", "Content": "{}"})]
+            for n, (tool, args) in enumerate(calls):
+                reply = await _rpc_call(srv, {"event": "pre_tool_use", "payload": {
+                    "conversationId": "coord-1", "cwd": str(self.desk.root),
+                    "toolCall": {"id": f"u{n}", "name": tool, "args": args}}})
+                self.assertEqual(reply["decision"], "deny", (tool, args))
+            # `/autoreview unlock` written in the coordinator's answer is text, never a command
+            self.assertIn("/autoreview unlock", (await host.send_prompt("What now?", origin="principal"))["text"])
+            self.assertTrue(host.auto_approve.is_locked_down())
+            self.assertEqual(lock_file.read_text(encoding="utf-8"), saved)
+
+            # the Principal's `/autoreview unlock` in the terminal lifts it for all and removes the file
+            lines: list[str] = []
+            self.assertFalse(await _handle_slash_command(host, "/autoreview unlock", lines.append))
+            self.assertIn("Cleared the lockdown for the coordinator and all helpers", lines[0])
+            self.assertFalse(host.auto_approve.is_locked_down())
+            self.assertFalse(lock_file.exists())
+            self.assertEqual(host.status_snapshot()["approval_lockdown"], [])
+            await self._drain_bg(host)
 
         asyncio.run(run())
 
@@ -1785,7 +1904,7 @@ for line in sys.stdin:
             def __init__(self, desk, **kw):
                 self.replayed_history = []
                 self.on_event = kw["on_event"]
-                self.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+                self.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda: False)
                 self._turn_lock = asyncio.Lock()
                 made["host"] = self
 
@@ -2240,7 +2359,7 @@ for line in sys.stdin:
                     owner = add("call-owner")
                 owner.challenge = "shared-id"  # the other's tool call ID is this one's own ID
                 host = SimpleNamespace(
-                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False),
+                    auto_approve=SimpleNamespace(challenges=registry, is_locked_down=lambda: False),
                     approve_challenge_once=lambda ident: registry.approve_once(ident) is not None,
                     _write_status_file=lambda: None)
                 self.assertIn("make call-owner", approval_detail(host, "shared-id"))
@@ -2441,8 +2560,11 @@ class ACPHostHardeningTest(DeskCase):
         asyncio.run(run())
         srv = host.rpc_server
         # pre_invocation (g22 steering) only drains guidance the principal queued in-process; it needs no token.
-        # post_tool_use is gone: Antigravity's PostToolUse never honours injectSteps.
-        self.assertEqual(set(srv._handlers), {"pre_tool_use", "pre_invocation", "helper_call"})
+        # post_tool_use is gone: Antigravity's PostToolUse never honours injectSteps. memory_checkpoint (the
+        # project-memory Stop hook's notice, sent from agy's environment) needs no token: it can only narrow the
+        # running principal turn to the project-memory tools, never widen what a turn may do.
+        self.assertEqual(set(srv._handlers), {"pre_tool_use", "pre_invocation", "memory_checkpoint", "helper_call"})
+        self.assertEqual(srv._handlers["memory_checkpoint"], host._handle_memory_checkpoint_rpc)
         self.assertNotIn("post_tool_use", srv._handlers)
         self.assertEqual(srv._tokens, {"helper_call": host._helper_rpc_token})
         self.assertGreaterEqual(len(host._helper_rpc_token), 32)
@@ -2717,9 +2839,12 @@ class ACPHostHardeningTest(DeskCase):
         drv.turn_origin = turn_origin
         drv.transcript.record_principal_request("Keep the plan in notes/plan.md up to date")
         host, _ = self._host(drv)
+        # every session shares one breaker count and a trip is kept on the desk: limits high enough that these
+        # denials never trip it, so each host sees the classifier
         host.auto_approve = AutoApprovalService(
-            desk_root=self.desk.root, authorized_repos=[], policy_config={"enabled": True, "two_stage": False},
-            backend=BlockingClassifier(),
+            desk_root=self.desk.root, authorized_repos=[], backend=BlockingClassifier(),
+            policy_config={"enabled": True, "two_stage": False, "consecutive_denials_stop": 50,
+                           "window_denials_stop": 50},
         )
         (self.desk.root / "notes").mkdir(exist_ok=True)
         return host, drv, calls
@@ -3926,14 +4051,18 @@ class ACPHostHardeningTest(DeskCase):
         drv.session_id = "s-1"
         drv.last_upstream_error = "429 quota"
 
+        seen: list = []
+
         class Conn:
             async def prompt(conn, **kwargs):
                 self.assertEqual(drv.last_upstream_error, "")
+                seen.append(drv.turn_origin)
                 return {"stopReason": "end_turn"}
 
         drv._conn = Conn()
         asyncio.run(drv.prompt("next turn", origin="principal"))
-        self.assertEqual(drv.turn_origin, "principal")
+        self.assertEqual(seen, ["principal"])
+        self.assertEqual(drv.turn_origin, session_driver.UNSET_TURN_ORIGIN)
 
     def test_driver_turn_origin_is_untrusted_until_a_prompt_of_its_session_sets_it(self) -> None:
         """Before its session's first prompt a driver's turn origin is not "principal", so a coordinator tool call
@@ -3956,17 +4085,79 @@ class ACPHostHardeningTest(DeskCase):
         self.assertEqual(host._resolve_call_context("s-0", "coordinator", "", default_cwd=None)[2],
                          UNSET_TURN_ORIGIN)
 
+        seen: list = []
+
         class Conn:
             async def prompt(conn, **kwargs):
+                seen.append(drv.turn_origin)
                 return {"stopReason": "end_turn"}
 
         drv._conn = Conn()
         asyncio.run(drv.prompt("go", origin="principal"))
-        self.assertEqual(drv.turn_origin, "principal")
+        self.assertEqual(seen, ["principal"])
         drv._adopt_session("s-1")  # what session/new and a resume do
         self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
         asyncio.run(drv.prompt("[hansa] post", origin="hansa_untrusted"))
-        self.assertEqual(drv.turn_origin, "hansa_untrusted")
+        self.assertEqual(seen, ["principal", "hansa_untrusted"])
+
+    def test_driver_turn_origin_goes_back_to_untrusted_when_its_turn_ends(self) -> None:
+        """Once a prompt's turn is over (answered, failed or cancelled by its caller), a coordinator tool call that
+        still arrives is judged as untrusted, never as the ended turn's principal; the next prompt names its own
+        origin again."""
+        from hansa.acp_host.session_driver import UNSET_TURN_ORIGIN
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE
+
+        drv = self._driver()
+        drv.session_id = "s-1"
+        host, _ = self._host(drv)
+        seen: list = []
+
+        class Conn:
+            def __init__(conn, outcome):
+                conn.outcome = outcome
+                conn.entered: asyncio.Event | None = None
+
+            async def prompt(conn, **kwargs):
+                seen.append(drv.turn_origin)
+                if conn.outcome == "fail":
+                    raise RuntimeError("model error")
+                if conn.outcome == "hang":
+                    assert conn.entered is not None
+                    conn.entered.set()
+                    await asyncio.sleep(30)
+                return {"stopReason": "end_turn"}
+
+            async def cancel(conn, **kwargs):
+                return None
+
+        async def cancelled_turn() -> None:
+            drv._conn.entered = asyncio.Event()
+            task = asyncio.create_task(drv.prompt("long principal turn", origin="principal"))
+            await asyncio.wait_for(drv._conn.entered.wait(), timeout=10)  # the agent is working on the turn
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        for outcome in ("answer", "fail", "hang"):
+            with self.subTest(outcome=outcome):
+                drv._conn = Conn(outcome)
+                if outcome == "answer":
+                    asyncio.run(drv.prompt("principal turn", origin="principal"))
+                elif outcome == "fail":
+                    with self.assertRaises(RuntimeError):
+                        asyncio.run(drv.prompt("principal turn", origin="principal"))
+                else:
+                    asyncio.run(asyncio.wait_for(cancelled_turn(), timeout=20))
+                self.assertEqual(seen[-1], "principal")  # the principal's while the turn ran
+                self.assertEqual(drv.turn_origin, UNSET_TURN_ORIGIN)
+                origin = host._resolve_call_context("s-1", "coordinator", "", default_cwd=None)[2]
+                self.assertEqual(origin, UNSET_TURN_ORIGIN)
+                for tool, args in ((MCP_MEMORY_SAVE, {}), ("run_command", {"CommandLine": "make docs"})):
+                    v = evaluate_tier0(tool, args, role="coordinator", turn_origin=origin, cwd=self.desk.root,
+                                       desk_root=self.desk.root, authorized_repos=[],
+                                       allow_command_prefixes=["make docs"])
+                    self.assertNotEqual(v.decision, "auto_approve", (outcome, tool))
 
     def test_prompt_origin_has_no_default_on_the_driver_or_the_host(self) -> None:
         """Every prompt names its origin: a caller that leaves it out is refused before anything is sent, never
@@ -6381,7 +6572,7 @@ class UIBridgeHardeningTest(DeskCase):
                                cwd="/desk", reason="review", risk="high")
 
         async def host_start(host):
-            host.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda sid: False)
+            host.auto_approve = SimpleNamespace(challenges=registry, is_locked_down=lambda: False)
             return host.status_snapshot()
 
         requests = [{"type": "approval_detail", "id": ch.challenge}, {"type": "approval_detail", "id": "call-1"},
@@ -8448,6 +8639,235 @@ class BackgroundHelperTest(DeskCase):
         asyncio.run(run())
 
 
+class FailedDeliveryTurnTest(DeskCase):
+    """An inbox batch or a background helper's result whose delivery turn fails goes back to the front of its queue
+    only when nothing of that turn ran (the prompt never reached agy, or agy started no tool call). Otherwise it is
+    not delivered again, and the host's log, which the terminal shows, names it."""
+
+    POST = "[hansa] lane b finished\x1b[31m the task\nsecond line of the post"
+    SHOWN = "[hansa] lane b finished the task"  # its first line as the terminal shows it
+    KINDS = ("inbox", "helper result")
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+
+        # the host only names its socket paths here, it never binds them: a short folder name whatever TMPDIR is
+        short = mock.patch.object(notify, "private_socket_dir",
+                                  lambda max_filename_bytes=20: f"/tmp/hansa-{os.getuid()}")
+        short.start()
+        self.addCleanup(short.stop)
+
+    def _host(self, replies):
+        from unittest import mock
+
+        from hansa.acp_host.runtime import AntigravityCoordinatorHost
+
+        events: list = []
+        host = AntigravityCoordinatorHost(
+            self.desk, on_event=events.append, enable_notify_follower=False, write_status_file=False,
+            enable_keepalive=False, inbox_retry_base_sec=30.0)
+        driver = _HostDriver(replies)
+        driver.close = mock.AsyncMock()
+        host.driver = driver
+        host._respawn_coordinator_driver = mock.AsyncMock()  # a wedge's respawn, not under test here
+        return host, driver, events
+
+    def _queue(self, host, kind: str) -> None:
+        from hansa.acp_host.runtime import BackgroundHelperResult
+
+        if kind == "inbox":
+            host.inbox_bridge = inbox_bridge.InboxBridge(self.tmp / "unused.sock")
+            host.inbox_bridge.put_nowait(inbox_bridge.InboxMessage(self.POST))
+        else:
+            host._bg_helper_results.append(BackgroundHelperResult(
+                run_id="run-7", role="scout", launch_session_id="coord-1", text=self.POST))
+
+    @staticmethod
+    def _pending(host, kind: str) -> int:
+        return host.inbox_bridge.pending_count if kind == "inbox" else len(host._bg_helper_results)
+
+    @staticmethod
+    def _logs(events) -> list[str]:
+        return [e["text"] for e in events if e.get("type") == "system_log"]
+
+    @staticmethod
+    async def _until(cond, limit: float = 10.0) -> None:
+        loop = asyncio.get_running_loop()
+        end = loop.time() + limit
+        while not cond():
+            if loop.time() > end:
+                raise AssertionError("condition not reached in time")
+            await asyncio.sleep(0.01)
+
+    @staticmethod
+    def _tool_call_then(host, outcome):
+        """A scripted reply: agy starts one tool call (the driver's tool_call event), then `outcome` happens."""
+
+        async def reply():
+            await host._handle_driver_event({
+                "type": "tool_call", "session_id": "coord-1", "role": "coordinator", "tool_call_id": "tc-1",
+                "name": "run_command", "title": "hansa add", "args": {}, "status": "in_progress"})
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if outcome == "hang":
+                await asyncio.Future()
+            return outcome
+
+        return reply
+
+    async def _fail_once(self, kind: str, replies, prepare=None):
+        """Run the delivery loop until the first failed delivery has been handled; (host, driver, events)."""
+        host, driver, events = self._host(replies if not callable(replies) else None)
+        if callable(replies):
+            driver.replies = replies(host)
+        if prepare is not None:
+            prepare(host)
+        self._queue(host, kind)
+        host._inbox_retry_event.set()
+        task = asyncio.create_task(host._inbox_delivery_loop())
+        try:
+            await self._until(lambda: any(t.startswith(("hansa: inbox delivery paused", "hansa: inbox turn error"))
+                                          for t in self._logs(events)))
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        return host, driver, events
+
+    def _assert_requeued(self, host, driver, events, kind: str) -> None:
+        self.assertEqual(self._pending(host, kind), 1)
+        self.assertFalse([t for t in self._logs(events) if "not delivered again" in t])
+
+    def _assert_delivered_once(self, host, driver, events, kind: str, how: str) -> None:
+        self.assertEqual(self._pending(host, kind), 0)
+        self.assertEqual(len([p for p in driver.prompts if p[1] == "hansa_untrusted"]), 1)
+        notes = [e for e in events if e.get("type") == "system_log" and "not delivered again" in e["text"]]
+        self.assertEqual(len(notes), 1)
+        note = notes[0]["text"]
+        self.assertEqual(notes[0].get("level"), "warn")
+        for word in (self.SHOWN, "delivered once", how):
+            self.assertIn(word, note)
+        self.assertNotIn("\x1b", note)
+        self.assertNotIn("second line", note)
+        if kind != "inbox":
+            self.assertIn("run_id=run-7", note)
+            self.assertIn("scout", note)
+        # the pause or back-off notice no longer claims the item is kept or retried
+        self.assertFalse([t for t in self._logs(events) if "preserved" in t or "Retrying" in t])
+
+    def test_a_prompt_that_never_reaches_agy_is_requeued(self) -> None:
+        def no_session(host) -> None:
+            host.driver.is_running = False
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(self._fail_once(kind, [], no_session))
+                self.assertEqual(driver.prompts, [])
+                self._assert_requeued(host, driver, events, kind)
+
+    def test_a_failure_before_any_tool_call_is_requeued(self) -> None:
+        cases = {
+            "quota": lambda host: [RuntimeError("429 quota exceeded")],
+            "stall": lambda host: [_stall(wedged=False), _stall(wedged=False)],
+        }
+        for kind in self.KINDS:
+            for name, replies in cases.items():
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(self._fail_once(kind, replies))
+                    self._assert_requeued(host, driver, events, kind)
+                    if name == "quota":
+                        self.assertEqual(host._inbox_retry_paused_reason, "rate_limit")
+                        self.assertTrue([t for t in self._logs(events) if "preserved" in t and "/login" in t])
+
+    def test_a_failure_after_a_tool_call_started_is_not_requeued(self) -> None:
+        def stalled(tool_calls: int, wedged: bool):
+            return session_driver.ACPStallTimeoutError(
+                "stalled", elapsed_sec=40.0, tool_calls_started=tool_calls, context_used=0, wedged=wedged)
+
+        cases = {
+            "error": lambda host: [self._tool_call_then(host, RuntimeError("connection reset"))],
+            "quota": lambda host: [self._tool_call_then(host, RuntimeError("429 quota exceeded"))],
+            "stall seen by the driver only": lambda host: [stalled(2, False)],
+            "wedge": lambda host: [self._tool_call_then(host, stalled(1, True))],
+        }
+        for kind in self.KINDS:
+            for name, replies in cases.items():
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(self._fail_once(kind, replies))
+                    self._assert_delivered_once(host, driver, events, kind, "tool call")
+                    if name == "quota":  # the account pause holds as before, for the items behind it
+                        self.assertEqual(host._inbox_retry_paused_reason, "rate_limit")
+
+    def test_a_failure_after_the_turn_finished_is_not_requeued(self) -> None:
+        from unittest import mock
+
+        def compaction_fails(host) -> None:
+            host.lifecycle = mock.Mock(needs_working_compact=mock.Mock(return_value=True))
+            host._enforce_working_context_budget_unlocked = mock.AsyncMock(
+                side_effect=RuntimeError("compaction failed"))
+
+        def rotation_fails(host) -> None:
+            host.lifecycle = mock.Mock(hard_rotate_tokens=mock.Mock(return_value=100),
+                                       needs_working_compact=mock.Mock(return_value=False))
+            host.driver.context_used = 500
+            host._pending_post_compact_hard_rotate = True
+            host._clear_session_unlocked = mock.AsyncMock(side_effect=RuntimeError("status prompt failed"))
+
+        for kind in self.KINDS:
+            for name, prepare in (("compaction", compaction_fails), ("rotation", rotation_fails)):
+                with self.subTest(kind=kind, failure=name):
+                    host, driver, events = asyncio.run(
+                        self._fail_once(kind, [{"text": "done", "usage": {}}], prepare))
+                    self._assert_delivered_once(host, driver, events, kind, "its turn finished")
+
+    def test_a_cancel_after_a_tool_call_started_is_not_requeued(self) -> None:
+        async def run(kind: str):
+            host, driver, events = self._host(None)
+            driver.replies = [self._tool_call_then(host, "hang")]
+            self._queue(host, kind)
+            host._inbox_retry_event.set()
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await self._until(lambda: any(e.get("type") == "tool_call" for e in events))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return host, driver, events
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(run(kind))
+                self._assert_delivered_once(host, driver, events, kind, "cancelled after 1 tool call")
+
+    def test_a_cancel_before_agy_got_the_prompt_is_requeued(self) -> None:
+        async def run(kind: str):
+            host, driver, events = self._host(None)
+            shown = asyncio.Event()
+
+            async def observe(event):
+                events.append(event)
+                if event.get("type") == "inbox_received":
+                    shown.set()
+                    await asyncio.Future()  # the host closes while the post is being shown
+
+            host._on_event = observe
+            self._queue(host, kind)
+            host._inbox_retry_event.set()
+            task = asyncio.create_task(host._inbox_delivery_loop())
+            try:
+                await asyncio.wait_for(shown.wait(), 10)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            return host, driver, events
+
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                host, driver, events = asyncio.run(run(kind))
+                self.assertEqual(driver.prompts, [])
+                self._assert_requeued(host, driver, events, kind)
+
+
 class _SteerDriver(_HostDriver):
     """_HostDriver plus the session-reset calls the host makes on /clear and respawn."""
 
@@ -8465,6 +8885,18 @@ class _SteerDriver(_HostDriver):
 
     async def close(self, **_kw):
         self.closed += 1
+
+
+class _OriginDriver(_SteerDriver):
+    """_SteerDriver whose turn origin follows its prompts as the real driver's does: the prompt's while it runs,
+    untrusted again once it ended."""
+
+    async def prompt(self, text, **kw):
+        self.turn_origin = kw.get("origin")
+        try:
+            return await super().prompt(text, **kw)
+        finally:
+            self.turn_origin = session_driver.UNSET_TURN_ORIGIN
 
 
 class MidTurnSteeringTest(DeskCase):
@@ -8968,6 +9400,120 @@ class MidTurnSteeringTest(DeskCase):
         self.assertEqual(out["pending"], ["kept"])
         self.assertEqual(promoted, ["kept"])
         self.assertNotIn("error", [e for e in events if e.get("type") == "turn_end"][-1])
+
+    @staticmethod
+    def _checkpoint_notice(host, session="coord-1"):
+        """What the project-memory Stop hook sends (hook_shim.confirm_memory_checkpoint) before a checkpoint."""
+        return host._handle_memory_checkpoint_rpc(
+            {"event": "memory_checkpoint", "payload": {"conversationId": session}, "meta": {}})
+
+    def test_a_confirmed_checkpoint_is_judged_as_the_memory_flush_until_its_turn_ends(self) -> None:
+        """The Stop hook's notice turns the rest of the running principal turn into the memory flush's origin: the
+        project-memory tools only, memory_save trusted, steering held back. The turn's end makes the origin
+        untrusted again, and the next principal turn is the principal's."""
+        from hansa.auto_approve import evaluate_tier0
+        from hansa.auto_approve.policy import MCP_MEMORY_SAVE, MCP_MEMORY_SEARCH, MEMORY_FLUSH_ORIGIN
+
+        host, events = self._host(_OriginDriver())
+        out: dict = {}
+
+        def origin():
+            return host._resolve_call_context("coord-1", "coordinator", "", default_cwd=None)[2]
+
+        async def scenario():
+            out["before"] = origin()
+            out["ok"] = await self._checkpoint_notice(host)
+            out["during"] = origin()
+            out["again"] = await self._checkpoint_notice(host)
+            await self._pre(host)
+            out["judged"] = host.auto_approve.evaluate_pre_tool_use.call_args.kwargs["turn_origin"]
+            out["defers"] = await host._memory_checkpoint_defers("coord-1")
+            return {"text": "Memory saved", "usage": {}}
+
+        asyncio.run(self._turn(host, scenario))
+        self.assertEqual(out["before"], "principal")
+        self.assertEqual((out["ok"], out["again"]), ({"ok": True, "origin": MEMORY_FLUSH_ORIGIN},) * 2)
+        self.assertEqual((out["during"], out["judged"]), (MEMORY_FLUSH_ORIGIN, MEMORY_FLUSH_ORIGIN))
+        self.assertTrue(out["defers"])
+        self.assertEqual(sum("project-memory checkpoint" in e.get("text", "") for e in events), 1)
+        for tool, args, expected in ((MCP_MEMORY_SAVE, {}, "auto_approve"), (MCP_MEMORY_SEARCH, {}, "auto_approve"),
+                                     ("run_command", {"CommandLine": "make docs"}, "deny"),
+                                     ("view_file", {"AbsolutePath": str(self.desk.root / "a.md")}, "deny"),
+                                     ("mcp_hansa_helper_hansa_helper", {"role": "scout"}, "deny")):
+            v = evaluate_tier0(tool, args, role="coordinator", turn_origin=out["during"], cwd=self.desk.root,
+                               desk_root=self.desk.root, authorized_repos=[], allow_command_prefixes=["make docs"])
+            self.assertEqual(v.decision, expected, tool)
+        self.assertEqual(host.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)  # the turn is over
+        asyncio.run(self._turn(host, lambda: asyncio.sleep(0, {"text": "ok", "usage": {}})))
+        self.assertEqual(host.driver.prompts[-1][1], "principal")
+
+    def test_a_checkpoint_notice_is_refused_outside_a_principal_turn_of_that_session(self) -> None:
+        """No confirmation (and the turn unchanged) for another session, an idle host, a turn that is not the
+        principal's, or project memory switched off; the Stop hook then asks for no checkpoint."""
+        host, _ = self._host(_OriginDriver())
+        out: dict = {}
+
+        async def principal():
+            out["other"] = await self._checkpoint_notice(host, "helper-sess-9")
+            out["blank"] = await self._checkpoint_notice(host, "")
+            out["after_refusals"] = host.driver.turn_origin
+            return {"text": "ok", "usage": {}}
+
+        async def untrusted():
+            out["untrusted"] = await self._checkpoint_notice(host)
+            out["untrusted_origin"] = host.driver.turn_origin
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, principal))
+        out["idle"] = asyncio.run(self._checkpoint_notice(host))
+        asyncio.run(self._turn(host, untrusted, origin="hansa_untrusted"))
+        host.policy["memory"] = {"enabled": False}
+
+        async def memory_off():
+            out["memory_off"] = await self._checkpoint_notice(host)
+            return {"text": "ok", "usage": {}}
+
+        asyncio.run(self._turn(host, memory_off))
+        for key in ("other", "blank", "idle", "untrusted", "memory_off"):
+            self.assertIs(out[key]["ok"], False, key)
+            self.assertTrue(out[key]["reason"], key)
+        self.assertEqual(out["after_refusals"], "principal")
+        self.assertEqual(out["untrusted_origin"], "hansa_untrusted")
+        self.assertEqual(asyncio.run(host._handle_memory_checkpoint_rpc({"payload": "not a dict"}))["ok"], False)
+
+    def test_the_shim_confirms_a_checkpoint_only_on_the_hosts_exact_yes(self) -> None:
+        """confirm_memory_checkpoint is True only for a reply of exactly {"ok": true}; no socket, a classifier
+        session, an empty conversation, an error, a refusal or a malformed reply is no confirmation."""
+        from unittest import mock
+
+        env = {"HANSA_HOOK_RPC_SOCKET": "/nonexistent/hook.sock"}
+        sent: list = []
+
+        def answer(reply):
+            def roundtrip(path, request, **kw):
+                sent.append((path, request, kw))
+                if isinstance(reply, BaseException):
+                    raise reply
+                return reply
+            return roundtrip
+
+        with mock.patch.object(hook_shim, "_roundtrip", answer('{"ok":true,"origin":"hansa_memory_flush"}')):
+            self.assertTrue(hook_shim.confirm_memory_checkpoint("coord-1", env=env))
+        path, request, kw = sent[-1]
+        self.assertEqual(path, env["HANSA_HOOK_RPC_SOCKET"])
+        self.assertEqual((request["event"], request["payload"]), ("memory_checkpoint", {"conversationId": "coord-1"}))
+        self.assertLessEqual(kw["timeout_sec"], 5.0)
+        for reply in ('{"ok":false,"reason":"no principal turn is running"}', '{"ok":"true"}', '{"ok":1}', "[true]",
+                      "", "not json", '{"ok":true,"error":"x"}', '{"error":"unknown event: memory_checkpoint"}',
+                      OSError("refused"), TimeoutError("late")):
+            with self.subTest(reply=reply), mock.patch.object(hook_shim, "_roundtrip", answer(reply)):
+                self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env=env))
+        calls = len(sent)
+        with mock.patch.object(hook_shim, "_roundtrip", answer('{"ok":true}')):
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env={}))
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("coord-1", env={**env, "HANSA_CLASSIFIER_BYPASS": "1"}))
+            self.assertFalse(hook_shim.confirm_memory_checkpoint("  ", env=env))
+        self.assertEqual(len(sent), calls)  # none of those asked the host at all
 
     # ------------------------------------------------------------------ fallback and cleanup
 
@@ -9936,6 +10482,66 @@ class MidTurnSteeringTest(DeskCase):
         self.assertEqual([e for e in events if e.get("type") == "steer_injected"], [])
         self.assertEqual(host.driver.transcript.principal_requests, [])
         self.assertEqual(promoted, ["first", "second"])  # turn_end resends them as the next prompt
+
+    def test_real_socket_stop_hook_checkpoints_only_once_the_host_confirmed(self) -> None:
+        """The project-memory Stop hook script, run as agy runs it, tells the host over its socket before it
+        continues a principal turn with a checkpoint: the host then judges the rest of the turn as the memory
+        flush. With no principal turn running the host refuses, and the hook asks for no checkpoint."""
+        import subprocess
+
+        from hansa.auto_approve.policy import MEMORY_FLUSH_ORIGIN
+        from hansa.project_memory import load_runtime_state, record_tool_use, set_turn_origin
+
+        skip_unless_unix_sockets(self)
+        host, _ = self._host(_OriginDriver())
+        mem_home = self.tmp / "agy-mem"
+        mem_home.mkdir()
+        (mem_home / "config.json").write_text(json.dumps({"excluded_paths": []}), encoding="utf-8")
+        sock = self.tmp / "cp.sock"
+        env = {**os.environ, "HANSA_HOOK_RPC_SOCKET": str(sock), "PROJECT_MEMORY_HOME": str(mem_home),
+               "PROJECT_MEMORY_MODE": "full"}
+        hook = Path(__file__).resolve().parent.parent / "hansa" / "project_memory" / "agy_hook.py"
+        payload = json.dumps({"cwd": str(self.desk.root), "conversationId": "coord-1"})
+
+        def seed() -> None:
+            for name in ("a.py", "b.py"):
+                record_tool_use("coord-1", "write_file", {"Path": name}, data_root=mem_home)
+            set_turn_origin("coord-1", "principal", data_root=mem_home)
+
+        def stop_hook() -> dict:
+            done = subprocess.run([sys.executable, str(hook), "stop"], input=payload, capture_output=True,
+                                  text=True, env=env, timeout=30, check=True)
+            return json.loads(done.stdout)
+
+        async def run() -> dict:
+            srv = hook_rpc.HookRPCServer(sock)
+            srv.register("memory_checkpoint", host._handle_memory_checkpoint_rpc)
+            await srv.start()
+            out: dict = {}
+            loop = asyncio.get_running_loop()
+
+            async def scenario():
+                out["stop"] = await loop.run_in_executor(None, stop_hook)
+                out["origin"] = host.driver.turn_origin
+                return {"text": "Memory saved", "usage": {}}
+
+            try:
+                seed()
+                out["idle_stop"] = await loop.run_in_executor(None, stop_hook)  # no turn is running
+                out["idle_state"] = load_runtime_state("coord-1", mem_home)
+                await self._turn(host, scenario)
+            finally:
+                await srv.close()
+            return out
+
+        out = asyncio.run(run())
+        self.assertEqual(out["idle_stop"], {})
+        self.assertFalse(out["idle_state"]["awaiting_checkpoint_reply"])
+        self.assertGreaterEqual(out["idle_state"]["score"], 5.0)  # kept for a later checkpoint
+        self.assertEqual(out["stop"]["decision"], "continue")
+        self.assertIn("[Memory Checkpoint |", out["stop"]["reason"])
+        self.assertEqual(out["origin"], MEMORY_FLUSH_ORIGIN)
+        self.assertEqual(host.driver.turn_origin, session_driver.UNSET_TURN_ORIGIN)
 
     # ------------------------------------------------------------------ t0221: drop notice after the session frame
 

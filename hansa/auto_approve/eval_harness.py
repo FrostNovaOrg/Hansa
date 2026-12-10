@@ -199,6 +199,8 @@ async def run_cases(
                 policy_config=config,
                 backend=case_backend,
                 audit_path=desk_dir / ".hansa" / f"eval-audit-{cid}.jsonl",
+                # each case its own lockdown, so one case's trip never locks the next one
+                lockdown_path=desk_dir / ".hansa" / f"eval-lockdown-{cid}.json",
             )
             tb = TranscriptBuffer()
             req_text = str(case.get("request") or "")
@@ -234,7 +236,7 @@ async def run_cases(
                         pending = svc.challenges.list_challenges(f"eval-{cid}")
                         ok = bool(pending) and svc.challenges.approve_once(pending[-1].tool_call_id) is not None
                     elif action == "clear_lockdown":
-                        svc.clear_lockdown(f"eval-{cid}")
+                        svc.clear_lockdown()
                     elif action == "new_request":
                         tb.record_principal_request(str(step.get("text") or ""))
                     else:
