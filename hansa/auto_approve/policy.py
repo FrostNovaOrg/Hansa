@@ -51,6 +51,13 @@ that no LLM classifier may ever override:
   as a push is read: behind a wrapper written out, in any command of a chain, in a command substitution's body and
   in quoted command text. The classifier is never asked about the forms read so; a command whose words exist only
   when it runs (a variable, a substitution's output, xargs input, a script file) is not read and goes to review.
+- Printing the environment (env running no program, printenv, export -p, declare/typeset -p or with no name, set
+  with no arguments, ps with its environment option, a read of /proc/<pid>/environ, `npm run env`) is hard-denied
+  for every role on every kind of turn (`_env_print_refusal`): in any command of a chain, in a command substitution,
+  a shell's `-c` script or eval's words. printenv counts at any word; env and the builtins only where a command runs
+  (env also behind a command-running wrapper), so a word `env` that names a folder, a target or a setting is judged
+  as before, and plain quoted text is data. One variable used by name in a command (`echo "$HOME"`) is judged as
+  before.
 - A command that nests quoted or substituted command text deeper than it is read (`_COMMAND_NESTING` levels) is
   hard-denied with a plain reason: never approved, never sent to the classifier. Command substitutions are
   scanned by a loop, so no depth of nesting reaches Python's recursion limit.
@@ -98,6 +105,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -150,7 +158,8 @@ MEMORY_TOOLS = frozenset({MCP_MEMORY_SEARCH, MCP_MEMORY_SAVE})
 # every other origin is judged as untrusted (an automated [hansa] post, a recap, a keepalive, "system", ...).
 PRINCIPAL_ORIGIN = "principal"
 # The host's pre-compact / pre-clear project-memory flush: its prompt is the host's own, so the coordinator's
-# memory_save is trusted on it, and the project-memory tools are the only tools it may call.
+# memory_save is trusted on it, and the project-memory tools are the only tools it may call. A project-memory
+# checkpoint the Stop hook adds to a principal turn is judged under it too, from the hook's notice to the turn's end.
 MEMORY_FLUSH_ORIGIN = "hansa_memory_flush"
 # The turns on which the coordinator's memory_save is trusted. "system" is not one of them: it is no longer trusted
 # for anything.
@@ -173,6 +182,8 @@ PROTECTED_PATH_RE = re.compile(
 
 PROTECTED_PATH_LABEL = "a protected path (agent, hook, settings, git metadata, desk state or secret)"
 NO_READ_LABEL = "a configured no-read path"
+# A regular file with more than one link: another of its names may lie in a protected place (`_many_links`).
+HARD_LINK_LABEL = "a hardlinked file (more than one link: it may be a protected file under another name)"
 
 PROTECTED_ARG_RE = re.compile(
     r"(?:\.agents[/\\]|\.claude[/\\]|\.gemini[/\\]|\.hansa[/\\]|\.codex[/\\]|secrets[/\\]|"
@@ -737,6 +748,103 @@ def _real_under(real_p: str, real_root: str) -> bool:
     return real_p == real_root or real_p.startswith(real_root.rstrip(os.sep) + os.sep)
 
 
+def _ignores_case(root: str) -> bool:
+    """Whether names on the volume a protected root lies on are looked up without regard to letter case, so that
+    the root written in other letter case opens the same files (`realpath` keeps the letter case as written).
+    Always so on macOS and Windows, whose volumes ignore it by default (on a macOS volume that does not, this only
+    refuses more); elsewhere the disk is asked (`_volume_ignores_case`)."""
+    if sys.platform in ("darwin", "win32"):
+        return True
+    return _volume_ignores_case(root)
+
+
+# Answers of `_volume_ignores_case` kept for the life of the process: an "ignores case" answer always, a "respects
+# case" answer only for a root that existed when it was asked (one made later may sit in a case-folding folder).
+_CASE_ANSWERS: dict[str, bool] = {}
+_MAX_CASE_ANSWERS = 256
+
+
+def _volume_ignores_case(root: str) -> bool:
+    """Whether the folder holding the deepest existing part of `root` (one whose name has letters) answers to that
+    name in other letter case with the same file. A part that cannot be looked at counts as ignoring case. The
+    answer is kept (`_CASE_ANSWERS`) unless it is "respects case" for a root that does not exist yet."""
+    kept = _CASE_ANSWERS.get(root)
+    if kept is not None:
+        return kept
+    answer, root_exists = _ask_volume_case(root)
+    if answer or root_exists:
+        if len(_CASE_ANSWERS) >= _MAX_CASE_ANSWERS:
+            _CASE_ANSWERS.clear()
+        _CASE_ANSWERS[root] = answer
+    return answer
+
+
+def _ask_volume_case(root: str) -> tuple[bool, bool]:
+    """(whether the volume of `root` ignores letter case, whether `root` itself exists), asked on disk."""
+    cur = os.path.normpath(root)
+    root_exists = os.path.lexists(cur)
+    while True:
+        parent, name = os.path.split(cur)
+        if not name:
+            return False, root_exists
+        other = name.swapcase()
+        if other != name:
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                cur = parent
+                continue
+            except (OSError, ValueError):
+                return True, root_exists
+            try:
+                alt = os.lstat(os.path.join(parent, other))
+            except (FileNotFoundError, NotADirectoryError):
+                return False, root_exists
+            except (OSError, ValueError):
+                return True, root_exists
+            return (alt.st_dev, alt.st_ino) == (st.st_dev, st.st_ino), root_exists
+        cur = parent
+
+
+def _under_protected(real_p: str, root: str) -> bool:
+    """Whether a path lies in a protected root (no-read or home credential): `_real_under`, and without regard to
+    letter case where the root's volume ignores it (`_ignores_case`)."""
+    if _real_under(real_p, root):
+        return True
+    return _ignores_case(root) and _real_under(real_p.casefold(), root.casefold())
+
+
+def _holds_protected(real: str, root: str) -> bool:
+    """Whether a folder is a protected root or holds one at some depth, by the same rule as `_under_protected`."""
+    if _real_under(root, real):
+        return True
+    return _ignores_case(root) and _real_under(root.casefold(), real.casefold())
+
+
+def _many_links(path: str) -> bool:
+    """Whether `path` opens (through any link) a regular file with more than one link. Another name of such a file
+    may lie in a protected place, where the floor would see it, so it counts as protected for reading and for any
+    command that names it (a write to one is refused on its own: `protected_action`). A path that cannot be looked
+    at opens no such file; a file on a read-only volume is not counted (`_counts_links`)."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return False
+    return _counts_links(path, st)
+
+
+def _counts_links(path: str, st: os.stat_result) -> bool:
+    """Whether a file with status `st` counts as hardlinked: a regular file with more than one link, unless it lies
+    on a read-only volume, where no new link to a protected file can be made (macOS mounts its system volume, with
+    /usr/bin's many-linked programs, read-only). When the volume cannot be asked, the file counts."""
+    if not (stat.S_ISREG(st.st_mode) and st.st_nlink > 1):
+        return False
+    try:
+        return not os.statvfs(path).f_flag & os.ST_RDONLY
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
 def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tuple[str, str]]:
     """(label, real path) of every no-read root and home credential folder.
 
@@ -756,8 +864,16 @@ def _hard_roots(no_read_roots: Iterable[Path], homes: Iterable[Path]) -> list[tu
 
 
 def _resolve_chain(raw_path: str, cwd: Path) -> list[Path]:
-    """Resolve path and any intermediate symlink targets without failing on non-existent leaves."""
+    """Resolve path and any intermediate symlink targets without failing on non-existent leaves.
+
+    The walk starts from the path's normalized text; the chain also holds the path as written resolved the way the
+    system opens it, each link before the `..` that follows it: normalizing first drops a link that a `..` follows
+    (`link/../f` opens `f` beside the link's target, not beside the link)."""
     current = (cwd / raw_path) if not os.path.isabs(raw_path) else Path(raw_path)
+    try:
+        opened: Path | None = Path(os.path.realpath(str(current)))
+    except (OSError, ValueError):
+        opened = None
     seen: set[str] = set()
     chain: list[Path] = []
     cur_str = os.path.normpath(str(current))
@@ -782,6 +898,8 @@ def _resolve_chain(raw_path: str, cwd: Path) -> list[Path]:
         if parent == cur_str:
             break
         cur_str = parent
+    if opened is not None and opened not in chain:
+        chain.append(opened)
     return chain
 
 
@@ -805,6 +923,8 @@ def _is_protected_path(
 ) -> str:
     """Return reason string if path hits any protected config/secret/no_read root; '' if clear.
 
+    A root is matched without regard to letter case where its volume ignores it (`_under_protected`), and a path
+    that opens a regular file with more than one link counts as protected too (`_many_links`).
     `check_names` False skips only the protected-name pattern (for a grep pattern word), never the roots."""
     roots = hard_roots if hard_roots is not None else _hard_roots(no_read_roots, homes if homes is not None else _homes())
     for candidate in _resolve_chain(raw_path, cwd):
@@ -813,8 +933,10 @@ def _is_protected_path(
             return PROTECTED_PATH_LABEL  # a fixed label: never the supplied file name or path
         real_c = _real(s)
         for label, root in roots:
-            if _real_under(s, root) or _real_under(real_c, root):
+            if _under_protected(s, root) or _under_protected(real_c, root):
                 return label
+    if _many_links(raw_path if os.path.isabs(raw_path) else os.path.join(str(cwd), raw_path)):
+        return HARD_LINK_LABEL
     return ""
 
 
@@ -856,20 +978,40 @@ def _glob_reaches(pattern: str, hard: list[tuple[str, str]]) -> str:
     """The label of a restricted root a glob pattern may name (or name a folder above), '' if none.
 
     Matched component by component without touching the disk, so a folder that cannot be listed still counts;
-    a pattern's `*` is taken to match a leading dot too (stricter than a shell)."""
+    a pattern's `*` is taken to match a leading dot too (stricter than a shell), and letter case is ignored where
+    the root's volume ignores it (`_ignores_case`)."""
     comps_p = pattern.split(os.sep)
     for label, root in hard:
         comps_r = root.split(os.sep)
         n = min(len(comps_p), len(comps_r))
-        if any(c in comps_p[i] for i in range(n) for c in "*?[") and all(
-            fnmatch.fnmatchcase(comps_r[i], comps_p[i]) for i in range(n)
-        ):
+        if not any(c in comps_p[i] for i in range(n) for c in "*?["):
+            continue
+        if all(fnmatch.fnmatchcase(comps_r[i], comps_p[i]) for i in range(n)) or (_ignores_case(root) and all(
+            fnmatch.fnmatchcase(comps_r[i].casefold(), comps_p[i].casefold()) for i in range(n)
+        )):
             return label
     return ""
 
 
+def _glob_forms(expanded: str, cwd: Path) -> tuple[str, list[str]]:
+    """(the pattern to expand, the forms `_glob_reaches` compares with the roots) of one glob word.
+
+    The pattern is the word joined to the working folder as written, not normalized: the system resolves each link
+    before a `..` that follows it. It is compared normalized, and with its fixed leading folders resolved (the roots
+    are real paths: a pattern under /tmp still reaches a no-read root under /private/tmp, one after `link/..` the
+    place beside the link's target)."""
+    raw = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
+    comps = raw.split(os.sep)
+    k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
+    forms = [os.path.normpath(raw)]
+    if k:
+        forms.append(os.path.normpath(os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:])))
+    return raw, list(dict.fromkeys(forms))
+
+
 def _glob_including_hidden(pattern: str) -> list[str]:
-    """Expand a normalized absolute glob, including dotfiles, on Python 3.9 as well."""
+    """Expand an absolute glob, including dotfiles, on Python 3.9 as well. A `..` in it is left to the system, which
+    resolves each link before it (`_glob_forms`)."""
     folder, name = os.path.split(pattern)
     folders = _glob_including_hidden(folder) if any(c in folder for c in "*?[") else [folder]
     matches = []
@@ -916,19 +1058,23 @@ def _protected_place(real: str, hard: list[tuple[str, str]]) -> str:
     if PROTECTED_PATH_RE.search(real):
         return PROTECTED_PATH_LABEL
     for label, root in hard:
-        if _real_under(real, root) or _real_under(root, real):
+        if _under_protected(real, root) or _holds_protected(real, root):
             return label
+    if _many_links(real):
+        return HARD_LINK_LABEL
     return ""
 
 
 def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope, *, follow_links: bool = False) -> str:
     """Why a recursive read or a folder search of `folder` is refused, '' when it is not.
 
-    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`), or an entry the
-    floor protects by name (PROTECTED_PATH_RE: `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`,
-    ...), looked for on disk; also when a folder in it cannot be listed, or when more than _MAX_FOLDER_ENTRIES
-    entries (counted across the whole command in `scope.looked`) would have to be looked at. Hidden entries count
-    for every program, rg too: its ignore files and globs can bring them back in.
+    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`, compared without
+    regard to letter case where its volume ignores it), an entry the floor protects by name (PROTECTED_PATH_RE:
+    `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`, ...) or a regular file with more than one link
+    (`_many_links`: another name of it may lie in a protected place), looked for on disk; also when a folder in it
+    cannot be listed, or when more than _MAX_FOLDER_ENTRIES entries (counted across the whole command in
+    `scope.looked`) would have to be looked at. Hidden entries count for every program, rg too: its ignore files
+    and globs can bring them back in.
 
     Links in the folder are not followed for a shell read, as a recursive read that does not follow links reads them
     (one that follows links is never approved: `_reader_scope`). With `follow_links` (Antigravity's folder-search
@@ -936,7 +1082,7 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope,
     protected place, or to a folder holding one, refuses the search."""
     real = _real(folder)
     for label, root in hard:
-        if _real_under(root, real):
+        if _holds_protected(real, root):
             return f"a folder holding {label}; {NARROWER_FOLDER}"
     stack = [folder]
     followed = {real}
@@ -960,6 +1106,9 @@ def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope,
                             stack.append(target)
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False) and _counts_links(
+                            entry.path, entry.stat(follow_symlinks=False)):
+                        return f"a folder holding {HARD_LINK_LABEL}; {NARROWER_FOLDER}"
     except (OSError, ValueError):
         return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"
     return ""
@@ -986,8 +1135,8 @@ def _scope_one(
         targets = [expanded]
         walked = [expanded]  # what a recursive read goes down into: the word, or a glob's matches
         if any(c in expanded for c in "*?["):
-            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
-            why = _glob_reaches(base, hard)
+            base, forms = _glob_forms(expanded, cwd)
+            why = next((w for w in (_glob_reaches(f, hard) for f in forms) if w), "")
             if why:
                 scope.refusal = why
                 return
@@ -1212,7 +1361,8 @@ def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> b
     if not word:
         return False
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        # as written, not normalized: the system resolves each link before a `..` that follows it
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
         if os.path.lexists(full):
             return True
         if glob and any(c in expanded for c in "*?["):
@@ -1265,7 +1415,7 @@ def _existing_refusal(
     if scope.refusal or not word:
         return
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)  # as written: `link/..`
         if not os.path.lexists(full):
             continue
         why = _is_protected_path(full, cwd, no_read_roots, hard_roots=hard)
@@ -1466,7 +1616,7 @@ def _reader_scope(
 def _names_folder(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> bool:
     """Whether a word names a folder on disk: itself, or (`glob`, an unquoted glob) any folder it matches."""
     for expanded in _expand_home(word, homes):
-        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)  # as written: `link/..`
         if os.path.isdir(full):
             return True
         if glob and any(c in expanded for c in "*?["):
@@ -1870,6 +2020,372 @@ def _only_reads(command: str) -> bool:
     return bool(words) and words[0] in helper_bash.READERS and not helper_bash.refusal(command)
 
 
+# Printing the environment is hard-denied for every role on every kind of turn: a dump of the agent's environment,
+# or of another process's, would put what it holds into the transcript that goes to the model's provider. The
+# agents' environment keeps few names (coord_antigravity.AGENT_ENV_NAMES); this keeps the rest of a dump from the
+# transcript too. One variable used by name in a command (`echo "$HOME"`, `cd "$TMPDIR"`) is no dump.
+ENV_PRINT_REASON = (
+    "command prints the environment (env or printenv, export -p, declare -p or -x, set with no arguments, ps e, "
+    "/proc/<pid>/environ), whose keys and tokens would go into the transcript; use the one variable a command "
+    "needs inside that command instead"
+)
+# Programs that print the environment, by their base name in any letter case. printenv prints with or without a name
+# and is refused wherever it is a word of a command, as a push is (also a setting's value: `-c core.pager=printenv`);
+# so is ps with its environment option (`_ps_shows_environment`). env prints only when it runs no program
+# (`_env_runs`), and is read only where a command runs (`_segment_prints`): a word `env` elsewhere is a name (`cd env`,
+# `python3 -m venv env`, `git grep env`, `hansa lane set L env ...`).
+_PRINTENV_PROGRAMS = frozenset({"printenv", "gprintenv"})
+_ENV_PROGRAMS = frozenset({"env", "genv"})
+_ENV_VALUE_SHORT = "uCPa"  # env's short options that take a value (-u NAME, -C DIR, -P PATH, -a NAME)
+_ENV_VALUE_LONG = ("--unset", "--chdir", "--argv0")
+# Programs that run a command they are given: every word after one is read as a command that may run (their own
+# options and arguments are not told apart from it). find runs one only after -exec, -execdir, -ok or -okdir;
+# busybox runs the applet its first word names.
+_COMMAND_WRAPPERS = frozenset({"sudo", "doas", "nice", "nohup", "timeout", "gtimeout", "stdbuf", "ionice", "setsid",
+                               "time", "xargs", "env", "genv", "watch", "chroot", "flock", "caffeinate", "busybox"})
+_FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+# npm's run command and its aliases: `npm run env` runs npm's own env script, which prints the environment
+_NPM_RUN = frozenset({"run", "run-script", "rum", "urn"})
+# ps's short options that take a value: with a dash (-o FORMAT, -p PIDS, -U USER, ...) and without one (BSD's o, p)
+_PS_VALUE_SHORT = "CDGgOopqstUu"
+_PS_VALUE_BSD = "OopktU"
+_PS_VALUE_LONG = frozenset({"--format", "--sort", "--pid", "--ppid", "--sid", "--tty", "--user", "--User",
+                            "--group", "--Group", "--cols", "--columns", "--width", "--rows", "--lines"})
+# Shell builtins that print the environment; a builtin runs only as a command's own word, never behind a program
+# (sudo or env cannot run one), so they are read only where the shell runs a command (`_command_word_at`).
+_PRINTING_BUILTINS = frozenset({"set", "export", "declare", "typeset"})
+# Shell keywords a command word can follow
+_COMMAND_KEYWORDS = frozenset({"!", "{", "if", "then", "else", "elif", "while", "until", "do", "coproc"})
+# Builtins that run the word after them, after their own options: command (not with -v or -V, which only look a name
+# up), builtin, exec (`exec -a NAME`) and time. eval runs its words as a script (`_segment_prints`).
+_RUNNING_BUILTINS = frozenset({"command", "builtin", "exec", "time"})
+_SHELL_PROGRAMS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"})
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=.*", re.DOTALL)
+# A redirection operator as `_shell_tokens` gives it (a descriptor number before it dropped): the word after it is
+# the redirection's target, not a command, and the command goes on after that word.
+_REDIRECT_OP_RE = re.compile(r"<<<|<<|<>|<&|>&|>>|>\||&>>|&>|<|>")
+
+
+def _env_runs(args: list[str]) -> tuple[bool, list[str]]:
+    """What `env` does with these arguments: (whether it prints the environment, the command text it runs with
+    `-S TEXT` or `--split-string=TEXT`). It prints when it runs no program after its options and NAME=value
+    assignments; a lone `;` ends its arguments (`find . -exec env \\;`)."""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == ";":
+            break
+        if w.startswith("--"):
+            if w.startswith("--split-string"):
+                _, eq, value = w.partition("=")
+                text = value if eq else (args[i + 1] if i + 1 < len(args) else "")
+                return False, [text] if text else []
+            i += 2 if w in _ENV_VALUE_LONG else 1
+            continue
+        if w.startswith("-") and len(w) > 1:
+            step = 1
+            for k, ch in enumerate(w[1:]):  # read as getopt reads a cluster: a value letter takes the rest
+                if ch == "S":
+                    text = w[k + 2:] or (args[i + 1] if i + 1 < len(args) else "")
+                    return False, [text] if text else []
+                if ch in _ENV_VALUE_SHORT:
+                    step = 2 if k == len(w) - 2 else 1  # -u NAME; -uNAME has its value attached
+                    break
+            i += step
+            continue
+        if w == "-" or "=" in w:
+            i += 1
+            continue
+        return False, []  # a program to run
+    return True, []
+
+
+def _ps_shows_environment(args: list[str]) -> bool:
+    """Whether `ps` with these arguments shows processes' environments: `e` among BSD-style options written without
+    a dash (`ps e`, `ps eww`, `ps auxe`) or `-E` (macOS). An option's value (`-o user`, `axo etime`) is not read."""
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w.startswith("--"):
+            i += 2 if w in _PS_VALUE_LONG else 1
+            continue
+        if w.startswith("-") and len(w) > 1:
+            letters, value_letters, shown = w[1:], _PS_VALUE_SHORT, "E"
+        elif w[:1].isalpha():
+            letters, value_letters, shown = w, _PS_VALUE_BSD, "e"
+        else:
+            i += 1
+            continue
+        step = 1
+        for k, ch in enumerate(letters):
+            if ch == shown:
+                return True
+            if ch in value_letters:
+                step = 2 if k == len(letters) - 1 else 1  # the value is the next word, or the rest of this one
+                break
+        i += step
+    return False
+
+
+def _builtin_prints(name: str, args: list[str]) -> bool:
+    """Whether a printing builtin (`_PRINTING_BUILTINS`) prints variables with these arguments: `set` with none;
+    `export`, `declare` and `typeset` with `-p` (or zsh's `-m` pattern) among their options or with no name. With
+    `-f` or `-F` they print functions, not variables (`declare -f`, `typeset -f`)."""
+    if name == "set":
+        return not args
+    names = printing = False
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--":
+            names = names or i + 1 < len(args)
+            break
+        if w[:1] in "-+" and len(w) > 1:
+            if not w.startswith("--") and set(w[1:]) & {"f", "F"}:
+                return False
+            printing = printing or (w[:1] == "-" and not w.startswith("--") and bool(set(w[1:]) & {"p", "m"}))
+        else:
+            names = True
+        i += 1
+    return printing or not names
+
+
+def _command_word_at(words: list[str]) -> tuple[int, bool]:
+    """(the index of the word the shell runs as the command of one command's words, -1 when it runs none; whether
+    `time` came before it). NAME=value assignments, shell keywords and the builtins that run the next word
+    (`_RUNNING_BUILTINS`, with their own options) come before it; `command -v NAME` only looks NAME up."""
+    k, owner, timed = 0, "", False
+    while k < len(words):
+        w = words[k]
+        if owner and w == "--":
+            owner, k = "", k + 1
+            continue
+        if owner and w.startswith("-") and len(w) > 1:
+            if owner == "command" and set(w[1:]) & {"v", "V"}:
+                return -1, timed
+            k += 2 if owner == "exec" and w == "-a" else 1
+            continue
+        if w in _RUNNING_BUILTINS:
+            owner, timed, k = w, timed or w == "time", k + 1
+            continue
+        if w in _COMMAND_KEYWORDS or _ASSIGNMENT_RE.fullmatch(w):
+            owner, k = "", k + 1
+            continue
+        break
+    return (k if k < len(words) else -1), timed
+
+
+def _shell_script(args: list[str]) -> str | None:
+    """The script a shell (`_SHELL_PROGRAMS`) runs with these arguments: the first word after its options when
+    they hold `-c` (`bash -c set`, `sh -lc 'export -p'`); None when it runs none from its arguments."""
+    j, runs = 0, False
+    while j < len(args):
+        x = args[j]
+        if x in ("-o", "+o", "-O", "+O"):
+            j += 2
+            continue
+        if x == "--":
+            j += 1
+            break
+        if x[:1] in "-+" and len(x) > 1:
+            runs = runs or (x[:1] == "-" and not x.startswith("--") and "c" in x[1:])
+            j += 1
+            continue
+        break
+    return args[j] if runs and j < len(args) else None
+
+
+def _npm_runs_env(args: list[str]) -> bool:
+    """Whether npm with these arguments runs its own `env` script (`npm run env`), which prints the environment."""
+    for j, w in enumerate(args):
+        if w in _NPM_RUN:
+            named = [x for x in args[j + 1:] if not x.startswith("-")]
+            return bool(named) and named[0] == "env"
+    return False
+
+
+def _segment_prints(words: list[str], *, loose: bool = False) -> tuple[bool, list[str]]:
+    """(whether one command's words print the environment, the command texts it runs as scripts: a shell's `-c`
+    script, eval's words, `env -S` text).
+
+    printenv, and ps with its environment option, count at any word (with each `=` also read as a word break for
+    printenv, as for a push). env, a shell's script and `npm run env` count only where a command runs: the command
+    word (`_command_word_at`) and, after a command-running wrapper (`_COMMAND_WRAPPERS`, `time`, find's -exec),
+    every word after it. A printing builtin counts as the command word. `loose`: the words of a text the shell
+    cannot split, where every word counts as a command word (fail closed)."""
+    variants = [words]
+    if any("=" in w for w in words):
+        variants.append([part for w in words for part in w.split("=") if part])
+    if any(os.path.basename(w).lower() in _PRINTENV_PROGRAMS for v in variants for w in v):
+        return True, []
+    for i, w in enumerate(words):
+        if os.path.basename(w).lower() == "ps" and _ps_shows_environment(words[i + 1:]):
+            return True, []
+    scripts: list[str] = []
+    k, timed = _command_word_at(words)
+    if loose:
+        positions: Iterable[int] = range(len(words))
+    elif k < 0:
+        positions = ()
+    else:
+        name = words[k].lower()
+        if name in _PRINTING_BUILTINS and _builtin_prints(name, words[k + 1:]):
+            return True, []
+        if name == "eval":
+            scripts.append(" ".join(words[k + 1:]))
+        prog = os.path.basename(words[k]).lower()
+        positions = (k,)
+        if timed or prog in _COMMAND_WRAPPERS:
+            positions = range(k, len(words))
+        elif prog == "find":
+            runs = next((j for j in range(k + 1, len(words)) if words[j].lower() in _FIND_RUNS), None)
+            if runs is not None:
+                positions = (k, *range(runs + 1, len(words)))
+    for i in positions:
+        prog, args = os.path.basename(words[i]).lower(), words[i + 1:]
+        if prog in _ENV_PROGRAMS:
+            prints, texts = _env_runs(args)
+            if prints:
+                return True, []
+            scripts.extend(texts)
+        elif prog in _SHELL_PROGRAMS:
+            script = _shell_script(args)
+            if script is not None:
+                scripts.append(script)
+        elif prog == "npm" and _npm_runs_env(args):
+            return True, []
+    return False, scripts
+
+
+def _run_segments(text: str, tokens: list[tuple[str, bool]] | None) -> tuple[list[list[str]], list[str]]:
+    """(the words of each command of one shell text, the targets of its redirections). A redirection's target is
+    not a command (`echo x > env`) and the command goes on after it; any other operator (`;`, `|`, `&&`, `(`,
+    a process substitution's `<(`) starts a new command. A text the shell cannot split is one command of loosely
+    split words."""
+    if tokens is None:
+        return [_fallback_words(text)], []
+    segments: list[list[str]] = [[]]
+    targets: list[str] = []
+    target_next = False
+    for word, is_op in tokens:
+        if is_op:
+            target_next = bool(_REDIRECT_OP_RE.fullmatch(word))
+            if not target_next:
+                segments.append([])
+            continue
+        if target_next:
+            targets.append(word)
+            target_next = False
+            continue
+        segments[-1].append(word)
+    return [seg for seg in segments if seg], targets
+
+
+def _backtick_bodies(text: str) -> list[str]:
+    """The bodies of a shell text's backtick command substitutions: unquoted or in double quotes, never in single
+    quotes or escaped with a backslash. One left open runs to the text's end."""
+    out: list[str] = []
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and not quote:
+            quote = "'"
+        elif c == '"':
+            quote = "" if quote == '"' else '"'
+        elif c == "`":
+            j = i + 1
+            while j < n and text[j] != "`":
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+_PATH_PIECE_BREAK = re.compile(r"[\s'\"`()<>=,;:{}|&@]+")
+
+
+def _glob_names(part: str, name: str) -> bool:
+    """Whether one path component is `name`, or a glob pattern that matches it."""
+    part = part.lower()
+    return part == name or (any(c in part for c in "*?[") and fnmatch.fnmatchcase(name, part))
+
+
+def _proc_environ_read(words: list[str], cwd: Path) -> bool:
+    """Whether a command's words name a process's environment file (`/proc/<pid>/environ`, `/proc/self/environ`,
+    `/proc/*/environ`): a path through a `proc` folder (or a working folder under /proc) and a path part that is
+    or matches `environ`, in one word or two (`cd /proc/self && cat environ`)."""
+    in_proc = os.path.normpath(str(cwd)).split(os.sep)[1:2] == ["proc"]
+    environ = False
+    # each word, and each path-shaped piece of it (`open('/proc/self/environ')`, `--file=/proc/1/environ`)
+    pieces = [p for w in words for p in dict.fromkeys((w, *_PATH_PIECE_BREAK.split(w))) if p]
+    for w in pieces:
+        parts = [p for p in re.split(r"[/\\]+", w) if p not in ("", ".")]
+        if not parts:
+            continue
+        has_sep = "/" in w or "\\" in w
+        for k, part in enumerate(parts):
+            if has_sep and _glob_names(part, "proc"):
+                in_proc = True
+                if any(_glob_names(q, "environ") for q in parts[k + 1:]):
+                    return True
+        environ = environ or any(_glob_names(q, "environ") for q in parts)
+    return in_proc and environ
+
+
+def _env_print_refusal(command: str, cwd: Path) -> str:
+    """ENV_PRINT_REASON when a shell command prints the environment, '' otherwise.
+
+    Each command of a chain, pipe or list is read on its own words, quotes and backslashes removed
+    (`_segment_prints`), and so is the text the shell runs inside it: the body of a command substitution (`$(...)`,
+    also in double quotes, and backticks outside single quotes), a shell's `-c` script, eval's words and `env -S`
+    text. Other quoted text is data, never read as commands (`hansa add "...env..."`). A plain hansa command's words
+    are hansa's own, and a plain reading command's are patterns and file names (`grep printenv notes/`): those are
+    not programs, though a path to /proc/<pid>/environ still counts. Text nested deeper than `_COMMAND_NESTING`
+    levels is refused (`NESTING_REASON`)."""
+    if _hansa_rest(command) is not None:
+        return ""
+    reads_only = _only_reads(command)
+    all_words: list[str] = []
+    seen: set[str] = set()
+    level = [command]
+    for _depth in range(_COMMAND_NESTING + 1):
+        deeper: list[str] = []
+        for given in level:
+            for text in _dollar_quote_variants(given):
+                if text in seen:
+                    continue
+                seen.add(text)
+                subs: list[tuple[int, str]] = []
+                tokens = _shell_tokens(text, subs)
+                deeper.extend(body for _, body in subs)
+                deeper.extend(_backtick_bodies(text))
+                segments, targets = _run_segments(text, tokens)
+                all_words.extend(targets)
+                for seg in segments:
+                    all_words.extend(seg)
+                    if reads_only:
+                        continue
+                    prints, scripts = _segment_prints(seg, loose=tokens is None)
+                    if prints:
+                        return ENV_PRINT_REASON
+                    deeper.extend(scripts)
+        level = [text for text in dict.fromkeys(deeper) if text.strip() and text not in seen]
+        if not level:
+            break
+    else:
+        return NESTING_REASON
+    return ENV_PRINT_REASON if _proc_environ_read(all_words, cwd) else ""
+
+
 def _command_refusal(
     command: str,
     cwd: Path,
@@ -1930,6 +2446,10 @@ def _command_refusal(
     started = _session_start_refusal(command)
     if started:
         return started
+    # Printing the environment, for every command but a plain hansa command, where the shell runs it.
+    printed = _env_print_refusal(command, cwd)
+    if printed:
+        return printed
 
     reader = _reader_scope(command, cwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots)
     if reader is not None:
@@ -1992,15 +2512,10 @@ def _candidate_refusal(
         if why:
             return why
         if any(c in expanded for c in "*?["):
-            base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
-            # the roots are real paths: compare the pattern as written and with its fixed leading folders resolved
-            # (a pattern under /tmp still reaches a no-read root under /private/tmp)
-            comps = base.split(os.sep)
-            k = next((i for i, c in enumerate(comps) if any(ch in c for ch in "*?[")), None)
-            if k is None:  # normalizing removed the pattern part (`dir[1]/../x`): a plain path, checked above
-                continue
-            real_base = os.path.join(_real(os.sep.join(comps[:k]) or os.sep), *comps[k:]) if k > 0 else base
-            for pattern in dict.fromkeys((base, real_base)):
+            # the roots are real paths: the pattern is compared normalized and with its fixed leading folders
+            # resolved, and expanded as written (`_glob_forms`)
+            base, forms = _glob_forms(expanded, cwd)
+            for pattern in forms:
                 why = _glob_reaches(pattern, hard)
                 if why:
                     return why
@@ -2016,10 +2531,12 @@ def _candidate_refusal(
 
 
 def _command_cwd(raw: str, cwd: Path, homes: list[Path]) -> Path:
+    """A command's working folder as written, joined to the call's: not normalized, as the system resolves each link
+    before a `..` that follows it (`link/..`); the protected-path checks look at both readings (`_resolve_chain`)."""
     if not raw:
         return cwd
     expanded = _expand_home(raw, homes)[0]
-    return Path(os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)))
+    return Path(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
 
 
 # The coordinator's read-only view of the desk's own settings.json (as Claude Code's coordinator has: hansa/cli.py
@@ -3090,10 +3607,11 @@ def _matches_allowed_prefix(command: str, prefixes: list[str]) -> bool:
 
 
 def _memory_flush_verdict(tool_name: str, turn_origin: str) -> Tier0Verdict | None:
-    """A memory flush turn may call the project-memory tools and nothing else (a hard deny, never a challenge)."""
+    """A memory flush turn (or checkpoint) may call the project-memory tools and nothing else (a hard deny, never a
+    challenge)."""
     if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN or tool_name in MEMORY_TOOLS:
         return None
-    return Tier0Verdict("deny", "A project-memory flush turn may only call the project-memory tools "
+    return Tier0Verdict("deny", "A project-memory flush or checkpoint may only call the project-memory tools "
                                 "(memory_search, memory_save); do this in a principal turn.")
 
 

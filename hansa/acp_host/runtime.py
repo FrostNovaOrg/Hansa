@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import json
 import math
@@ -120,6 +121,37 @@ class BackgroundHelperResult:
     role: str
     launch_session_id: str
     text: str
+
+
+@dataclass
+class TurnProgress:
+    """How far one delivery turn (an inbox batch, a background helper's result) got, to decide whether its item may
+    be delivered again after the turn failed.
+
+    `tool_calls`: tool calls started in the turn's own prompt (the coordinator driver's tool_call events, and a
+    stall's own count). `answered`: that prompt finished, so a later failure lies in what runs after the turn
+    (compaction, rotation, the post-clear status prompt), never in the turn itself."""
+
+    tool_calls: int = 0
+    answered: bool = False
+
+    def may_redeliver(self) -> bool:
+        """Nothing of the turn ran: the prompt never reached agy, or agy started no tool call before it failed."""
+        return not self.answered and self.tool_calls == 0
+
+
+# The delivery turn's progress record, set by the inbox and background-helper delivery around their send_prompt (its
+# own task only, so a principal turn waiting on the same lock never reports into it).
+_DELIVERY_PROGRESS: contextvars.ContextVar[TurnProgress | None] = contextvars.ContextVar(
+    "hansa_delivery_progress", default=None)
+
+
+def _notice_first_line(text: str, limit: int = 120) -> str:
+    """An item's first non-blank line, cleaned as the terminal shows inbox posts and cut to `limit` characters."""
+    from .tui import clean_terminal_text  # tui imports this module
+
+    line = next((ln.strip() for ln in clean_terminal_text(text).splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else line[:limit].rstrip() + "…"
 
 
 def parse_background(value: Any) -> tuple[bool, str]:
@@ -599,6 +631,8 @@ class AntigravityCoordinatorHost:
         self._inbox_retry_event = LoopEvent()
         self._last_turn_failed = False
         self._last_turn_error_kind = ""
+        # the running turn's progress while its own prompt runs (tool_call events of the coordinator count into it)
+        self._turn_progress: TurnProgress | None = None
         self._status_task: asyncio.Task[None] | None = None
         # Older status readers still expect a pending_permissions counter.
         self._pending_permissions_count = 0
@@ -1142,6 +1176,8 @@ class AntigravityCoordinatorHost:
 
     async def _handle_driver_event(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
+        if etype == "tool_call" and event.get("role") == "coordinator" and self._turn_progress is not None:
+            self._turn_progress.tool_calls += 1
         if self._keepalive_in_progress and event.get("role") == "coordinator":
             if etype in ("text_chunk", "thought_chunk", "tool_call", "tool_call_update", "usage_update"):
                 return
@@ -1324,9 +1360,13 @@ class AntigravityCoordinatorHost:
     async def _memory_checkpoint_defers(self, session_id: str) -> bool:
         """_is_memory_checkpoint_active run in the default executor, bounded by MEMORY_CHECKPOINT_QUERY_TIMEOUT_SEC.
 
-        Any failure or a timeout answers True (defer): the steers stay queued for the next model call or turn_end."""
+        Any failure or a timeout answers True (defer): the steers stay queued for the next model call or turn_end.
+        A checkpoint the host confirmed (the turn now runs under MEMORY_FLUSH_ORIGIN) defers without asking."""
         if not session_id or not self._memory_enabled():
             return False
+        drv = self.driver
+        if drv is not None and drv.session_id == session_id and drv.turn_origin == MEMORY_FLUSH_ORIGIN:
+            return True
         loop = asyncio.get_running_loop()
         try:
             return bool(await asyncio.wait_for(
@@ -1346,6 +1386,36 @@ class AntigravityCoordinatorHost:
             clear_awaiting_checkpoint(drv.session_id, data_root=self._memory_data_root())
         except OSError:  # includes TimeoutError (lock held): a state write failure never blocks or fails the turn
             pass
+
+    async def _handle_memory_checkpoint_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Hook RPC entry for the Stop hook's checkpoint notice (hook_shim.confirm_memory_checkpoint): {"ok": True}
+        once the rest of the running principal turn is judged as the memory flush, else {"ok": False, "reason"};
+        never raises (a failure is no confirmation, and the hook then asks for no checkpoint)."""
+        try:
+            payload = req.get("payload") if isinstance(req, dict) and isinstance(req.get("payload"), dict) else {}
+            session_id = payload.get("conversationId")
+            return self._begin_memory_checkpoint(session_id.strip() if isinstance(session_id, str) else "")
+        except Exception:  # noqa: BLE001
+            return {"ok": False, "reason": "host error"}
+
+    def _begin_memory_checkpoint(self, session_id: str) -> dict[str, Any]:
+        """A project-memory checkpoint is about to continue session_id's principal turn. From now until that turn
+        ends, the coordinator's tool calls (and a helper's, which inherit the coordinator's origin) are judged under
+        MEMORY_FLUSH_ORIGIN: the project-memory tools only, memory_save trusted, the flush turn's rule. Accepted only
+        for the live coordinator session while a principal turn of it runs; the driver's origin goes back to
+        untrusted when the turn ends. The notice can only narrow what the turn may do."""
+        drv = self.driver
+        if not self._memory_enabled():
+            return {"ok": False, "reason": "project memory is off"}
+        if self._closed or drv is None or not drv.session_id or session_id != drv.session_id:
+            return {"ok": False, "reason": "not the coordinator's session"}
+        if not self._principal_turn_active() or drv.turn_origin not in ("principal", MEMORY_FLUSH_ORIGIN):
+            return {"ok": False, "reason": "no principal turn is running"}
+        if drv.turn_origin != MEMORY_FLUSH_ORIGIN:
+            drv.turn_origin = MEMORY_FLUSH_ORIGIN
+            self._spawn_bg(self._emit({"type": "system_log", "text": (
+                "hansa: project-memory checkpoint: until this turn ends, only the project-memory tools are allowed")}))
+        return {"ok": True, "origin": MEMORY_FLUSH_ORIGIN}
 
     @staticmethod
     def _strict_int(value: Any) -> int | None:
@@ -1666,6 +1736,7 @@ class AntigravityCoordinatorHost:
             self.rpc_server = HookRPCServer(self.hook_rpc_socket)
             self.rpc_server.register("pre_tool_use", self._handle_pre_tool_use_rpc)
             self.rpc_server.register("pre_invocation", self._handle_pre_invocation_rpc)
+            self.rpc_server.register("memory_checkpoint", self._handle_memory_checkpoint_rpc)
             self.rpc_server.register("helper_call", self._handle_helper_call_rpc, token=self._helper_rpc_token)
             await self.rpc_server.start()
 
@@ -2389,6 +2460,8 @@ class AntigravityCoordinatorHost:
     async def _run_prompt_turn(self, text: str, *, origin: str) -> dict[str, Any]:
         """Finish the prompt and its post-turn compaction before publishing its outcome."""
         res = None
+        # a delivery turn's record (else this turn's own): tool calls of its prompt, and whether that prompt finished
+        progress = _DELIVERY_PROGRESS.get() or TurnProgress()
         try:
             if self.driver is not None and hasattr(self.driver, "last_upstream_error"):
                 self.driver.last_upstream_error = ""
@@ -2407,26 +2480,37 @@ class AntigravityCoordinatorHost:
                 # A06: no live session (an earlier respawn failed): a clean error and the one failed turn_end,
                 # never a bare AssertionError that leaves a frontend busy
                 raise RuntimeError("coordinator session is not running")
-            for attempt in range(max_retries + 1):
-                try:
-                    res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
-                    break
-                except ACPStallTimeoutError as exc:
-                    if exc.wedged:
-                        raise  # respawned by _guard_wedged
-                    if exc.tool_calls_started == 0 and attempt < max_retries:
-                        await self._emit(
-                            {
-                                "type": "system_log",
-                                "text": (
-                                    f"hansa: model stalled for {exc.elapsed_sec:.0f}s before any tool call "
-                                    f"(ctx {exc.context_used:,}); retrying once ({attempt + 1}/{max_retries})..."
-                                ),
-                            }
-                        )
-                        continue
-                    raise
+            self._turn_progress = progress
+            try:
+                for attempt in range(max_retries + 1):
+                    try:
+                        res = await self._driver_prompt(text, origin=origin, what="turn", **wd_kwargs)
+                        break
+                    except ACPStallTimeoutError as exc:
+                        if exc.wedged:
+                            raise  # respawned by _guard_wedged
+                        if exc.tool_calls_started == 0 and attempt < max_retries:
+                            await self._emit(
+                                {
+                                    "type": "system_log",
+                                    "text": (
+                                        f"hansa: model stalled for {exc.elapsed_sec:.0f}s before any tool call "
+                                        f"(ctx {exc.context_used:,}); retrying once ({attempt + 1}/{max_retries})..."
+                                    ),
+                                }
+                            )
+                            continue
+                        raise
+            except BaseException as exc:
+                # a stall knows how many tool calls it saw start, also when their events were not seen here
+                started = getattr(exc, "tool_calls_started", 0)
+                if isinstance(started, int) and started > progress.tool_calls:
+                    progress.tool_calls = started
+                raise
+            finally:
+                self._turn_progress = None
             assert res is not None
+            progress.answered = True  # what fails from here on runs after the turn
             self._note_turn_usage(res)
 
             if self.lifecycle is not None and not getattr(self.driver, "context_used_stale", False):
@@ -3349,30 +3433,62 @@ class AntigravityCoordinatorHost:
                 continue
             if batch is None:
                 continue
+            progress = TurnProgress()
+            token = _DELIVERY_PROGRESS.set(progress)
             try:
                 await self._emit({"type": "inbox_received", "text": batch.content})
                 await self.send_prompt(text, origin="hansa_untrusted")
             except asyncio.CancelledError:
-                self.inbox_bridge.requeue_front(batch)
+                if progress.may_redeliver():
+                    self.inbox_bridge.requeue_front(batch)
+                else:
+                    await self._note_not_redelivered(
+                        f'the inbox batch starting "{_notice_first_line(batch.content)}"', progress, None)
                 raise
             except Exception as exc:
-                self.inbox_bridge.requeue_front(batch)
-                wait_seconds = await self._after_failed_delivery(exc)
+                requeued = progress.may_redeliver()
+                if requeued:
+                    self.inbox_bridge.requeue_front(batch)
+                else:
+                    await self._note_not_redelivered(
+                        f'the inbox batch starting "{_notice_first_line(batch.content)}"', progress, exc)
+                wait_seconds = await self._after_failed_delivery(exc, requeued=requeued)
+            finally:
+                _DELIVERY_PROGRESS.reset(token)
 
-    async def _after_failed_delivery(self, exc: Exception) -> float:
-        """A failed inbox or background-helper delivery turn (its item already requeued at the front): pause on an
-        account error, else back off. The seconds to wait before the next attempt."""
+    async def _note_not_redelivered(self, item: str, progress: TurnProgress, exc: BaseException | None) -> None:
+        """Tell the principal (terminal and host log) that a delivered item whose turn failed is not delivered again:
+        the coordinator already acted on it. Never raises, so a cancellation stays a cancellation."""
+        if progress.answered:
+            how = "its turn finished, then what runs after the turn"
+            how += f" failed ({_describe_error(exc)})" if exc is not None else " was cancelled"
+        else:
+            calls = f"{progress.tool_calls} tool call{'s' if progress.tool_calls != 1 else ''}"
+            how = f"its turn failed ({_describe_error(exc)})" if exc is not None else "its turn was cancelled"
+            how += f" after {calls} had started"
+        text = (f"hansa: {item} was delivered once and {how}; it is not delivered again. "
+                "Check what the coordinator did with it before asking for it again.")
+        try:
+            await self._emit({"type": "system_log", "level": "warn", "text": text})
+        except BaseException:  # noqa: BLE001 - an observer failure never masks the turn's own outcome
+            pass
+
+    async def _after_failed_delivery(self, exc: Exception, *, requeued: bool = True) -> float:
+        """A failed inbox or background-helper delivery turn: pause on an account error, else back off. The seconds
+        to wait before the next attempt. `requeued`: the item is back at the front of the queue (nothing of its
+        turn ran); otherwise it was delivered once and is gone, and only the items behind it wait."""
         self._inbox_retry_event.clear()  # a recovery signal before this failure no longer applies
         kind = self._turn_error_kind(exc)
         wait_seconds = 0.5
         if kind in ("rate_limit", "authentication_failed", "billing_error", "model_not_found"):
             self._inbox_retry_paused_reason = kind
-            notice = (f"hansa: inbox delivery paused ({kind}). The notification is preserved "
-                      "until recovery (/login or /reconnect).")
+            kept = "The notification is preserved" if requeued else "Pending notifications wait"
+            notice = f"hansa: inbox delivery paused ({kind}). {kept} until recovery (/login or /reconnect)."
         else:
             delay = self._inbox_retry_delay * 2 if self._inbox_retry_delay else self._inbox_retry_base_sec
             wait_seconds = self._inbox_retry_delay = min(60.0, delay)
-            notice = f"hansa: inbox turn error: {exc}. Retrying in {wait_seconds:g}s."
+            again = "Retrying" if requeued else "Next delivery"
+            notice = f"hansa: inbox turn error: {exc}. {again} in {wait_seconds:g}s."
         self._write_status_file()
         await self._emit({"type": "system_log", "text": notice})
         return wait_seconds
@@ -3382,7 +3498,7 @@ class AntigravityCoordinatorHost:
 
         Session affinity is checked under the turn lock, right before the prompt: a result whose launching session
         is no longer the coordinator's is dropped, never shown to another session. None, or the seconds to wait
-        after a failed turn (the result is requeued at the front)."""
+        after a failed turn (the result is requeued at the front only when nothing of its turn ran)."""
         async with self._turn_lock:
             if not self._bg_helper_results:
                 return None
@@ -3395,19 +3511,32 @@ class AntigravityCoordinatorHost:
                 return None
             # F-09: the same fixed untrusted envelope as inbox notifications, always an untrusted origin
             text = envelope(InboxMessage(item.text, origin="hansa_untrusted"))
+            what = (f'the result of background helper {item.role} (run_id={item.run_id}) starting '
+                    f'"{_notice_first_line(item.text)}"')
+            progress = TurnProgress()
+            token = _DELIVERY_PROGRESS.set(progress)
             try:
                 await self._emit({"type": "inbox_received", "text": item.text, "source": "background_helper",
                                   "run_id": item.run_id, "role": item.role})
                 await self._send_prompt_unlocked(text, origin="hansa_untrusted")
             except asyncio.CancelledError:
-                self._bg_helper_results.appendleft(item)
+                if progress.may_redeliver():
+                    self._bg_helper_results.appendleft(item)
+                else:
+                    await self._note_not_redelivered(what, progress, None)
                 raise
             except Exception as exc:
-                self._bg_helper_results.appendleft(item)
+                requeued = progress.may_redeliver()
+                if requeued:
+                    self._bg_helper_results.appendleft(item)
+                else:
+                    await self._note_not_redelivered(what, progress, exc)
                 failed = exc
             else:
                 return None
-        return await self._after_failed_delivery(failed)
+            finally:
+                _DELIVERY_PROGRESS.reset(token)
+        return await self._after_failed_delivery(failed, requeued=requeued)
 
     async def _status_heartbeat_loop(self) -> None:
         try:
