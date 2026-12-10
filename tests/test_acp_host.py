@@ -416,6 +416,14 @@ class LocalHandoffTest(DeskCase):
     def _logs(self, events):
         return [str(e.get("text")) for e in events if e.get("type") == "system_log"]
 
+    async def _until(self, cond, limit: float = 10.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + limit
+        while not cond():
+            if loop.time() > deadline:
+                self.fail("condition not met in time")
+            await asyncio.sleep(0.01)
+
     def _layout_warnings(self, events):
         return [t for t in self._logs(events) if "format may have changed" in t]
 
@@ -532,7 +540,8 @@ class LocalHandoffTest(DeskCase):
                     await self._wedge(host)
                     self.assertEqual(host.driver.session_id, self.known)
                     # a prompt finishes in the reattached session: a later wedge may reattach it again
-                    await host._guard_wedged(host.driver.prompt("status", origin="principal"), "turn")
+                    await host._guard_wedged(host.driver.prompt("status", origin="principal"), "turn",
+                                             origin="principal")
                     await self._wedge(host)
                     self.assertEqual(host.driver.session_id, self.known)
                     self.assertEqual(resume.await_count, 2)
@@ -542,7 +551,105 @@ class LocalHandoffTest(DeskCase):
                 self.assertNotEqual(host.driver.session_id, self.known)
                 handoff, = [e for e in events if e["type"] == "session_handoff"]
                 self.assertEqual(handoff["from_session_id"], self.known)
-                self.assertTrue(any("wedged again before a turn finished" in t for t in self._logs(events)), events)
+                self.assertTrue(any("wedged again before a turn of yours finished" in t for t in self._logs(events)), events)
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_a_compaction_that_wedges_cannot_cycle_through_reattach_and_non_principal_turns(self):
+        """Compaction wedges, the session is reattached, an inbox turn finishes: idle compaction does not start in
+        it again and a second wedge opens a new session; only a finished principal turn re-arms both."""
+        from unittest import mock
+
+        compacts = []
+
+        async def wedging_compact(drv, **kw):
+            compacts.append(drv.session_id)
+            raise _stall(wedged=True)
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            host.policy = {**host.policy, "context": {"idle_compact_tokens": 1000},
+                           "memory": {"enabled": False}}
+            host.lifecycle = host._create_lifecycle()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                with mock.patch.object(session_driver.ACPProcessDriver, "compact", wedging_compact), \
+                        mock.patch.object(lifecycle, "IDLE_COMPACT_SEC", 0.0), \
+                        mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
+                    await host.send_prompt("status", origin="principal")
+                    await host.lifecycle._check_now()  # idle and over the threshold: compaction wedges
+                    await self._until(lambda: host.lifecycle._action_task is None and host.driver is not None)
+                    self.assertEqual(compacts, [self.known])
+                    self.assertEqual(resume.await_count, 1)
+                    self.assertEqual(host.driver.session_id, self.known)  # reattached
+                    self.assertGreaterEqual(host.lifecycle.context_used, 1000)
+                    # turns that are not the principal's finish in it: idle compaction stays off
+                    for origin in ("hansa_untrusted", "hansa_keepalive"):
+                        await host.send_prompt("inbox note", origin=origin)
+                        await host.lifecycle._check_now()
+                        self.assertFalse(host.lifecycle.idle_compact_pending())
+                    self.assertEqual(compacts, [self.known])
+                    # and a second wedge opens a new session instead of reattaching it again
+                    await self._wedge(host)
+                    self.assertEqual(resume.await_count, 1)
+                    self.assertNotEqual(host.driver.session_id, self.known)
+
+                # a principal turn finishing in a reattached session re-arms both
+                host2, _ = self._host(resume_session_id=self.known)
+                host2.env["HOME"] = str(self.tmp / "old-home")
+                host2.policy = host.policy
+                host2.lifecycle = host2._create_lifecycle()
+                await host2.driver.start()
+                try:
+                    await host2._open_coordinator_session()
+                    await self._wedge(host2)
+                    self.assertEqual(host2.driver.session_id, self.known)
+                    with mock.patch.object(session_driver.ACPProcessDriver, "compact", wedging_compact), \
+                            mock.patch.object(lifecycle, "IDLE_COMPACT_SEC", 0.0):
+                        await host2.send_prompt("go on", origin="principal")
+                        await host2.lifecycle._check_now()
+                        await self._until(lambda: host2.lifecycle._action_task is None and host2.driver is not None)
+                    self.assertEqual(compacts, [self.known, self.known])
+                    self.assertEqual(host2.driver.session_id, self.known)  # reattached again after the principal spoke
+                finally:
+                    if host2.driver is not None:
+                        await host2.driver.close()
+                    await host2.lifecycle.aclose()
+            finally:
+                if host.driver is not None:
+                    await host.driver.close()
+                await host.lifecycle.aclose()
+
+        asyncio.run(run())
+
+    def test_helper_results_of_the_interrupted_turn_arrive_as_untrusted_turns_after_a_reattach(self):
+        from hansa.acp_host.runtime import BackgroundHelperResult
+
+        async def run():
+            host, events = self._host(resume_session_id=self.known)
+            host.env["HOME"] = str(self.tmp / "old-home")
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                # launched by the turn that wedged, in the session that is reattached
+                host._bg_helper_results.append(BackgroundHelperResult(
+                    run_id="r-1", role="scout", launch_session_id=self.known, text="scout found the flaky test"))
+                await self._wedge(host)
+                self.assertEqual(host.driver.session_id, self.known)
+                self.assertEqual([r.run_id for r in host._bg_helper_results], ["r-1"])  # kept: same session
+                events.clear()
+                await host._deliver_bg_helper_result()
+                self.assertEqual(list(host._bg_helper_results), [])
+                self.assertEqual(host.driver.turn_origin, "hansa_untrusted")
+                self.assertEqual(host.driver.transcript.principal_requests, [])
+                self.assertTrue(any("ECHO:" in str(e.get("text")) and "scout found the flaky test" in str(e["text"])
+                                    for e in events), events)
+                # and a helper result is not the principal's turn: the reattach guard stays
+                self.assertTrue(host._in_session_reattached_by_respawn())
             finally:
                 await host.driver.close()
 
@@ -582,15 +689,21 @@ class LocalHandoffTest(DeskCase):
 
                 async def wedging_recap(text, **kw):
                     calls.append(kw.get("origin"))
+                    if len(calls) == 1:
+                        # the session the recap went to has a transcript too: a nested respawn that sent recaps
+                        # or reattached would show here as a second recap turn or a second reattach attempt
+                        self._write([{"type": "USER_INPUT", "text": "Recap session"}], host.driver.session_id)
                     return await host._guard_wedged(_raise(_stall(wedged=True)), "handoff")
 
                 async def _raise(exc):
                     raise exc
 
-                with mock.patch.object(host, "_driver_prompt", side_effect=wedging_recap):
+                with mock.patch.object(host, "_driver_prompt", side_effect=wedging_recap), \
+                        mock.patch.object(host, "_resume_driver_session", wraps=host._resume_driver_session) as resume:
                     events.clear()
                     await self._wedge(host)
                 self.assertEqual(len(calls), 1)  # one recap turn, and its own respawn sends none
+                self.assertEqual(resume.await_count, 1)  # only the outer respawn tried to reattach
                 self.assertTrue(host.driver.session_id)
                 self.assertNotEqual(host.driver.session_id, sid)
                 self.assertFalse([e for e in events if e["type"] == "session_handoff"])
@@ -643,6 +756,7 @@ class LocalHandoffTest(DeskCase):
                 with path.open("a") as fh:
                     fh.write(json.dumps({"type": "TELEMETRY", "n": 2}) + "\n")
                 await host.driver.prompt("two", origin="principal", inspect_transcript_errors=True)
+                await self._until(lambda: self._layout_warnings(events))
                 warned = self._layout_warnings(events)
                 self.assertEqual(len(warned), 1, events)
                 self.assertIn(sid, warned[0])
@@ -663,7 +777,38 @@ class LocalHandoffTest(DeskCase):
                 await host._new_coordinator_session()
                 self._write([{"type": "ERROR_MESSAGE", "error": "quota"}], host.driver.session_id)
                 await host.driver.prompt("five", origin="principal", inspect_transcript_errors=True)
+                await asyncio.sleep(0.05)  # a scheduled warning would be out by now
                 self.assertEqual(len(self._layout_warnings(events)), 1, events)
+            finally:
+                await host.driver.close()
+
+        asyncio.run(run())
+
+    def test_a_cancellation_while_the_tailer_warning_goes_out_keeps_the_turns_result(self):
+        async def run():
+            host, events = self._host()
+            host.env["HOME"] = str(self.tmp / "old-home")
+            host.driver = host._create_coordinator_driver()
+            await host.driver.start()
+            try:
+                await host._open_coordinator_session()
+                self._write([{"type": "TELEMETRY", "n": 1}], host.driver.session_id)
+                seen = []
+                turn = None
+
+                async def observer(event):
+                    if event.get("type") == "transcript_unrecognised":
+                        seen.append(event)
+                        turn.cancel()  # a cancellation arrives while the warning goes out
+                        await asyncio.sleep(0)
+
+                host.driver._on_event = observer
+                turn = asyncio.create_task(host.driver.prompt("one", origin="principal", inspect_transcript_errors=True))
+                result = await asyncio.wait_for(asyncio.shield(turn), timeout=15)
+                self.assertIn("ECHO:one", result["text"])
+                await self._until(lambda: seen)
+                self.assertFalse(turn.cancelled())
+                self.assertEqual(seen[0]["source"], "error_tailer")
             finally:
                 await host.driver.close()
 
@@ -672,6 +817,8 @@ class LocalHandoffTest(DeskCase):
     # ------------------------------------------------------------- session ids without regard to case
 
     def test_resume_and_handoff_accept_listed_ids_in_upper_case(self):
+        from unittest import mock
+
         from hansa.acp_host.tui import _handle_slash_command
         from hansa.desk import write_json
 
@@ -689,6 +836,20 @@ class LocalHandoffTest(DeskCase):
                 unlisted = "FFFFFFFF-0000-4000-8000-000000000009"
                 self.assertIn("not on this desk's coordinator session list",
                               (await host._resolve_switch_target(unlisted))[1])
+                # a session on the desk's list but archived: /resume does not list it, its full id still resolves
+                archived = "abcdef01-2345-4678-9abc-def012345678"
+                write_json(self.desk.state_dir / "antigravity-sessions.json",
+                           [{"id": self.sid, "home": str(self.tmp / "old-home"), "at": 10},
+                            {"id": self.known, "home": str(self.tmp / "new-home"), "at": 5},
+                            {"id": archived, "home": str(self.tmp / "new-home"), "at": 1}])
+
+                async def with_archived(**kw):
+                    return [{"session_id": archived, "archived": True}]
+
+                with mock.patch.object(host.driver, "list_sessions", side_effect=with_archived):
+                    self.assertNotIn(archived, [r["session_id"] for r in await host.list_resumable_sessions()])
+                    self.assertEqual(await host._resolve_switch_target(archived.upper()), (archived, "", []))
+                    self.assertEqual((await host._resolve_switch_target(archived[:8].upper()))[0], "")
                 lines = []
                 await _handle_slash_command(host, "/resume " + self.known.upper(), lines.append)
                 self.assertEqual(host.driver.session_id, self.known, lines)

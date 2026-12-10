@@ -527,8 +527,8 @@ class AntigravityCoordinatorHost:
         self.continue_last = bool(continue_last)
         self.replayed_history: list[dict[str, str]] = []
         self.startup_handoff = False
-        # the session a wedge respawn reattached, until a prompt finishes in it: wedging again first opens a new
-        # session instead of reattaching it a second time (no respawn loop)
+        # the session a wedge respawn reattached, until a principal turn finishes in it: wedging again first opens a
+        # new session instead of reattaching it a second time (no respawn loop), and idle compaction waits
         self._respawn_reattached_sid = ""
         # > 0 while a respawn runs: a respawn nested in it (its recap turn wedged) opens a plain new session
         self._respawn_depth = 0
@@ -1725,14 +1725,7 @@ class AntigravityCoordinatorHost:
             self.helper_broker.schedule_warm_up()
 
             # 4. Start Context Lifecycle Manager & Prompt-Cache Keepalive Manager
-            self.lifecycle = ContextLifecycleManager(
-                self.desk,
-                clear_daily=self.clear_daily,
-                context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
-                on_compact=self.compact_with_memory_flush,
-                on_clear=self.clear_session_with_memory_flush,
-                on_log=self._log_in_background,
-            )
+            self.lifecycle = self._create_lifecycle()
             if self._enable_keepalive:
                 ka_cfg = self.policy.get("keepalive") if isinstance(self.policy.get("keepalive"), dict) else {}
                 self.keepalive = CacheKeepaliveManager(
@@ -1796,6 +1789,18 @@ class AntigravityCoordinatorHost:
             transcript_home=home_dir,
             pause_watchdog_fn=self._should_pause_coordinator_watchdog,
             arm_transcript=self._arm_transcript,
+        )
+
+    def _create_lifecycle(self) -> ContextLifecycleManager:
+        return ContextLifecycleManager(
+            self.desk,
+            clear_daily=self.clear_daily,
+            context_policy=self.policy.get("context") if isinstance(self.policy.get("context"), dict) else None,
+            on_compact=self.compact_with_memory_flush,
+            on_clear=self.clear_session_with_memory_flush,
+            on_log=self._log_in_background,
+            # no idle compaction in a session a wedge respawn reattached until a principal turn finishes in it
+            compact_hold_fn=self._in_session_reattached_by_respawn,
         )
 
     def _create_helper_broker(self) -> HelperBroker:
@@ -1873,7 +1878,8 @@ class AntigravityCoordinatorHost:
     async def _respawn_coordinator_driver_steps(self) -> tuple[str, str]:
         """Replace the coordinator driver and open its session: (the session that was live, "" when it was
         reattached else why not). The session is reattached only once per wedge streak: one reattached by a
-        respawn that wedges again before a prompt finishes in it, or a respawn nested in another, opens a new one."""
+        respawn that wedges again before a principal turn finishes in it, or a respawn nested in another, opens a
+        new one."""
         self._pending_post_compact_hard_rotate = False
         old = self.driver
         prev_sid = (old.session_id if old is not None else "") or ""
@@ -1882,7 +1888,7 @@ class AntigravityCoordinatorHost:
         if prev_sid and self._respawn_depth > 1:
             reattach_error = "its recap turn wedged too"
         elif prev_sid and prev_sid == self._respawn_reattached_sid:
-            reattach_error = "it was reattached after a wedge and wedged again before a turn finished in it"
+            reattach_error = "it was reattached after a wedge and wedged again before a turn of yours finished in it"
         self._respawn_reattached_sid = ""
         self.driver = None
         if old is not None:
@@ -2339,10 +2345,10 @@ class AntigravityCoordinatorHost:
         """Return thought/reasoning levels advertised by the active `agy acp` session."""
         return self._config_option_choices("thought_level", "thinking_level")
 
-    async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str) -> dict[str, Any]:
+    async def _guard_wedged(self, coro: Awaitable[dict[str, Any]], what: str, *, origin: str = "") -> dict[str, Any]:
         """RT-3: every coordinator driver prompt runs through here: a wedged ACP process (it ignored session/cancel)
         is respawned on every path (turn, keepalive ping, /compact, memory flush, post-clear status), then the
-        stall error is re-raised with `respawned` set."""
+        stall error is re-raised with `respawned` set. `origin` is the prompt's turn origin ("" for /compact)."""
         try:
             res = await coro
         except ACPStallTimeoutError as exc:
@@ -2365,9 +2371,18 @@ class AntigravityCoordinatorHost:
                                       "text": f"hansa: coordinator respawn failed ({_describe_error(rexc)})"})
                 exc.respawned = True  # type: ignore[attr-defined]
             raise
-        # a prompt finished: a session reattached by a respawn works again, and a later wedge may reattach it
-        self._respawn_reattached_sid = ""
+        if origin == "principal" and self._in_session_reattached_by_respawn():
+            # a principal turn finished in the session a respawn reattached: it works again, so a later wedge may
+            # reattach it and idle compaction may run in it. No other prompt (inbox, helper result, keepalive,
+            # memory flush, /compact) counts: wedge, reattach, an inbox turn, wedge again could cycle for ever
+            self._respawn_reattached_sid = ""
         return res
+
+    def _in_session_reattached_by_respawn(self) -> bool:
+        """The live session is one a wedge respawn reattached and no principal turn has finished in it yet; idle
+        compaction waits until then."""
+        drv = self.driver
+        return bool(self._respawn_reattached_sid) and drv is not None and drv.session_id == self._respawn_reattached_sid
 
     async def _driver_prompt(self, text: str, *, origin: str, what: str = "turn", **kwargs: Any) -> dict[str, Any]:
         """Every coordinator prompt: project-memory learns its origin (PM-1, never blocking), then it runs under the
@@ -2385,7 +2400,7 @@ class AntigravityCoordinatorHost:
         try:
             while True:
                 try:
-                    return await self._guard_wedged(driver.prompt(text, origin=origin, **kwargs), what)
+                    return await self._guard_wedged(driver.prompt(text, origin=origin, **kwargs), what, origin=origin)
                 except Exception as exc:
                     delay = next(delays, None)
                     if delay is None or not _is_prompt_cancelling_error(exc) or not can_retry():

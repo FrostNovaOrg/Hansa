@@ -1425,7 +1425,7 @@ class ACPProcessDriver:
 
         dumped = _to_plain_dict(resp)
         if inspect_transcript_errors:
-            await self._check_transcript_layout()
+            self._check_transcript_layout()  # never awaits: the finished turn's result is handed back first
         return {
             "text": "".join(self._text_chunks),
             "stop_reason": str(dumped.get("stopReason") or ""),
@@ -1437,24 +1437,28 @@ class ACPProcessDriver:
             "thought_level": self.current_thought_level,
         }
 
-    async def _check_transcript_layout(self) -> None:
+    def _check_transcript_layout(self) -> None:
         """After a finished turn: report once per session (event `transcript_unrecognised`) that the error tailer
-        found no record of a kind it knows in what the session appended, so quota errors would go unnoticed."""
+        found no record of a kind it knows in what the session appended, so quota errors would go unnoticed.
+        Synchronous: the read is in place (bounded, and only until one known record turns up) and the event is
+        scheduled, not awaited, so nothing between the finished turn and its result can be cancelled."""
         tailer = self._error_tailer
         if tailer is None or getattr(tailer, "layout_warned", False):
             return
         try:
-            # read in place (bounded, and only until one known record turns up): no await between the finished
-            # turn and its result, so a cancellation cannot drop the reply here
             if not tailer.layout_unrecognised_after_turn():
                 return
         except Exception:  # noqa: BLE001 - the check never fails a finished turn
             return
         tailer.layout_warned = True
+        self._spawn_bg(self._emit_quietly({"type": "transcript_unrecognised", "source": "error_tailer",
+                                           "role": self.role, "session_id": self.session_id}))
+
+    async def _emit_quietly(self, event: dict[str, Any]) -> None:
+        """_emit for a scheduled event: a failing observer is ignored."""
         try:
-            await self._emit({"type": "transcript_unrecognised", "source": "error_tailer", "role": self.role,
-                              "session_id": self.session_id})
-        except Exception:  # noqa: BLE001 - a failing observer never fails a finished turn
+            await self._emit(event)
+        except Exception:  # noqa: BLE001
             pass
 
     async def compact(
