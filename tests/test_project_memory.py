@@ -1809,9 +1809,11 @@ class VendoredMemoryTest(unittest.TestCase):
             self.tool_call(1, "memory_search", {"query": "*", "cwd": 12345}),
             self.tool_call(2, "memory_save", {"cwd": ["/"], "ops": []}),
         ])
+        self.assertCountEqual([resp["id"] for resp in out], [1, 2])
         for resp in out:
-            self.assertTrue(resp["result"]["isError"])
-            self.assertIn("must be a string", resp["result"]["content"][0]["text"])
+            with self.subTest(request_id=resp["id"]):
+                self.assertTrue(resp["result"]["isError"])
+                self.assertIn("`cwd` must be a string", resp["result"]["content"][0]["text"])
 
     def test_save_holds_project_lock_while_writing(self) -> None:
         import fcntl
@@ -1819,31 +1821,18 @@ class VendoredMemoryTest(unittest.TestCase):
         from hansa.project_memory import store
 
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
-        held: list[bool] = []
-        real_write = store._atomic_write_text
 
-        def checking_write(path, content):
-            with open(proj.memory_dir / ".lock", "a", encoding="utf-8") as fh:
-                try:
+        def check_lock(path, content):
+            with (proj.memory_dir / ".lock").open("rb") as fh:
+                with self.assertRaises(BlockingIOError, msg=f"project lock missing while staging {path.name}"):
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    held.append(False)
-                except BlockingIOError:
-                    held.append(True)
-            return real_write(path, content)
+            return mock.DEFAULT
 
-        real_stage = store._stage_text
-
-        def checking_stage(path, content):
-            checking_write(path, content)  # records the lock state (and writes the live file)...
-            return real_stage(path, content)  # ...then stages as usual
-
-        with mock.patch.object(store, "_atomic_write_text", checking_write), \
-                mock.patch.object(store, "_stage_text", checking_stage):
+        with mock.patch.object(store, "_stage_text", side_effect=check_lock, wraps=store._stage_text) as stage:
             apply_checkpoint(proj, ops=[{"action": "add", "section": "decisions", "text": "Locked."}],
                              conversation_id="c")
-        self.assertGreaterEqual(len(held), 2)  # staged meta.json and index.md
-        self.assertTrue(all(held))
+        self.assertCountEqual([call.args[0] for call in stage.call_args_list],
+                              [proj.memory_dir / "meta.json", proj.memory_dir / "index.md"])
 
     def test_invalid_render_writes_nothing(self) -> None:
         from hansa.project_memory import store

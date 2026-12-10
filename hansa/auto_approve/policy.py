@@ -20,6 +20,25 @@ that no LLM classifier may ever override:
   argument (and the working folder) is expanded and resolved: a protected path, a no-read root
   or a home credential folder is hard-denied for every role; a path outside the desk and the
   lane repositories goes to review (coordinator, operator) or is denied (scout, reviewer).
+- A recursive read (grep -r, rg, find, ls -R, diff -r) or a folder search (grep_search, find_by_name) is hard-denied
+  for every role when its folder holds, at any depth, an entry protected by name or by root, as found on disk within
+  a fixed number of entries (`_folder_refusal`; a folder that cannot be listed, or too many entries, counts as
+  holding one; hidden entries count, for rg too). Its folders are its file operands, read with each program's own
+  table of options (`_OPTION_TABLES`, `_read_find`; long options by any unambiguous start where the GNU tools take
+  that, rg's by exact name): option values, pattern and ignore files and the search pattern never count as operands.
+  Recursion and link following are read generously (`_generous_reading`): such a letter anywhere in a cluster of
+  short options, also after a letter that takes a value on some platform (ls -TR), and a long option word that
+  starts one of their names. Diff given a folder reads it, with or without -r. Where it cannot tell, it looks at
+  more: the working folder too when there is no operand, an option is not in the table, an operand is not on disk
+  (an empty one counts as not on disk) or the shell expands a word other than an operand; every word that names a
+  folder, and every word that names a file is checked as an operand is, whatever it was read as (`_reader_scope`).
+  An unquoted brace expansion, or a `~` form other than ~, ~/... and ~USER of a known user, is never approved. One
+  that follows links (grep -R, rg -L, find -L, ls -RL, diff of folders without --no-dereference; grep or rg with
+  GREP_OPTIONS or RIPGREP_CONFIG_PATH set on the command, through env or in the agents' environment), or any
+  reading command whose paths cannot be worked out, is never Tier-0 approved: review (coordinator, operator), deny
+  (scout, reviewer). The
+  folder-search tools may follow links, so their look follows each link it meets and refuses one that leads into a
+  protected place. A command holding a NUL byte is hard-denied.
 - Pushing and publishing are hard-denied for every role on every kind of turn, by the deny rules the Claude Code
   coordinator's session gets (hansa/cli.py::no_publish_rules, made from NO_PUBLISH and BUILD_PUBLISH): Tier 0 reads
   those rules each time and keeps no list of its own. A program counts by its base name, behind any wrapper, in
@@ -79,7 +98,7 @@ import os
 import re
 import shlex
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -119,15 +138,23 @@ WRITE_EDIT_TOOLS = frozenset({
 
 COMMAND_TOOLS = frozenset({"run_command", "run_checks"})
 
+# File tools that search or list a whole folder: a folder holding a protected entry is refused (`_folder_refusal`).
+FOLDER_SEARCH_TOOLS = frozenset({"grep_search", "find_by_name"})
+
 # Hansa's built-in MCP tools, by their exact names as `agy acp` exposes them (verified live).
 MCP_HANSA_HELPER = "mcp_hansa_helper_hansa_helper"
 MCP_MEMORY_SEARCH = "mcp_hansa_memory_memory_search"
 MCP_MEMORY_SAVE = "mcp_hansa_memory_memory_save"
-# Turns whose prompt comes from the Principal or from Hansa itself (e.g. the pre-compact memory flush),
-# never from worker inbox posts.
-# only for the coordinator's own memory_save (a pre-compact memory flush runs as a "system" turn); everything else
-# treats every non-principal origin as untrusted
-TRUSTED_TURN_ORIGINS = frozenset({"principal", "system"})
+MEMORY_TOOLS = frozenset({MCP_MEMORY_SEARCH, MCP_MEMORY_SAVE})
+# Turn origins, as the Antigravity host labels its coordinator prompts. Only PRINCIPAL_ORIGIN is trusted in general;
+# every other origin is judged as untrusted (an automated [hansa] post, a recap, a keepalive, "system", ...).
+PRINCIPAL_ORIGIN = "principal"
+# The host's pre-compact / pre-clear project-memory flush: its prompt is the host's own, so the coordinator's
+# memory_save is trusted on it, and the project-memory tools are the only tools it may call.
+MEMORY_FLUSH_ORIGIN = "hansa_memory_flush"
+# The turns on which the coordinator's memory_save is trusted. "system" is not one of them: it is no longer trusted
+# for anything.
+MEMORY_SAVE_ORIGINS = frozenset({PRINCIPAL_ORIGIN, MEMORY_FLUSH_ORIGIN})
 
 # Home credential folders and files (relative to a home folder); every role is kept from them.
 HOME_CREDENTIAL_NAMES = (
@@ -232,25 +259,185 @@ ACTIVE_OUTPUT_READ_TOOLS = frozenset({"read_file", "view_file"})
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 # Reading programs (hansa/helper_bash.READERS) whose arguments are inspected path by path.
-_GREP_LIKE = {"grep", "rg"}
-# short options that take a value: the value is a pattern (e), a file (f) or something else (the rest)
-_GREP_SHORT_VALUE = {"grep": "ABCmefdD", "rg": "ABCmefgtTjMrEd"}
-_GREP_LONG_PATTERN = ("--regexp",)
-_GREP_LONG_FILE = ("--file", "--ignore-file", "--exclude-from")
-_GREP_LONG_VALUE = (
-    "--after-context", "--before-context", "--context", "--max-count", "--glob", "--iglob", "--type",
-    "--type-not", "--type-add", "--type-clear", "--threads", "--max-columns", "--replace", "--encoding",
-    "--max-depth", "--maxdepth", "--include", "--exclude", "--exclude-dir", "--color", "--colors", "--sort",
-    "--sortr", "--max-filesize", "--path-separator", "--label", "--binary-files", "--devices", "--directories",
-    "--context-separator", "--field-match-separator", "--field-context-separator", "--engine", "--dfa-size-limit",
-    "--regex-size-limit", "--pre", "--pre-glob", "--hostname-bin", "--hyperlink-format", "--group-separator",
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options of one reading program, as its GNU and its BSD (macOS) versions take them together: short option
+    letters that take no value and that take one (the rest of the word, else the next word), long options that take
+    none, one, or one only as `--name=VALUE`, and other names of the same option. Where the two versions differ, the
+    option counts as taking a value: every word that names a folder is gone down into anyway (`_reader_scope`), so
+    reading a word as a value never leaves a folder unlooked-at. A long option is read by any unambiguous start of
+    its name where the program takes that (getopt_long, as the GNU tools read them); rg takes exact names only, and
+    `--no-NAME` for each of its own."""
+    flags: str
+    values: str
+    long_flags: tuple[str, ...]
+    long_values: tuple[str, ...]
+    long_optional: tuple[str, ...] = ()
+    aliases: tuple[tuple[str, str], ...] = ()
+    abbreviate: bool = True
+    negations: bool = False
+
+    def long(self, name: str) -> list[tuple[str, str]]:
+        """(the option's name, 'flag' | 'value' | 'optional') of each option one long option word names: one, none
+        (an unknown word) or more (an ambiguous start)."""
+        kinds = {**dict.fromkeys(self.long_flags, "flag"), **dict.fromkeys(self.long_values, "value"),
+                 **dict.fromkeys(self.long_optional, "optional")}
+        alias = dict(self.aliases)
+        if name in kinds:
+            return [(alias.get(name, name), kinds[name])]
+        if self.negations and ((name.startswith("--no-") and "--" + name[5:] in kinds)
+                               or kinds.get("--no-" + name[2:]) == "flag"):
+            return [(name, "flag")]
+        if not self.abbreviate or len(name) < 3:
+            return []
+        found: dict[str, str] = {}
+        for option, kind in kinds.items():
+            if option.startswith(name):
+                found.setdefault(alias.get(option, option), kind)
+        return list(found.items())
+
+
+_GREP_OPTIONS = _Options(
+    flags="0123456789EFGHIJLMOPRSTUVZabchilnopqrsuvwxyz",
+    values="ABCDXdefm",  # -X MATCHER is GNU's (BSD's -X, xz, is a flag)
+    long_flags=(
+        "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--ignore-case", "--no-ignore-case",
+        "--word-regexp", "--line-regexp", "--null-data", "--no-messages", "--invert-match", "--version", "--help",
+        "--byte-offset", "--unix-byte-offsets", "--line-number", "--line-buffered", "--with-filename", "--no-filename",
+        "--only-matching", "--quiet", "--silent", "--text", "--binary", "--recursive", "--dereference-recursive",
+        "--files-without-match", "--files-with-matches", "--count", "--initial-tab", "--null", "--no-group-separator",
+        "--mmap", "--bz2decompress", "--decompress", "--lzma", "--xz",
+    ),
+    long_values=(
+        "--regexp", "--file", "--max-count", "--label", "--binary-files", "--directories", "--devices", "--include",
+        "--exclude", "--exclude-from", "--exclude-dir", "--include-dir", "--after-context", "--before-context",
+        "--context", "--group-separator",
+    ),
+    long_optional=("--color", "--colour"),
+    aliases=(("--colour", "--color"), ("--silent", "--quiet")),
 )
+_RG_OPTIONS = _Options(
+    flags=".0FHILNPSUVabchilnopqsuvwxz",
+    values="ABCEMTdefgjmrt",
+    long_flags=(
+        "--search-zip", "--case-sensitive", "--crlf", "--fixed-strings", "--ignore-case", "--invert-match",
+        "--line-regexp", "--mmap", "--multiline", "--multiline-dotall", "--no-unicode", "--null-data", "--pcre2",
+        "--smart-case", "--stop-on-nonmatch", "--text", "--word-regexp", "--auto-hybrid-regex", "--no-pcre2-unicode",
+        "--binary", "--follow", "--glob-case-insensitive", "--hidden", "--ignore-file-case-insensitive", "--ignore",
+        "--no-ignore", "--no-ignore-dot", "--no-ignore-exclude", "--no-ignore-files", "--no-ignore-global",
+        "--no-ignore-parent", "--no-ignore-vcs", "--no-require-git", "--one-file-system", "--unrestricted",
+        "--block-buffered", "--byte-offset", "--column", "--heading", "--help", "--include-zero", "--line-buffered",
+        "--line-number", "--no-line-number", "--max-columns-preview", "--null", "--only-matching", "--passthru",
+        "--passthrough", "--pretty", "--quiet", "--trim", "--vimgrep", "--with-filename", "--no-filename",
+        "--sort-files", "--count", "--count-matches", "--files-with-matches", "--files-without-match", "--json",
+        "--debug", "--no-ignore-messages", "--no-messages", "--stats", "--trace", "--files", "--no-config",
+        "--pcre2-version", "--type-list", "--version", "--no-context-separator",
+    ),
+    long_values=(
+        "--regexp", "--file", "--pre", "--pre-glob", "--dfa-size-limit", "--encoding", "--engine", "--max-count",
+        "--regex-size-limit", "--threads", "--glob", "--iglob", "--ignore-file", "--max-depth", "--maxdepth",
+        "--max-filesize", "--type", "--type-not", "--type-add", "--type-clear", "--after-context", "--before-context",
+        "--color", "--colors", "--context", "--context-separator", "--field-context-separator",
+        "--field-match-separator", "--hostname-bin", "--hyperlink-format", "--max-columns", "--path-separator",
+        "--replace", "--sort", "--sortr", "--generate",
+    ),
+    abbreviate=False,
+    negations=True,
+)
+# ls: GNU's -I, -T and -w and BSD's -D take a value; each is a flag in the other version
+_LS_OPTIONS = _Options(
+    flags="1@%,AaBbCcdeFfGgHhikLlmNnOoPpQqRrSstUuvWXxyZ",
+    values="DITw",
+    long_flags=(
+        "--all", "--almost-all", "--author", "--escape", "--ignore-backups", "--directory", "--dired", "--file-type",
+        "--full-time", "--group-directories-first", "--no-group", "--human-readable", "--si",
+        "--dereference-command-line", "--dereference-command-line-symlink-to-dir", "--inode", "--kibibytes",
+        "--dereference", "--numeric-uid-gid", "--literal", "--hide-control-chars", "--show-control-chars",
+        "--quote-name", "--reverse", "--recursive", "--size", "--context", "--zero", "--help", "--version",
+    ),
+    long_values=(
+        "--block-size", "--format", "--hide", "--ignore", "--indicator-style", "--quoting-style", "--sort", "--tabsize",
+        "--time", "--time-style", "--width",
+    ),
+    long_optional=("--color", "--classify", "--hyperlink"),
+)
+_DIFF_OPTIONS = _Options(
+    flags="0123456789BEHNPTZabcdefilnpqrstuvwy",
+    values="ACDFILSUWXx",
+    long_flags=(
+        "--normal", "--brief", "--report-identical-files", "--ed", "--forward-ed", "--rcs", "--side-by-side",
+        "--left-column", "--suppress-common-lines", "--show-c-function", "--expand-tabs", "--initial-tab",
+        "--suppress-blank-empty", "--paginate", "--new-file", "--unidirectional-new-file", "--ignore-case",
+        "--ignore-file-name-case", "--no-ignore-file-name-case", "--ignore-tab-expansion", "--ignore-trailing-space",
+        "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--text", "--strip-trailing-cr",
+        "--minimal", "--speed-large-files", "--recursive", "--no-dereference", "--binary", "--help", "--version",
+    ),
+    long_values=(
+        "--width", "--show-function-line", "--label", "--tabsize", "--ignore-matching-lines", "--ifdef",
+        "--old-group-format", "--new-group-format", "--unchanged-group-format", "--changed-group-format",
+        "--line-format", "--old-line-format", "--new-line-format", "--unchanged-line-format", "--horizon-lines",
+        "--exclude", "--exclude-from", "--starting-file", "--from-file", "--to-file", "--algorithm", "--palette",
+        "--context", "--unified",
+    ),
+    long_optional=("--color",),
+)
+_OPTION_TABLES = {"grep": _GREP_OPTIONS, "rg": _RG_OPTIONS, "ls": _LS_OPTIONS, "diff": _DIFF_OPTIONS}
+# What some of those options do, by the name the table knows them by: make the read recursive, follow symbolic links
+# inside the folders it reads (grep -R and BSD's -S, rg -L, ls -L; find -L or -follow, and a recursive diff unless
+# given --no-dereference: `_reader_scope`), give the search pattern, or name a file of patterns or of names to skip.
+_RECURSIVE_OPTIONS = {"grep": ("-r", "-R", "--recursive", "--dereference-recursive"), "ls": ("-R", "--recursive"),
+                      "diff": ("-r", "--recursive")}
+_FOLLOW_OPTIONS = {"grep": ("-R", "-S", "--dereference-recursive"), "rg": ("-L", "--follow"),
+                   "ls": ("-L", "--dereference")}
+# The same, judged generously (`_generous_reading`): each such letter anywhere in a cluster of short options (also
+# after a letter that takes a value on one platform: `ls -TR DIR` lists DIR recursively on macOS), in any word, and
+# each long option word that is a start of one of those names.
+_RECURSIVE_LETTERS = {p: "".join(o[1] for o in opts if len(o) == 2) for p, opts in _RECURSIVE_OPTIONS.items()}
+_FOLLOW_LETTERS = {p: "".join(o[1] for o in opts if len(o) == 2) for p, opts in _FOLLOW_OPTIONS.items()}
+_PATTERN_OPTIONS = ("-e", "--regexp")
+_PATTERN_FILE_OPTIONS = ("-f", "--file")
+_SKIP_FILE_OPTIONS = {"grep": ("--exclude-from",), "rg": ("--ignore-file",)}
+# diff's options whose value is a file or folder it compares, as its operands are
+_DIFF_OPERAND_OPTIONS = ("--from-file", "--to-file")
+# The variable that gives each of them options from outside its words (ripgrep's config file, grep's default
+# options), set on the command (`NAME=VALUE rg ...`, `env NAME=VALUE grep ...`) or in the environment the agents'
+# shells get (hansa/coord_antigravity.py::coordinator_antigravity_env passes hansa's own on): those options may
+# follow links (and make grep recursive), so the read counts as a recursive one that follows links.
+_LINK_FOLLOWING_ENV = {"grep": "GREP_OPTIONS", "rg": "RIPGREP_CONFIG_PATH"}
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# env's options that only change the environment (the first two take a variable name); any other is not read here
+_ENV_NAME_OPTIONS = ("-u", "--unset")
+_ENV_FLAGS = ("-", "-i", "--ignore-environment", "-v", "--debug")
+# find's options before its starting points (GNU: -H -L -P; BSD: also -E -X -d -s -x, which may be bundled), up
+# to a `--`. GNU find's -O LEVEL and -D WHAT come there too; BSD find's -f PATH adds a starting point (a word starting
+# `-f` that names a primary is GNU's primary; BSD would read it as -f and a path, which is gone down into anyway).
+_FIND_GLOBAL_OPTIONS_RE = re.compile(r"-[EHLPXdsx]+")
+_FIND_OPTIMIZE_RE = re.compile(r"-O\d*")
+_FIND_F_PREDICATES = frozenset({
+    "-false", "-fls", "-fprint", "-fprint0", "-fprintf", "-follow", "-fstype", "-files0-from", "-flags",
+})
+# find's expression, GNU's and BSD's primaries together: those whose value is a name pattern, number, time, ...
+# (`_FIND_NAME_PREDICATES`), a file it compares with or writes (`_FIND_FILE_PRIMARIES`, and -newerXY whose Y is not
+# t), a file and a format (-fprintf), a command up to `;` or `+` (`_FIND_COMMAND_PRIMARIES`), and those that take none.
 _FIND_NAME_PREDICATES = {
     "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname",
     "-type", "-xtype", "-maxdepth", "-mindepth", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-mtime",
     "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-links", "-inum", "-fstype", "-printf", "-regextype",
-    "-newermt", "-newerat", "-newerct",
+    "-newermt", "-newerat", "-newerct", "-newerBt", "-used", "-context", "-Bmin", "-Btime", "-flags", "-xattrname",
 }
+_FIND_FILE_PRIMARIES = frozenset({
+    "-newer", "-anewer", "-cnewer", "-mnewer", "-Bnewer", "-samefile", "-files0-from", "-fprint", "-fprint0", "-fls",
+})
+_FIND_NEWER_RE = re.compile(r"-newer[aBcm][aBcm]")
+_FIND_COMMAND_PRIMARIES = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FIND_FLAG_PRIMARIES = frozenset({
+    "-depth", "-d", "-empty", "-executable", "-false", "-true", "-readable", "-writable", "-nogroup", "-nouser",
+    "-delete", "-ls", "-print", "-print0", "-prune", "-quit", "-follow", "-mount", "-xdev", "-noleaf",
+    "-ignore_readdir_race", "-noignore_readdir_race", "-daystart", "-warn", "-nowarn", "-help", "-version", "--help",
+    "--version", "-acl", "-sparse", "-xattr", "-not", "-a", "-and", "-o", "-or", ",", "(", ")", "!",
+})
 _MAX_GLOB_MATCHES = 256
 
 
@@ -706,9 +893,76 @@ def _has_brace_expansion(word: str) -> bool:
 
 @dataclass
 class _PathScope:
-    refusal: str = ""   # a protected / no-read / credential path: hard deny
+    refusal: str = ""   # a protected / no-read / credential path, or a recursive read over one: hard deny
     outside: bool = False  # a path outside the desk and the lane repositories
-    unclear: str = ""   # cannot be resolved here (brace expansion, too many glob matches, recursion over a restricted root)
+    unclear: str = ""   # cannot be resolved here (brace expansion, too many glob matches, a read following links)
+    looked: int = 0     # folder entries looked at so far for this command (`_folder_refusal`)
+    walked: set = field(default_factory=set)  # the real folders already gone down into for this command
+
+
+# How many folder entries, for one command or one search tool call, are looked at on disk to decide whether a
+# recursive read or a folder search reaches a protected entry (`_folder_refusal`); reaching it refuses the read.
+_MAX_FOLDER_ENTRIES = 5000
+NARROWER_FOLDER = "search a narrower folder that holds none of them"
+# A reading command whose paths cannot all be worked out here: never approved by Tier 0.
+UNSCOPED_READ = "the paths it reads cannot be worked out"
+# `~-`, `~+`, `~N`, `~+N`, `~-N` (the shell's previous, current and stacked folders) and `~NAME` for no known user
+TILDE_READ = "a ~ form other than ~, ~/... or ~USER, whose folder cannot be worked out here"
+NUL_REASON = "command holds a NUL byte, which no shell command needs and which hides what the shell would run"
+
+
+def _protected_place(real: str, hard: list[tuple[str, str]]) -> str:
+    """The label of what a real path is protected as, by name or by root, or holds as a root below it; '' if none."""
+    if PROTECTED_PATH_RE.search(real):
+        return PROTECTED_PATH_LABEL
+    for label, root in hard:
+        if _real_under(real, root) or _real_under(root, real):
+            return label
+    return ""
+
+
+def _folder_refusal(folder: str, hard: list[tuple[str, str]], scope: _PathScope, *, follow_links: bool = False) -> str:
+    """Why a recursive read or a folder search of `folder` is refused, '' when it is not.
+
+    Refused when the folder holds, at any depth, a no-read root or home credential folder (`hard`), or an entry the
+    floor protects by name (PROTECTED_PATH_RE: `secrets/`, `.hansa/`, `.agents/`, a repository's `.git/config`,
+    ...), looked for on disk; also when a folder in it cannot be listed, or when more than _MAX_FOLDER_ENTRIES
+    entries (counted across the whole command in `scope.looked`) would have to be looked at. Hidden entries count
+    for every program, rg too: its ignore files and globs can bring them back in.
+
+    Links in the folder are not followed for a shell read, as a recursive read that does not follow links reads them
+    (one that follows links is never approved: `_reader_scope`). With `follow_links` (Antigravity's folder-search
+    tools, which may follow them) each link met is followed, within the same count of entries: one that leads into a
+    protected place, or to a folder holding one, refuses the search."""
+    real = _real(folder)
+    for label, root in hard:
+        if _real_under(root, real):
+            return f"a folder holding {label}; {NARROWER_FOLDER}"
+    stack = [folder]
+    followed = {real}
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    scope.looked += 1
+                    if scope.looked > _MAX_FOLDER_ENTRIES:
+                        return (f"folders with more than {_MAX_FOLDER_ENTRIES} entries, too many to check for "
+                                f"protected paths; {NARROWER_FOLDER}")
+                    if PROTECTED_PATH_RE.search(entry.path):
+                        return f"a folder holding {PROTECTED_PATH_LABEL} at some depth; {NARROWER_FOLDER}"
+                    if follow_links and entry.is_symlink():
+                        target = _real(entry.path)
+                        why = _protected_place(target, hard)
+                        if why:
+                            return f"a folder holding a link into {why}; {NARROWER_FOLDER}"
+                        if target not in followed and os.path.isdir(target):
+                            followed.add(target)
+                            stack.append(target)
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+    except (OSError, ValueError):
+        return f"a folder that cannot be listed in full, so it may hold a protected path; {NARROWER_FOLDER}"
+    return ""
 
 
 def _scope_one(
@@ -730,6 +984,7 @@ def _scope_one(
         scope.unclear = scope.unclear or "brace expansion in a path argument"
     for expanded in _expand_home(word, homes):
         targets = [expanded]
+        walked = [expanded]  # what a recursive read goes down into: the word, or a glob's matches
         if any(c in expanded for c in "*?["):
             base = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
             why = _glob_reaches(base, hard)
@@ -747,6 +1002,7 @@ def _scope_one(
             static = re.split(r"[*?\[]", expanded, maxsplit=1)[0]
             static_dir = os.path.dirname(static) if not static.endswith("/") else static
             targets = [*matches, static_dir or "."]
+            walked = matches
         for t in targets:
             why = _is_protected_path(t, cwd, no_read_roots, hard_roots=hard, check_names=check_names)
             if why:
@@ -756,16 +1012,280 @@ def _scope_one(
             real_t = _real(full)
             if count_outside and not any(_real_under(real_t, r) for r in allowed):
                 scope.outside = True
-            if recursive and os.path.isdir(full):
-                for label, root in hard:
-                    if root != real_t and _real_under(root, real_t):
-                        scope.unclear = scope.unclear or f"a recursive read reaches {label}"
-                        break
+            if recursive and t in walked and os.path.isdir(full) and real_t not in scope.walked:
+                scope.walked.add(real_t)
+                why = _folder_refusal(full, hard, scope)
+                if why:
+                    scope.refusal = why
+                    return
 
 
-def _long_opt(name: str, opts: tuple[str, ...]) -> bool:
-    """Whether long option `name` is one of `opts`, or a start of one (getopt takes those) of 4+ characters."""
-    return name in opts or (len(name) >= 4 and any(o.startswith(name) for o in opts))
+def _long_options(name: str, known: Iterable[str]) -> tuple[str, ...]:
+    """The long options of `known` one option word (its name, without `=VALUE`) names, as getopt_long reads it: its
+    exact name alone, else each option it is a start of, from `--` and one letter on (`--rec` for `--recursive`).
+    More than one is a word the program refuses as ambiguous; the caller then takes each of them (fail closed)."""
+    known = tuple(known)
+    if name in known:
+        return (name,)
+    if len(name) < 3 or not name.startswith("--"):
+        return ()
+    return tuple(o for o in known if o.startswith(name))
+
+
+def _reader_start(words: list[str]) -> tuple[int, list[str]] | None:
+    """(where the program is, the `NAME=VALUE` words set for it) of a command's words, past `NAME=VALUE` assignments
+    and one `env` that only sets or unsets variables (`env -i`, `-u NAME`, `--`); None when env is given any other
+    option (`-C DIR`, `-S STRING`, ...), which is not read here, or no program follows."""
+    sets: list[str] = []
+    i = 0
+    while i < len(words) and _ASSIGNMENT_RE.match(words[i]):
+        sets.append(words[i])
+        i += 1
+    if i < len(words) and words[i] == "env":
+        i += 1
+        options = True
+        while i < len(words):
+            w = words[i]
+            if _ASSIGNMENT_RE.match(w):
+                sets.append(w)
+                options = False
+            elif not options or not w.startswith("-"):
+                break
+            elif w == "--":
+                options = False
+            elif w in _ENV_NAME_OPTIONS:
+                i += 1  # its variable name
+            elif not (w in _ENV_FLAGS or w.startswith("--unset=") or (w.startswith("-u") and w[2:3] != "-")):
+                return None
+            i += 1
+    return (i, sets) if i < len(words) else None
+
+
+def _unquoted_marks(command: str, count: int) -> list[tuple[bool, bool]]:
+    """For each word of a plain command (`_plain_words`), whether it holds an unquoted, unescaped glob character
+    (`*`, `?`, `[`) and whether it holds an unquoted brace expansion (`{a,b}`, `{1..3}`): the shell turns such a word
+    into other words, or into several. When the scan does not give `count` words, every word is taken to hold both
+    (fail closed)."""
+    out: list[tuple[bool, bool]] = []
+    text: list[str] = []  # the word's characters, each quoted or escaped one as `_` (so it starts no expansion)
+    glob = in_word = False
+    quote = ""
+    i, n = 0, len(command)
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            quote = "" if c == "'" else quote
+            text.append("_")
+        elif quote == '"':
+            if c == "\\" and i + 1 < n and command[i + 1] in '\\"$`':
+                i += 1
+            quote = "" if c == '"' else quote
+            text.append("_")
+        elif c in " \t":
+            if in_word:
+                out.append((glob, _has_brace_expansion("".join(text))))
+            text, glob, in_word = [], False, False
+        else:
+            in_word = True
+            if c == "\\":
+                i += 1
+                text.append("_")
+            elif c in "'\"":
+                quote = c
+            else:
+                glob = glob or c in "*?["
+                text.append(c)
+        i += 1
+    if in_word:
+        out.append((glob, _has_brace_expansion("".join(text))))
+    return out if len(out) == count else [(True, True)] * count
+
+
+def _read_options(args: list[str], table: _Options) -> tuple[list[tuple[str, str | None]], list[int], bool]:
+    """(each option given, by the name `table` knows it by, with its value or None; the places in `args` of the
+    words that are not options (a pattern, the operands); whether the reading is unsure), as getopt_long reads a
+    reading program's arguments: options may follow operands, `--` ends them, a cluster of short options ends at the
+    first that takes a value. Unsure when a word names no option of the table, names more than one (an ambiguous
+    start), or gives a flag a value: the program refuses such a word, or reads it some way the table does not know."""
+    options: list[tuple[str, str | None]] = []
+    positional: list[int] = []
+    unsure = False
+    i, end_opts = 0, False
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if end_opts or w == "-" or not w.startswith("-"):
+            positional.append(i - 1)
+            continue
+        if w == "--":
+            end_opts = True
+            continue
+        if w.startswith("--"):
+            name, eq, val = w.partition("=")
+            found = table.long(name)
+            if len(found) != 1:
+                unsure = True
+                options.extend((o, val if eq else None) for o, _kind in found)
+                continue
+            option, kind = found[0]
+            if kind == "value" and not eq:
+                val = args[i] if i < len(args) else ""
+                i += 1
+            elif kind == "flag" and eq:
+                unsure = True
+            options.append((option, val if kind == "value" or eq else None))
+            continue
+        for k, ch in enumerate(w[1:], start=1):
+            if ch in table.values:
+                val = w[k + 1:]
+                if not val:
+                    val = args[i] if i < len(args) else ""
+                    i += 1
+                options.append((f"-{ch}", val))
+                break
+            if ch not in table.flags:
+                unsure = True  # an option it does not know: what follows is read as more letters, and looked at
+            options.append((f"-{ch}", None))
+    return options, positional, unsure
+
+
+def _read_find(args: list[str]) -> tuple[list[int], list[str], list[tuple[str, int]], bool, bool]:
+    """(the places of find's starting points in `args`, the starting points stuck to BSD's -f, (primary, place of its
+    value) for each value in the expression, whether it follows links, whether the reading is unsure) of find's
+    arguments: its leading options up to the first other word or a `--`, its starting points up to the first word of
+    the expression, then the expression, primary by primary. Unsure on a primary neither GNU nor BSD find has, or a
+    word of the expression no primary takes."""
+    starts: list[int] = []
+    stuck: list[str] = []
+    values: list[tuple[str, int]] = []
+    unsure = False
+    # -L before the starting points or -follow anywhere, judged generously: an L in any word of single-dash letters
+    # (also after them, which find refuses, or in a value: fail closed; no primary of either find holds an L)
+    follows = any(w == "-follow" or re.fullmatch(r"-[A-Za-z]*L[A-Za-z]*", w) for w in args)
+    i = 0
+    while i < len(args):  # its options before the starting points
+        w = args[i]
+        if w == "--":
+            i += 1
+            break
+        if _FIND_GLOBAL_OPTIONS_RE.fullmatch(w) or _FIND_OPTIMIZE_RE.fullmatch(w):
+            i += 1
+        elif w == "-D":
+            i += 2  # GNU: what to debug
+        elif w.startswith("-f") and w not in _FIND_F_PREDICATES:
+            if w[2:]:
+                stuck.append(w[2:])  # BSD: -fPATH
+            else:
+                starts.append(i + 1)  # BSD: -f PATH
+            i += 1 if w[2:] else 2
+        else:
+            break
+    while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", "!", ")")):
+        starts.append(i)
+        i += 1
+    while i < len(args):  # its expression
+        w = args[i]
+        i += 1
+        if w in _FIND_COMMAND_PRIMARIES:
+            while i < len(args) and args[i] not in (";", "+"):
+                values.append((w, i))
+                i += 1
+            i += 1
+        elif w in _FIND_NAME_PREDICATES or w in _FIND_FILE_PRIMARIES or _FIND_NEWER_RE.fullmatch(w):
+            values.append((w, i))
+            i += 1
+        elif w == "-fprintf":
+            values.extend(((w, i), ("-printf", i + 1)))
+            i += 2
+        elif w == "-depth" and i < len(args) and re.fullmatch(r"[-+]?\d+", args[i]):
+            i += 1  # BSD: -depth N
+        elif w not in _FIND_FLAG_PRIMARIES:
+            unsure = True  # a primary neither find has, or a word in the expression no primary takes
+            if not w.startswith("-"):
+                values.append(("", i - 1))
+    return [s for s in starts if s < len(args)], stuck, [(p, v) for p, v in values if v < len(args)], follows, unsure
+
+
+def _names_existing(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> bool:
+    """Whether a word names something on disk: itself, or (`glob`) any path its glob characters match. An empty word
+    names nothing (every reading program refuses it), although it would resolve to the working folder."""
+    if not word:
+        return False
+    for expanded in _expand_home(word, homes):
+        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        if os.path.lexists(full):
+            return True
+        if glob and any(c in expanded for c in "*?["):
+            try:
+                if _glob_including_hidden(full):
+                    return True
+            except (OSError, ValueError, re.error):
+                return True
+    return False
+
+
+def _generous_reading(prog: str, args: list[str]) -> tuple[bool, bool]:
+    """(whether the command may read recursively, whether it may follow links inside its folders), judged
+    generously: a recursion or link-following letter anywhere in a word that starts with one dash (wherever the
+    reading put that word: a cluster cut short by a letter that takes a value on one platform only, a word taken as
+    a value), and a long option word whose name is a start of one of those options' names, in any program's
+    spelling (rg's included, which takes exact names only)."""
+    rec_letters, follow_letters = _RECURSIVE_LETTERS.get(prog, ""), _FOLLOW_LETTERS.get(prog, "")
+    rec_long = [o for o in _RECURSIVE_OPTIONS.get(prog, ()) if o.startswith("--")]
+    follow_long = [o for o in _FOLLOW_OPTIONS.get(prog, ()) if o.startswith("--")]
+    recursive = follows = False
+    for w in args:
+        if w.startswith("--"):
+            name = w.partition("=")[0]
+            if len(name) > 2:
+                recursive = recursive or any(o.startswith(name) for o in rec_long)
+                follows = follows or any(o.startswith(name) for o in follow_long)
+        elif w.startswith("-") and len(w) > 1:
+            recursive = recursive or any(c in rec_letters for c in w[1:])
+            follows = follows or any(c in follow_letters for c in w[1:])
+    return recursive, follows
+
+
+def _unknown_tilde(word: str) -> bool:
+    """Whether a word starts with a `~` form other than `~`, `~/...` and `~USER[/...]` for a user this system knows
+    (`~-`, `~+`, `~2`, `~+1`, `~-1`, `~nobody-here`): the shell reads another folder for it, or none."""
+    if not word.startswith("~"):
+        return False
+    head = word[1:].partition("/")[0]
+    return bool(head) and os.path.expanduser("~" + head).startswith("~")
+
+
+def _existing_refusal(
+    word: str, cwd: Path, *, homes: list[Path], hard: list[tuple[str, str]], allowed: list[str],
+    no_read_roots: list[Path], scope: _PathScope,
+) -> None:
+    """Check a word that names something on disk as an operand is checked, whatever the reading made of it: its
+    protected names and roots (`scope.refusal`), and whether it lies outside the desk and the lane repositories
+    (`scope.outside`). The word is taken literally: glob characters in it are not expanded here."""
+    if scope.refusal or not word:
+        return
+    for expanded in _expand_home(word, homes):
+        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        if not os.path.lexists(full):
+            continue
+        why = _is_protected_path(full, cwd, no_read_roots, hard_roots=hard)
+        if why:
+            scope.refusal = why
+            return
+        if not any(_real_under(_real(full), r) for r in allowed):
+            scope.outside = True
+
+
+def _word_parts(word: str) -> list[str]:
+    """The strings one word may name a file or folder by: the word, what follows its first and its last `=`
+    (`--option=VALUE`), and for a cluster of short options every rest of it after its first letter (a value stuck to
+    whichever letter takes one)."""
+    out = [word]
+    if "=" in word:
+        out += [word.partition("=")[2], word.rpartition("=")[2]]
+    if word.startswith("-") and not word.startswith("--"):
+        out += [word[k:] for k in range(2, len(word))]
+    return [p for p in dict.fromkeys(out) if p]
 
 
 def _reader_scope(
@@ -777,140 +1297,185 @@ def _reader_scope(
     allowed: list[str],
     no_read_roots: list[Path],
 ) -> _PathScope | None:
-    """Path scope of one plain reading command (hansa/helper_bash.READERS); None for any other command."""
+    """Path scope of one plain reading command (hansa/helper_bash.READERS), also behind `NAME=VALUE` assignments and
+    an `env` that only sets variables (`_reader_start`); None for any other command.
+
+    grep, rg, ls, diff and find are read with their own tables of options (`_OPTION_TABLES`, `_read_find`): the
+    operands (the files and folders it reads) apart from option values and grep's or rg's search pattern, which are
+    checked as paths when they look like one, or against the roots only. Recursion and link following are read
+    generously (`_generous_reading`), and diff given a folder is a recursive read of it. A recursive read (grep -r,
+    rg, find, ls -R, diff of folders) goes down into each operand (`_folder_refusal`) and, whatever the reading made
+    of it, into every word of the command that names a folder (also after `=`, and the folders an unquoted glob
+    matches); every word that names a file on disk is checked as an operand is (`_existing_refusal`). It goes down
+    into the working folder too when it has no operand, and whenever the reading is unsure: an option its table does
+    not know, an operand that does not exist (or is empty), or a word other than an operand the shell expands (an
+    unquoted glob that matches, so the words after it move). Any unquoted brace expansion, and a `~` form whose
+    folder cannot be worked out here (`_unknown_tilde`), leaves its paths unknown (never approved)."""
     words = _plain_words(command)
-    if not words or words[0] not in helper_bash.READERS:
+    start = _reader_start(words) if words else None
+    if start is None or words[start[0]] not in helper_bash.READERS:
         return None
-    prog, args = words[0], words[1:]
+    at, sets = start
+    prog, args = words[at], words[at + 1:]
+    marks = _unquoted_marks(command, len(words))[at + 1:]
     scope = _PathScope()
     kw = dict(homes=homes, hard=hard, allowed=allowed, no_read_roots=no_read_roots, scope=scope)
     # The working folder is always read from (relative paths, or no path at all).
     _scope_one(str(cwd), cwd, **kw)
     if scope.refusal:
         return scope
+    if any(brace for _glob, brace in marks):
+        scope.unclear = scope.unclear or "brace expansion in an argument"
+    set_values = [p for s in sets for p in dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])) if p]
+    if any(_unknown_tilde(part) for w in args for part in _word_parts(w)) or any(map(_unknown_tilde, set_values)):
+        scope.unclear = scope.unclear or TILDE_READ
 
-    paths: list[str] = []
+    operands: list[int] = []  # places in args of the files and folders it reads: gone down into when recursive
+    extra: list[str] = []  # other words it reads as files or folders (diff --from-file=DIR, BSD find -fDIR)
+    files: list[str] = []  # option values and a pattern that look like paths: checked as paths
     loose: list[str] = []  # words that may be a path or a pattern: checked against the roots, not the names
-    recursive = False
+    recursive = unsure = False
+    follows = False  # a recursive read that follows symbolic links inside its folders (_FOLLOW_OPTIONS)
+    for s in sets:  # a value set for it (`RIPGREP_CONFIG_PATH=FILE`) is checked as a path
+        files.extend(dict.fromkeys((s.partition("=")[2], s.rpartition("=")[2])))
+    env_name = _LINK_FOLLOWING_ENV.get(prog, "")
+    env_follows = bool(env_name) and (env_name in os.environ or any(s.partition("=")[0] == env_name for s in sets))
 
-    if prog in _GREP_LIKE:
-        recursive = prog == "rg"
-        short_value = _GREP_SHORT_VALUE[prog]
-        positional: list[str] = []
-        pattern_given = False
-        files_mode = False
-        i, end_opts = 0, False
-        while i < len(args):
-            w = args[i]
-            i += 1
-            if end_opts or w == "-" or not w.startswith("-"):
-                positional.append(w)
+    if prog in _OPTION_TABLES:
+        table = _OPTION_TABLES[prog]
+        options, positional, unsure = _read_options(args, table)
+        recursive, follows = _generous_reading(prog, args)
+        recursive = recursive or prog == "rg"
+        pattern_given = prog not in ("grep", "rg")
+        # --no-dereference counts only when no word could also be read as another option
+        no_dereference = prog == "diff" and any(n == "--no-dereference" for n, _v in options) and not any(
+            len(found) > 1 and any(o == "--no-dereference" for o, _k in found)
+            for found in (table.long(w.partition("=")[0]) for w in args if w.startswith("--")))
+        for name, val in options:
+            recursive = recursive or name in _RECURSIVE_OPTIONS.get(prog, ())
+            if prog == "grep" and name in ("-d", "--directories") and val and "recurse".startswith(val.lower()):
+                recursive = True
+            follows = follows or name in _FOLLOW_OPTIONS.get(prog, ())
+            if val is None:
+                pattern_given = pattern_given or (prog == "rg" and name == "--files")
                 continue
-            if w == "--":
-                end_opts = True
-                continue
-            if w.startswith("--"):
-                name, eq, val = w.partition("=")
-                if name == "--files":
-                    files_mode = True
-                    continue
-                if _long_opt(name, ("--recursive", "--dereference-recursive")):
-                    recursive = True
-                if _long_opt(name, _GREP_LONG_FILE + _GREP_LONG_PATTERN + _GREP_LONG_VALUE):
-                    if not eq:
-                        val = args[i] if i < len(args) else ""
-                        i += 1
-                    if _long_opt(name, _GREP_LONG_FILE):
-                        paths.append(val)
-                        pattern_given = True
-                    elif _long_opt(name, _GREP_LONG_PATTERN):
-                        pattern_given = True
-                        loose.append(val)
-                    else:
-                        if _long_opt(name, ("--directories",)) and val == "recurse":
-                            recursive = True
-                        if "/" in val or val.startswith("~"):
-                            loose.append(val)
-                elif eq:
+            if prog in ("grep", "rg") and name in _PATTERN_OPTIONS:
+                pattern_given = True
+                loose.append(val)
+            elif prog in ("grep", "rg") and name in (*_PATTERN_FILE_OPTIONS, *_SKIP_FILE_OPTIONS[prog]):
+                pattern_given = pattern_given or name in _PATTERN_FILE_OPTIONS
+                files.append(val)  # a file of patterns or of names to skip: never an operand
+            elif prog in ("grep", "rg"):
+                if "/" in val or val.startswith("~"):
                     loose.append(val)
-                continue
-            # a cluster of short options, the first one taking a value ends it
-            letters = w[1:]
-            for k, ch in enumerate(letters):
-                if prog == "grep" and ch in "rR":
-                    recursive = True
-                if ch in short_value:
-                    val = letters[k + 1:]
-                    if not val:
-                        val = args[i] if i < len(args) else ""
-                        i += 1
-                    if ch == "f":
-                        paths.append(val)
-                        pattern_given = True
-                    elif ch == "e":
-                        pattern_given = True
-                        loose.append(val)
-                    elif prog == "grep" and ch == "d" and val == "recurse":
-                        recursive = True
-                    elif "/" in val or val.startswith("~"):
-                        loose.append(val)
-                    break
-        if positional and not pattern_given and not files_mode:
-            pattern, positional = positional[0], positional[1:]
-            if "/" in pattern or pattern.startswith(("~", ".")):
-                paths.append(pattern)
+            elif prog == "diff" and name in _DIFF_OPERAND_OPTIONS:
+                extra.append(val)
             else:
-                loose.append(pattern)
-        paths.extend(positional)
+                files.append(val)  # an ls or diff option's value
+        if positional and not pattern_given:
+            # the search pattern: never an operand, even when it looks like a path
+            pattern = args[positional.pop(0)]
+            (files if "/" in pattern or pattern.startswith(("~", ".")) else loose).append(pattern)
+        operands = positional
+        # diff compares the files its links point to unless told not to
+        follows = follows or (prog == "diff" and not no_dereference)
     elif prog == "find":
         recursive = True
-        i = 0
-        while i < len(args) and not (args[i].startswith("-") or args[i] in ("(", "!", ")")):
-            paths.append(args[i])
-            i += 1
-        while i < len(args):
-            w = args[i]
-            i += 1
-            if w in _FIND_NAME_PREDICATES:
-                i += 1  # its value is a name pattern, size, time, ...: not a path
-                continue
-            if not w.startswith("-") and ("/" in w or w.startswith("~") or w in (".", "..")):
-                paths.append(w)
-            elif not w.startswith("-"):
+        operands, extra, find_values, follows, unsure = _read_find(args)
+        for primary, place in find_values:
+            w = args[place]
+            if primary in _FIND_NAME_PREDICATES or primary == "-printf":
+                continue  # a name pattern, size, time, format, ...: not a path
+            if "/" in w or w.startswith("~") or w in (".", ".."):
+                files.append(w)  # a file a test compares with (-newer FILE, -samefile FILE, ...)
+            else:
                 loose.append(w)
+            if primary == "-files0-from":
+                scope.unclear = scope.unclear or UNSCOPED_READ  # the paths to search are read from a file
     else:
+        # cat, head, tail, wc, file, stat, pwd: every word that is not an option is a file it reads
         end_opts = False
-        for w in args:
+        for k, w in enumerate(args):
             if not end_opts and w == "--":
                 end_opts = True
                 continue
-            if not end_opts and w.startswith("-") and w != "-":
-                name, eq, val = w.partition("=")
-                if prog == "ls" and (name == "--recursive" or (not w.startswith("--") and "R" in w[1:])):
-                    recursive = True
-                if prog == "diff" and (name == "--recursive" or (not w.startswith("--") and "r" in w[1:])):
-                    recursive = True
-                if eq:
-                    paths.append(val)
-                elif not w.startswith("--") and ("/" in w or "~" in w):
-                    # a value stuck to a short option (-m/path): the rest after the letter, and from its first ~ or /
-                    paths.append(w[2:])
-                    first = min(k for k in (w.find("/"), w.find("~")) if k >= 0)
-                    paths.append(w[first:])
+            if end_opts or not w.startswith("-") or w == "-":
+                operands.append(k)
                 continue
-            paths.append(w)
+            name, eq, val = w.partition("=")
+            short = "" if w.startswith("--") else w[1:]
+            if (prog == "wc" and _long_options(name, ("--files0-from",))) or (
+                    prog == "file" and (_long_options(name, ("--files-from",)) or "f" in short)):
+                scope.unclear = scope.unclear or UNSCOPED_READ  # it reads the names of what it reads from a file
+            if eq:
+                files.append(val)
+            elif not w.startswith("--") and ("/" in w or "~" in w):
+                # a value stuck to a short option (-m/path): the rest after the letter, and from its first ~ or /
+                files.append(w[2:])
+                first = min(k for k in (w.find("/"), w.find("~")) if k >= 0)
+                files.append(w[first:])
 
-    for p in paths:
-        _scope_one(p, cwd, **kw, recursive=recursive)
-        if scope.refusal:
-            return scope
-    for p in loose:
-        _scope_one(p, cwd, **kw, check_names=False, count_outside=False)
-        if scope.refusal:
-            return scope
-    if recursive and not [p for p in paths if p]:
+    if env_follows:
+        recursive = follows = True  # options from outside its words: they may follow links and make grep recursive
+    # A word the shell expands (an unquoted glob that matches) other than an operand: the words after it move, so
+    # what the program reads is not what was read here. Its matches are checked as paths, and the reading is unsure.
+    for k, (glob, _brace) in enumerate(marks):
+        if glob and k not in operands and _names_existing(args[k], cwd, homes, glob=True):
+            files.append(args[k])
+            unsure = True
+    for p in operands:
+        if not _names_existing(args[p], cwd, homes, glob=bool(marks[p][0])):
+            unsure = True  # an operand that is not there (or empty): the program may read something else, or nothing
+    if prog == "diff" and (any(_names_folder(args[p], cwd, homes, glob=bool(marks[p][0])) for p in operands)
+                           or any(_names_folder(e, cwd, homes, glob=False) for e in extra if e)):
+        recursive = True  # diff given a folder reads the files in it, even without -r: looked at as a recursive read
+    for words_of, how in (([args[p] for p in operands], dict(recursive=recursive)), (extra, dict(recursive=recursive)),
+                          (files, {}), (loose, dict(check_names=False, count_outside=False))):
+        for p in words_of:
+            _scope_one(p, cwd, **kw, **how)
+            if scope.refusal:
+                return scope
+    # every word that names a file or folder on disk, whatever the reading made of it (a pattern, a pattern file, an
+    # option's value, a value in find's expression), is checked as an operand is
+    for w in args:
+        for part in _word_parts(w):
+            _existing_refusal(part, cwd, **kw)
+            if scope.refusal:
+                return scope
+    if recursive:
+        # every word that names a folder, whatever the reading made of it, is gone down into
+        for k, w in enumerate(args):
+            for part in _word_parts(w):
+                if _names_folder(part, cwd, homes, glob=bool(marks[k][0])):
+                    _scope_one(part, cwd, **kw, recursive=True, check_names=False, count_outside=False)
+                    if scope.refusal:
+                        return scope
+        for part in set_values:
+            if _names_folder(part, cwd, homes, glob=False):
+                _scope_one(part, cwd, **kw, recursive=True, check_names=False, count_outside=False)
+                if scope.refusal:
+                    return scope
+    if recursive and (unsure or not [p for p in operands if args[p]]):
         _scope_one(str(cwd), cwd, **kw, recursive=True)
+    if recursive and follows and not scope.refusal:
+        # a link inside the folder may lead anywhere: never approved here (denied for the read-only helpers)
+        scope.unclear = scope.unclear or "a recursive read that follows symbolic links"
     return scope
+
+
+def _names_folder(word: str, cwd: Path, homes: list[Path], *, glob: bool) -> bool:
+    """Whether a word names a folder on disk: itself, or (`glob`, an unquoted glob) any folder it matches."""
+    for expanded in _expand_home(word, homes):
+        full = os.path.normpath(expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded))
+        if os.path.isdir(full):
+            return True
+        if glob and any(c in expanded for c in "*?["):
+            try:
+                if any(os.path.isdir(m) for m in _glob_including_hidden(full)[:_MAX_GLOB_MATCHES]):
+                    return True
+            except (OSError, ValueError, re.error):
+                return True
+    return False
 
 
 # Options of the prose-taking hansa commands, per command, exactly as hansa/cli.py's argparse defines them (a test
@@ -1327,7 +1892,11 @@ def _command_refusal(
     every command but a plain hansa command on this desk, whose words are hansa's to read, not the shell's. Such
     a command (a plain hansa command on another desk included) that nests quoted or substituted command text
     deeper than it is read is refused as well (`NESTING_REASON`). `hansa coordinator`, `hansa up` and hansa's
-    hidden commands are refused in every command, plain or not (`_session_start_refusal`)."""
+    hidden commands are refused in every command, plain or not (`_session_start_refusal`). A command, or its
+    working folder, holding a NUL byte is refused before anything else (`NUL_REASON`): no check here can read it
+    as the shell would."""
+    if "\x00" in command or "\x00" in str(cwd):
+        return NUL_REASON
     rest = _hansa_rest(command)
     if rest is not None and any(w.startswith("--") and _desk_option(w)[0] for w in rest):
         pinned, desk_ok = _pin_desk(rest, cwd=cwd, desk_root=desk_root)
@@ -1607,6 +2176,17 @@ def protected_action(
             link_roots = [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]
             if _linked_folder_below_root(str(full), link_roots):
                 return "refusing automatic write through a symbolically linked folder"
+
+    if low in FOLDER_SEARCH_TOOLS:
+        # a search of a folder reads (or lists) everything below it, as a recursive shell read does
+        looked = _PathScope()
+        for raw in _path_args(tool_name, args)[0]:
+            for expanded in _expand_home(raw, homes):
+                full = expanded if os.path.isabs(expanded) else os.path.join(str(cwd), expanded)
+                if os.path.isdir(full):
+                    why = _folder_refusal(full, hard, looked, follow_links=True)
+                    if why:
+                        return f"cannot search {why}"
 
     if low in COMMAND_TOOLS:
         allowed = [_real(r) for r in [*(p for p in [desk_root] if p is not None), *(authorized_repos or [])]]
@@ -2509,6 +3089,14 @@ def _matches_allowed_prefix(command: str, prefixes: list[str]) -> bool:
     return False
 
 
+def _memory_flush_verdict(tool_name: str, turn_origin: str) -> Tier0Verdict | None:
+    """A memory flush turn may call the project-memory tools and nothing else (a hard deny, never a challenge)."""
+    if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN or tool_name in MEMORY_TOOLS:
+        return None
+    return Tier0Verdict("deny", "A project-memory flush turn may only call the project-memory tools "
+                                "(memory_search, memory_save); do this in a principal turn.")
+
+
 def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | None:
     """Hansa's own MCP tools, matched by exact name only."""
     if tool_name == MCP_HANSA_HELPER:
@@ -2522,7 +3110,7 @@ def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | 
     if tool_name == MCP_MEMORY_SAVE:
         if role != "coordinator":
             return Tier0Verdict("deny", f"Helpers ({role}) have read-only project memory access.")
-        if (turn_origin or "").strip().lower() not in TRUSTED_TURN_ORIGINS:
+        if (turn_origin or "").strip().lower() not in MEMORY_SAVE_ORIGINS:
             return Tier0Verdict(
                 "deny",
                 "Project memory is not saved from an automated [hansa] turn; save it in a principal turn.",
@@ -2544,14 +3132,21 @@ def _scope_commands(
     homes: list[Path],
     allowed_roots: list[Path],
 ) -> list[tuple[str, Path, _PathScope | None]]:
-    """(command, its working folder, its reading scope or None) for each command of a run_command / run_checks call."""
+    """(command, its working folder, its reading scope or None) for each command of a run_command / run_checks call.
+
+    A command whose first word is a reading program (hansa/helper_bash.READERS) but whose paths `_reader_scope`
+    cannot read gets an unclear scope (`UNSCOPED_READ`), so it is never approved here."""
     hard = _hard_roots(nr, homes)
     allowed = [_real(r) for r in allowed_roots]
     out: list[tuple[str, Path, _PathScope | None]] = []
     for command, raw_cwd in _extract_command_items(args):
         ccwd = _command_cwd(raw_cwd, cwd, homes)
-        out.append((command, ccwd,
-                    _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)))
+        scope = _reader_scope(command, ccwd, homes=homes, hard=hard, allowed=allowed, no_read_roots=nr)
+        if scope is None:
+            words = _shell_words(command)
+            if words and words[0] in helper_bash.READERS:
+                scope = _PathScope(unclear=UNSCOPED_READ)
+        out.append((command, ccwd, scope))
     return out
 
 
@@ -2603,9 +3198,9 @@ def _evaluate_tier0(
     norm_role = (role or "coordinator").strip().lower()
     nr = no_read_roots or []
     homes = _homes(agy_home)
-    # every turn that is not the Principal's (an automated [hansa] notification, a system prompt such as a memory
-    # flush, a keepalive, ...) is untrusted alike; only memory_save keeps "system" trusted (_mcp_verdict)
-    is_untrusted = (turn_origin or "").strip().lower() != "principal"
+    # every turn that is not the Principal's (an automated [hansa] notification, a recap, a memory flush, a keepalive,
+    # "system", ...) is untrusted alike; only the memory flush keeps memory_save trusted (_mcp_verdict)
+    is_untrusted = (turn_origin or "").strip().lower() != PRINCIPAL_ORIGIN
 
     # 1. Hard-block native Antigravity subagent / swarm / workflow tools in all Hansa roles
     if low in NATIVE_SUBAGENT_TOOLS:
@@ -2619,6 +3214,11 @@ def _evaluate_tier0(
             "deny",
             f"Helpers ({norm_role}) may not spawn subagents or call `{tool_name}`.",
         )
+
+    # 1b. A memory flush turn calls the project-memory tools only; any other tool is a hard deny on it
+    flush = _memory_flush_verdict(tool_name or "", turn_origin)
+    if flush is not None:
+        return flush
 
     # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only. Their denials are hard; an
     # approval is held until the always_ask check (7) has run.
@@ -2693,11 +3293,17 @@ def _evaluate_tier0(
                 if desk_pin_refusal(_c, cwd=_ccwd, desk_root=desk_root):
                     return Tier0Verdict("deny", f"Read-only helper ({norm_role}) works on this desk only. "
                                                 + DESK_MISMATCH_REASON)
-                if scope is not None and (scope.outside or scope.unclear):
+                if scope is not None and scope.unclear:
+                    return Tier0Verdict(
+                        "deny",
+                        f"Read-only helper ({norm_role}) runs only reading commands whose paths can be checked "
+                        f"({scope.unclear}).",
+                    )
+                if scope is not None and scope.outside:
                     return Tier0Verdict(
                         "deny",
                         f"Read-only helper ({norm_role}) may only read inside the desk or configured lane "
-                        f"repositories ({scope.unclear or 'a path outside them'}).",
+                        "repositories (a path outside them).",
                     )
             return Tier0Verdict("auto_approve", f"Read-only {norm_role} shell command verified by helper_bash.")
         return Tier0Verdict(
@@ -2806,13 +3412,24 @@ def _evaluate_tier0(
                 verdicts.append(hv if hv is not None else Tier0Verdict("review", DESK_MISMATCH_REASON))
                 continue
             if not helper_bash.refusal(c):
-                if scope is not None and (scope.outside or scope.unclear):
+                if scope is not None and scope.unclear:
+                    verdicts.append(Tier0Verdict(
+                        "review", f"Reading command whose paths Tier 0 cannot check ({scope.unclear}) requires review.",
+                    ))
+                elif scope is not None and scope.outside:
                     verdicts.append(Tier0Verdict(
                         "review",
-                        f"Reading command outside the desk and lane repositories ({scope.unclear or 'a path outside them'}) requires review.",
+                        "Reading command outside the desk and lane repositories (a path outside them) requires review.",
                     ))
                 else:
                     verdicts.append(Tier0Verdict("auto_approve", "Read-only command verified by helper_bash."))
+                continue
+            if scope is not None and scope.unclear:
+                # a reading command behind NAME=VALUE or env (`RIPGREP_CONFIG_PATH=FILE rg ...`): never approved here,
+                # not even by an allow_command_prefixes entry
+                verdicts.append(Tier0Verdict(
+                    "review", f"Reading command whose paths Tier 0 cannot check ({scope.unclear}) requires review.",
+                ))
                 continue
             hv = classify_hansa_command(c, untrusted=is_untrusted, cwd=ccwd, desk_root=desk_root,
                                         role=norm_role)
