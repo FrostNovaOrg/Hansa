@@ -11871,6 +11871,44 @@ class DeskTest(DeskCase):
         self.assertEqual(event["note"], note)
         self.assertTrue(info_refs.is_file())
 
+    def test_a_blocked_end_clears_info_refs_or_reports_its_failure_when_head_is_invalid(self):
+        from hansa import run_results
+        info_refs = self.repo.resolve() / ".git" / "info" / "refs"
+        unlink = Path.unlink
+        for refuse_cache in (False, True):
+            with self.subTest(refuse_cache=refuse_cache):
+                tid, wt, _ = self.protected_worktree()
+                sh("git", "update-server-info", cwd=wt)
+                self.assertIn(f"refs/heads/task/{tid}", info_refs.read_text())
+                head = run_results.own_git_folder(self.desk, wt) / "HEAD"
+                original_head = head.read_bytes()
+
+                def refuse(path, *args, **kwargs):
+                    if refuse_cache and path == info_refs:
+                        raise PermissionError(errno.EACCES, "MARK from unlink")
+                    return unlink(path, *args, **kwargs)
+
+                head.write_text("MARK in HEAD\n")
+                try:
+                    with unittest.mock.patch.object(Path, "unlink", refuse):
+                        m = run_results.block(self.desk, tid, 1)
+                finally:
+                    head.write_bytes(original_head)
+
+                self.assertEqual(m["state"], "blocked")
+                note = m["blocked"]["note"]
+                worktree_problem, _, cache_problem = note.partition("; its info/refs ")
+                self.assertIn("worktree could not be cleared", worktree_problem)
+                self.assertIn("lane's next task", worktree_problem)
+                if refuse_cache:
+                    self.assertIn("could not be removed", cache_problem)
+                else:
+                    self.assertNotIn("info/refs", note)
+                self.assertNotIn("MARK", note)
+                [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+                self.assertEqual(event["note"], note)
+                self.assertEqual(info_refs.exists(), refuse_cache)
+
     def test_blocked_git_cleanup_leaves_absent_info_refs_absent(self):
         from hansa import run_results
         tid, wt, base = self.protected_worktree()
@@ -11975,6 +12013,47 @@ class DeskTest(DeskCase):
         self.assertIs(raised.exception, error)
         self.assertEqual(sh_out(*git, "notes", f"--ref={ref}", "show", base, cwd=wt), "Review of the base")
         self.assertFalse(log.exists())
+
+    def test_a_blocked_end_clears_the_worktree_and_other_logs_when_a_notes_log_cannot_be_removed(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+               "-c", "core.logAllRefUpdates=always")
+        sh(*git, "commit", "-q", "--allow-empty", "-m", "Stopped run", cwd=wt)
+        commit = sh_out("git", "rev-parse", "HEAD", cwd=wt)
+        first, second = "refs/notes/first", "refs/notes/second"
+        logs = self.repo.resolve() / ".git" / "logs"
+        for ref in (first, second):
+            sh(*git, "notes", f"--ref={ref}", "add", "-m", "Review of the base", base, cwd=wt)
+            sh(*git, "notes", f"--ref={ref}", "add", "-m", "Stopped run's note", commit, cwd=wt)
+            self.assertIn(sh_out("git", "rev-parse", ref, cwd=wt), (logs / ref).read_text())
+        folder = run_results.own_git_folder(self.desk, wt)
+        orig_head, head_log = folder / "ORIG_HEAD", folder / "logs" / "HEAD"
+        sh(*git, "update-ref", "ORIG_HEAD", commit, cwd=wt)
+        self.assertEqual(orig_head.read_text().strip(), commit)
+        self.assertIn(commit, head_log.read_text())
+        unlink = Path.unlink
+
+        def refuse(path, *args, **kwargs):
+            if path == logs / first:
+                raise PermissionError(errno.EACCES, "MARK from unlink")
+            return unlink(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "unlink", refuse):
+            m = run_results.block(self.desk, tid, 1)
+
+        self.assertEqual(m["state"], "blocked")
+        self.assertFalse(orig_head.exists())
+        self.assertNotIn(commit, head_log.read_text())
+        self.assertTrue((logs / first).is_file())
+        self.assertFalse((logs / second).exists())
+        note = m["blocked"]["note"]
+        self.assertIn("history of a notes ref", note)
+        self.assertIn("could not be removed", note)
+        self.assertNotIn("worktree could not be cleared", note)
+        self.assertNotIn("MARK", note)
+        [event] = [e for e in self.events("blocked_set_aside") if e["task"] == tid]
+        self.assertEqual(event["note"], note)
 
     def test_the_end_repair_records_a_blocked_end_whose_event_was_lost(self):
         tid = self.desk.new_task("Fix the badge")
