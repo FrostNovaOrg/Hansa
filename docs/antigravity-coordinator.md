@@ -131,10 +131,10 @@ When the coordinator is idle, Hansa delivers the finished helper's result as a w
 
 ### Live web settings sync
 
-- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies web changes automatically when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection lasts until the corresponding web setting changes again. Switching providers or clearing effort takes effect at the next coordinator start.
+- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies web changes automatically when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection lasts until the corresponding web setting changes again. Switching providers takes effect at the next coordinator start. After clearing effort, the coordinator uses the default resolved from the provider and model settings. If those settings give no effort, the running session keeps its current effort until the next coordinator start.
 - **Read restrictions.** Changes to `workers_may_not_read` take effect immediately for the running Antigravity coordinator and flush its approval caches. Workers, verifiers and Claude Code coordinators use the new rules at their next start.
 - **Desk name.** Changes to `desk_name` update the TUI header.
-- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator still follows the limits and disabled settings in its policy.
+- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator uses the policy limits and disabled settings it loaded at startup. `hansa status` shows the running host's effective limits. With no host running, it shows the limits for the next start.
 
 ### Resume at startup
 

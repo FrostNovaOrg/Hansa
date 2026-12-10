@@ -134,6 +134,48 @@ assert sorted(memory) == sorted(test.id() for test in loader.loadTestsFromTestCa
             self.assertFalse(web._antigravity_status(self.desk)["running"])
             alive.assert_called_once_with(os.getpid(), "old-start")
 
+    def test_status_reports_running_compaction_limits_and_labels_next_start_limits(self):
+        from hansa import coord_antigravity
+
+        s = self.ag_settings()
+        s["coordinator"] = {"provider": "ag"}
+        s["coordinator_compact"] = {"idle_at": 200_000, "working_at": 300_000}
+        self.assertEqual(self.desk.save_settings(s, by="page"), [])
+        write_json(coord_antigravity.policy_path(self.desk), {"context": {
+            "idle_compact_tokens": 180_000, "working_compact_tokens": 390_000, "hard_rotate_tokens": 440_000,
+        }})
+
+        session = {"pid": os.getpid(), "start": up.proc_start(os.getpid())}
+        write_json(self.desk.state_dir / "coordinator.json", {"kind": "antigravity", "at": time.time()})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {
+            "kind": "coordinator", "coordinator_kind": "antigravity", "session": session,
+        })
+        snapshot = {**session, "updated_at": time.time(), "context_limits": {
+            "idle_compact_tokens": 0, "working_compact_tokens": 320_000, "hard_rotate_tokens": 410_000,
+        }}
+        path = self.desk.state_dir / up.COORDINATOR_STATUS
+        write_json(path, snapshot)
+
+        def compaction_line():
+            return next((line for line in self.hansa("status").splitlines() if "coordinator's compaction" in line), "")
+
+        running = compaction_line()
+        for words in ("running", "idle disabled", "working at 320,000", "hard rotate at 410,000"):
+            self.assertIn(words, running)
+        write_json(path, {**snapshot, "start": "different-process"})
+        unavailable = compaction_line()
+        self.assertIn("live limits unavailable", unavailable)
+        self.assertNotIn("180,000", unavailable)
+        write_json(path, snapshot)
+        with unittest.mock.patch.object(up, "alive", return_value=False), \
+             unittest.mock.patch.object(notify, "alive", return_value=False):
+            stopped = compaction_line()
+        for words in ("next start", "idle at 180,000", "working at 300,000", "hard rotate at 440,000"):
+            self.assertIn(words, stopped)
+        for name in ("coordinator.json", up.COORDINATOR_START, up.COORDINATOR_STATUS):
+            (self.desk.state_dir / name).unlink()
+        self.assertEqual(compaction_line(), stopped)
+
     def test_page_polls_for_the_antigravity_coordinator_and_localizes_its_status_and_save(self):
         if not shutil.which("node"):
             self.skipTest("needs node to run the page's script")

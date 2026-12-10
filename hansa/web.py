@@ -343,6 +343,7 @@ def _coordinator_reach(desk: Desk, before: dict) -> dict:
         was = plugin.reach(before, None)
         h = helpers_state(desk, s)
         return {"session": r["session"], "model": r["model"], "effort": r["effort"],
+                **({"running": r["running"]} if ag else {}),
                 "model_why": r.get("model_why", ""),
                 "moved": (r["provider"], r["page_model"]) != (was["provider"], was["page_model"]),
                 "helpers": h["state"], "why": h["why"]}

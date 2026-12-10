@@ -66,6 +66,27 @@ SCENARIOS = r'''
       }
       console.log(JSON.stringify({ok:true}));
       return;
+    } else if (ask === "settings-fix-antigravity-clear-effort") {
+      const zh = process.argv[4] === "zh", start = zh ? "下次启动" : "next start";
+      for (const {settings, reply, notice} of given.cleared_effort_saves) {
+        given["/api/settings"].settings = settings;
+        await run("loadSettings()");
+        run('S.coordinator.effort = ""');
+        settingsPostReply = reply;
+        await run("saveSettings()");
+        const message = run("settingsSaveState.textContent");
+        const expected = {
+          default: zh ? ["默认", "下一轮"] : ["default effort", "next turn"],
+          keeps: zh ? ["保持", start] : ["keeps", start],
+          stopped: [start],
+        };
+        for (const part of expected[notice])
+          check(message.includes(part), "missing " + part + ": " + message);
+        if (notice === "default") check(!message.includes(start), "default effort waits for a restart: " + message);
+        if (notice === "stopped") check(!message.includes(zh ? "保持" : "keeps"), "stopped session: " + message);
+      }
+      console.log(JSON.stringify({ok:true}));
+      return;
     } else if (ask === "settings-fix-antigravity-input") {
       const path = "/api/antigravity-ui", settings = given["/api/settings"], zh = process.argv[4] === "zh";
       settings.antigravity_ui = {busy_submit_mode:"steer"};
@@ -527,6 +548,23 @@ class AntigravityPageTest(DeskCase):
         r = saved["coordinator_reach"]
         self.assertEqual((r["session"], r["model"], r["effort"]), ("antigravity", "turn", "turn"))
         self.assertTrue(r["moved"])
+
+    def test_clearing_antigravity_effort_explains_the_resolved_default_in_both_languages(self):
+        self.record_antigravity_start()
+        saves = []
+        for model, default, notice in (("gemini-first", "low", "default"), ("gemini-first", "max", "default"),
+                                       ("gemini-first-high", "", "default"), ("gemini-first", "", "keeps"),
+                                       ("gemini-first", "low", "stopped")):
+            settings = self.desk.settings()
+            settings["providers"]["ag"] = self.ag_entry(model=model, effort=default)
+            settings["coordinator"] = {"provider": "ag", "effort": "max"}
+            self.assertEqual(self.desk.save_settings(settings), [])
+            draft = {**settings, "coordinator": {"provider": "ag", "effort": ""}}
+            with unittest.mock.patch.object(up, "alive", return_value=notice != "stopped"):
+                reply = web._save_settings(self.desk, {"settings": draft})
+            self.assertTrue(reply["ok"], reply)
+            saves.append({"settings": settings, "reply": reply, "notice": notice})
+        self.page_scenario("antigravity-clear-effort", cleared_effort_saves=saves)
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
         path = self.desk.state_dir / "coordinator-status.json"
