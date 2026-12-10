@@ -422,12 +422,21 @@ def _estimate_unreported_cost(model: str, system_prompt: str, user_prompt: str, 
     return _estimate_http_cost(model, in_tokens, max_tokens)
 
 
+class _MalformedUsage(ValueError):
+    """A provider's answer holds a usage block that is not one: the request fails (backend_error)."""
+
+
 def _reported_tokens(data: object, provider: str) -> tuple[int, int] | None:
-    """The input and output tokens a provider's answer reports, or None when it reports no usage (no usage object,
-    none of its token fields, or a field that is not a non-negative number)."""
+    """The input and output tokens a provider's answer reports, or None when it reports no usage (no usage block, a
+    null one, or one with none of its token fields). A usage block that is there but malformed (not an object, or a
+    token count that is not a finite non-negative number) raises _MalformedUsage."""
     usage_key, in_fields, out_fields = _USAGE_FIELDS.get(provider, _USAGE_FIELDS["openai_compatible"])
     usage = data.get(usage_key) if isinstance(data, dict) else None
-    if not isinstance(usage, dict) or not any(f in usage for f in (*in_fields, *out_fields)):
+    if usage is None:
+        return None
+    if not isinstance(usage, dict):
+        raise _MalformedUsage("the usage block is not an object")
+    if not any(f in usage for f in (*in_fields, *out_fields)):
         return None
     totals = []
     for fields in (in_fields, out_fields):
@@ -437,7 +446,7 @@ def _reported_tokens(data: object, provider: str) -> tuple[int, int] | None:
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                return None
+                raise _MalformedUsage("a token count is not a finite non-negative number")
             total += int(value)
         totals.append(total)
     return totals[0], totals[1]
@@ -456,7 +465,8 @@ class HTTPClassifierBackend:
     Every request that may have been billed reports its cost, whatever its outcome: an answer returns it, and a
     failure carries it on the ReviewFailure it raises (`cost_usd`). The cost comes from the usage the provider
     reported; a request that went out and reported none (a timeout before any answer, an answer without usage)
-    costs a cautious estimate (_estimate_unreported_cost). An error status from the provider, and a request that
+    costs a cautious estimate (_estimate_unreported_cost). An answer whose usage block is there but malformed
+    fails the request (backend_error) and costs the estimate too. An error status from the provider, and a request that
     never went out (no key, the connection refused, a host name that did not resolve), cost nothing."""
 
     def __init__(
@@ -583,7 +593,10 @@ class HTTPClassifierBackend:
             if _never_sent(exc):
                 raise
             raise ReviewFailure(_http_failure_kind(exc), stage=stage, model=model, cost_usd=estimate) from exc
-        tokens = _reported_tokens(data, self.provider)
+        try:
+            tokens = _reported_tokens(data, self.provider)
+        except _MalformedUsage as exc:  # billed, but the answer is not one the provider sends: no verdict from it
+            raise ReviewFailure("backend_error", stage=stage, model=model, cost_usd=estimate) from exc
         cost = estimate if tokens is None else _estimate_http_cost(model, *tokens)
         try:
             text = self._answer_text(data, stage, model)
