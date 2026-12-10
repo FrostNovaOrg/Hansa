@@ -45,13 +45,25 @@ visible in the last lines shown by lane checks and release reports.
 
 `python3 tests/run_parallel.py` with no names runs the modules in its `SUITES`:
 `tests.test_hansa`, `tests.test_push_services`, `tests.test_docs`,
-`tests.test_mod`, `contrib.codex.tests` and `contrib.antigravity.tests`.
-GitHub's checks run the same:
-the workflow's "Run the tests" step is `python3 tests/run_parallel.py --jobs 3
---slowest 15`, with no names, so each job spreads the tests over 3 worker
+`tests.test_mod`, `contrib.codex.tests`, `contrib.antigravity.tests`,
+`contrib.projectmap.tests` and the four ACP modules. The ACP modules skip
+when the SDK is absent.
+The workflow's matrix job uses `python3 tests/run_parallel.py --jobs 3
+--slowest 15`, with no names, so each matrix run spreads the tests over 3 worker
 processes and ends with the 15 slowest. `WorkflowTest` pins that command and
-checks that it runs every module in `SUITES`. Each job keeps its 110-minute
-limit. `tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`,
+checks that it runs every module in `SUITES`. Each matrix run has a 110-minute
+limit.
+
+The separate `antigravity_acp` job ("Optional Antigravity ACP, Python 3.13")
+installs the ACP SDK on Ubuntu and runs the four ACP test modules and
+`tests.test_antigravity_page` within its 15-minute limit. It installs the
+terminal frontend's locked dependencies with `npm ci --ignore-scripts` in
+`hansa/acp_host/pi_tui`. With `HANSA_TESTS_NEED_PI_TUI=1`, the render test
+requires the installed `@earendil-works/pi-tui` and a passing result from its
+real Editor and SelectList checks. Local runs with the flag unset can use
+stand-ins when the package is absent.
+
+`tests/test_menu.py`, `tests/test_doctor.py`, `tests/test_install.py`,
 the files in `tests/bench/` and the subject files split out of
 `tests/test_hansa.py`, `tests/test_<subject>.py`, have no entry of their own:
 `tests.test_hansa` imports their test classes, so they run wherever it runs.
@@ -79,7 +91,7 @@ Both tests skip, saying why, where that `claude` cannot run them: there is no
 `claude` on the PATH; it is older than 2.1.306 or has no `claude plugin test`; or
 a sandbox refused what it needed (a line saying `operation not permitted`,
 `EPERM`, `EACCES` or `permission denied` before `claude` reported a result). With
-`HANSA_TESTS_NEED_CLAUDE_PLUGIN=1`, as every CI job sets, a skip fails instead.
+`HANSA_TESTS_NEED_CLAUDE_PLUGIN=1`, as the CI matrix job sets, a skip fails instead.
 `ModRunTest` checks each of these with stand-ins for `claude`.
 
 Tests in the mod's own kit must not rely on how far `clock.advance` or

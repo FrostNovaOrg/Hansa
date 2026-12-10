@@ -788,19 +788,31 @@ class PiTuiResumeTest(unittest.TestCase):
     def test_narrow_widths_tool_keys_busy_sync_and_handler_errors(self):
         """A14: no frontend component renders a line wider than its width (20 columns included); A06: session
         scoped tool blocks, empty model/effort lists, busy cleared by the host's idle snapshot, handler errors
-        shown. Uses the installed pi-tui width helpers when node_modules is there, else matching stand-ins."""
+        shown. Uses the installed pi-tui when available and requires its real Editor and SelectList checks
+        with HANSA_TESTS_NEED_PI_TUI=1."""
+        need = "HANSA_TESTS_NEED_PI_TUI"
+        require_real = os.environ.get(need) == "1"
+        base = PAGE.parent / "acp_host" / "pi_tui"
+        real = base / "node_modules" / "@earendil-works" / "pi-tui" / "dist" / "index.js"
+        installed = real.is_file()
+        if require_real and not installed:
+            self.fail(f"{need}=1 requires @earendil-works/pi-tui. "
+                      "From the repository root, run: cd hansa/acp_host/pi_tui && npm ci --ignore-scripts")
         node = shutil.which("node")
         if not node:
+            if require_real:
+                self.fail(f"{need}=1 requires Node to run the real pi-tui checks")
             self.skipTest("needs node to run the pi-tui frontend")
         script = Path(__file__).with_name("pi_tui_render.mjs")
-        base = PAGE.parent / "acp_host" / "pi_tui"
         args = [node, "--experimental-vm-modules", str(script), str(base / "main.mjs")]
-        real = base / "node_modules" / "@earendil-works" / "pi-tui" / "dist" / "index.js"
-        if real.is_file():
+        if installed:
             args.append(str(real))
         result = subprocess.run(args, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("rendered lines within width", result.stdout)
+        if require_real:
+            self.assertIn("real pi-tui Editor/SelectList checks: passed", result.stdout.splitlines(),
+                          f"{need}=1 requires the real pi-tui checks to pass")
 
 
 if __name__ == "__main__":
