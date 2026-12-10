@@ -126,7 +126,7 @@ to expose the token in Claude Code sessions.
 
 Set endpoints, default models and effort under **Settings → Providers**. Save keys separately.
 Under **Coordinator**, Antigravity applies model and effort changes between turns. Provider switches require restart.
-Clearing coordinator effort applies the provider default live if set. Otherwise, current effort lasts until restart.
+See [how Antigravity handles cleared effort](antigravity-coordinator.md#live-web-settings-sync).
 The TUI has `/model` and `/effort`.
 Changing **Prices** (USD per million tokens) recalculates past costs. Test providers with `hansa ping` or the page’s check button.
 

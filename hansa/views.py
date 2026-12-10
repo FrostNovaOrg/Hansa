@@ -1320,7 +1320,7 @@ def status(desk: Desk) -> dict:
         "mod": (mod := plugin.status(desk)),  # what hansa did at the coordinator's start: the mod loaded or not, and why
         "mod_line": plugin.status_line(mod) if mod else "",
         "clear_line": plugin.clear_line(mod) if mod else "",  # its daily clear: the window, and the clears recorded
-        "compact_line": plugin.settings_line(s, mod),
+        "compact_line": plugin.settings_line(s, mod, desk=desk),
         "page_line": plugin.page_line(s, mod),  # when the page's coordinator model and effort reach the session
         "helpers": (helpers := helpers_state(desk, s)),  # whether the helpers' definitions hold the page's choices
         "helpers_line": helpers_when(helpers) if helpers["state"] == "behind" else "",
@@ -1567,7 +1567,7 @@ def status_text(st: dict) -> str:
     mod_head = (st["mod_line"] if (st.get("mod") or {}).get("kind") == "antigravity"
                 else f"{st['mod_line']} {plugin.HELP}") if st.get("mod_line") else ""
     out += [x for x in (mod_head, st.get("clear_line"), st["compact_line"],
-                        st.get("page_line")) if x] if mod_head else []
+                        st.get("page_line") if mod_head else "") if x]
     out += [f"helpers' model and effort: {st['helpers_line']}"] if st.get("helpers_line") else []
     out += [project_text(st["project"])] if st.get("project") else []
     if st.get("verification_notes"):
@@ -3055,7 +3055,7 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
     return "\n".join([
         "What you can look up: hansa explain lane <name> | provider <name> | server | notify | history",
         f"lanes: {', '.join(sorted(s['lanes'])) or 'none'} · providers: {', '.join(sorted(s['providers']))}",
-        f"coordinator: {s['coordinator']['provider']} ({s['coordinator']['model']})",
+        f"coordinator: {s['coordinator']['provider']} ({plugin.page_coordinator(s)['model']})",
         plugin.page_line(s, plugin.status(desk)),
         helpers_model_line(s, desk),
         "Providers, models, endpoints, keys, effort defaults and prices belong to the principal (web page). "

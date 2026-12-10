@@ -63,9 +63,8 @@ In the desk's `settings.json` (or via Settings in `hansa web`), configure an `an
    To switch back, make sure Claude Code is installed and signed in, or that its configured API endpoint and key are ready.
 2. Configure the target provider if needed, then choose it under **Settings → Coordinator** on the desk's page and save.
    With the same Antigravity provider, model and effort changes apply when idle or after the current turn.
-   Changing providers takes effect at the next coordinator start. Clearing coordinator effort applies the provider’s
-   configured effort on the same schedule as other live changes. If neither has an effort set, the running session
-   keeps its effort until the next coordinator start. [Live web settings sync](#live-web-settings-sync)
+   Changing providers takes effect at the next coordinator start.
+   See [Live web settings sync](#live-web-settings-sync) for what happens when you clear effort.
 3. From a terminal outside the coordinator, run `hansa up --restart` in the desk folder and use the printed
    `attach:` command. Switching kinds starts a fresh conversation and drops the old coordinator's launch arguments
    except for any recorded `--clear-daily` schedule. Hansa keeps the same desk and its work, reuses the recorded launch
@@ -146,10 +145,13 @@ When the coordinator is idle, Hansa delivers the finished helper's result as a w
 
 ### Live web settings sync
 
-- **Coordinator model and effort.** On the same provider, the running Antigravity coordinator applies web changes automatically when idle or from the next turn. Use `/model` and `/effort` in the TUI to switch immediately. A manual selection lasts until the corresponding web setting changes again. Switching providers takes effect at the next coordinator start. On the same provider, clearing effort on the page applies the provider’s configured effort when idle or after the current turn. If the provider has no effort set, the running session keeps its effort until the next coordinator start.
+- **Coordinator model and effort.** On the same provider, the host applies the resolved model and effort between turns when either setting changes. Use `/model` and `/effort` in the TUI to switch immediately. Switching providers takes effect at the next coordinator start.
+  - Clearing effort uses the provider's effort or, if it has none, the effort in a legacy model suffix such as `-high`. If the coordinator inherits model or effort from its provider, changes to that value in the Providers section also apply between turns.
+  - If the resolved effort is empty and the running model stays the same, the current effort stays until the next coordinator start or another model or effort change. If the host switches models, it uses the effort `agy` reports for the new model unless the settings resolve to a nonempty effort. If `agy` reports no effort and the resolved effort is empty, the host keeps its previous effort.
+  - If the resolved model and effort equal the previous web settings, the host sends no update. A manual `/effort` choice stays in effect.
 - **Read restrictions.** Changes to `workers_may_not_read` take effect immediately for the running Antigravity coordinator and flush its approval caches. Workers, verifiers and Claude Code coordinators use the new rules at their next start.
 - **Desk name.** Changes to `desk_name` update the TUI header.
-- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator still follows the limits and disabled settings in its policy.
+- **Compaction.** Changes to `coordinator_compact` re-evaluate the idle timer. The coordinator uses the policy limits and disabled settings it loaded at startup. `hansa status` shows the running host's effective limits when it has a current snapshot for that process. If the host is running and its limits are unknown, status says so. When there are no live limits and the next start selects Antigravity, status shows the limits from the current policy or the policy problem for which Antigravity refuses to start.
 
 ### Resume at startup
 

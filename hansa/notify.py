@@ -120,6 +120,13 @@ def live_records(desk: Desk) -> list:
     return [r for r in records(desk) if is_live(r)]
 
 
+def antigravity_socket(path) -> bool:
+    """Whether a follower uses an Antigravity coordinator's inbox, including the compact socket name."""
+    name = os.path.basename(path) if isinstance(path, str) else ""
+    return (name.startswith("coord-acp-") or "-coord-acp-" in name
+            or bool(re.fullmatch(r"i[0-9a-f]{4}[0-9]+\.sock", name)))
+
+
 def hears(desk: Desk, sess="here") -> bool:
     """Whether a session (by default the one this command runs in) has a live follower, so hansa tells it when
     its tasks end."""
@@ -1404,12 +1411,7 @@ def follow(desk: Desk, key: str, sess: dict, sock: str, nonce: str, name: str = 
     via_account = bool(account.desk_account(desk.root))
     poll = float(os.environ.get("HANSA_NOTIFY_POLL") or (2.0 if via_account else 1.0))
     gather = float(os.environ.get("HANSA_NOTIFY_GATHER") or 3.0)
-    sock_base = os.path.basename(sock)
-    is_antigravity = (
-        runtime_kind == "antigravity"
-        or sock_base.startswith("coord-acp-")
-        or "-coord-acp-" in sock_base
-    )
+    is_antigravity = runtime_kind == "antigravity" or antigravity_socket(sock)
     me = {"key": key, "session": sess, "socket": sock, "name": was.get("name") or name, "follower": me_proc,
           "uid": os.getuid(), "user": account.name_of(os.getuid()), "since": was.get("since") or now(),
           "last_post": was.get("last_post"), "coordinator": {}}  # coordinator: what hansa status shows of Watch

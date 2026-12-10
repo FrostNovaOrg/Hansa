@@ -29,31 +29,13 @@ PAGE = Path(__file__).resolve().parent.parent / "hansa" / "ui.html"
 # The scenarios below run inside the settings-fix part of DeskCase.PAGE_HARNESS (its find, run, check, change, has,
 # visibleText, given, posted and settingsPostReply), before its last "unknown scenario" branch.
 SCENARIOS = r'''
-    } else if (ask === "settings-fix-antigravity-save") {
-      const zh = process.argv[4] === "zh", turn = zh ? "下一轮" : "next turn", start = zh ? "下次启动" : "next start";
-      const live = [zh ? "空闲" : "idle", turn, "/model", "/effort"];
-      const base = {session:"antigravity", model:"same", effort:"same", model_why:""};
+    } else if (ask === "settings-fix-antigravity-other-saves") {
       const cases = [
-        ['S.coordinator.model = "gemini-next"', {...base, model:"turn"}, live, [start]],
-        ['S.coordinator.effort = "high"', {...base, effort:"turn"}, live, [start]],
-        ['S.coordinator.model = "gemini-next"; S.coordinator.effort = "high"',
-          {...base, model:"turn", effort:"turn"}, [...live, zh ? "模型和思考强度" : "model and effort"], [start]],
-        ['S.coordinator.model = "gemini-first"; S.coordinator.effort = "xhigh"', base, [start], [turn]],
-        ['S.coordinator.effort = ""', {...base, effort:"start"}, [start, zh ? "清空" : "cleared effort"], [turn]],
-        ['S.coordinator.provider = "other"', {...base, model:"start", effort:"start", model_why:"provider"},
-          [start, zh ? "切换服务商" : "new provider"], [turn]],
-        ['S.coordinator.model = "--invalid"', {...base, model:"start", model_why:"value"}, [start], [turn]],
-        ['S.coordinator.model = "gemini-first"', {...base, model:"start", effort:"start"}, [start], [turn]],
-        ['S.coordinator.model = "gemini-next"; S.coordinator.effort = ""', {...base, model:"turn", effort:"start"},
-          [...live, start, zh ? "清空" : "cleared effort"], []],
-        ['S.providers.compatible.model = "gemini-next"', {...base, model:"turn", moved:true}, live, []],
         ['S.coordinator_compact.idle_at = 200000; S.coordinator_compact.working_at = 300000; S.helpers_effort = "low"',
-          base, [run("T.savedAntigravityCompact"), run("T.savedHelpersCurrent")], [start, turn]],
-        ['S.workers_may_not_read = ["/private/example"]', undefined,
-          zh ? ["正在运行的 Antigravity", "立即", "Claude Code", "工作智能体", start]
-             : ["running Antigravity", "immediately", "Claude Code", "workers", start], [turn]],
+          {session:"antigravity"}, [run("T.savedAntigravityCompact"), run("T.savedHelpersCurrent")]],
+        ['S.workers_may_not_read = ["/private/example"]', undefined, [run("T.savedSecurity")]],
       ];
-      for (const [edit, reach, present, absent] of cases) {
+      for (const [edit, reach, present] of cases) {
         // Each save starts from the same draft baseline.
         run('S.coordinator = {provider:"compatible", effort:"max"}; settingsBaseline = settingText(S)');
         run(edit);
@@ -61,8 +43,42 @@ SCENARIOS = r'''
         await run("saveSettings()");
         const message = run("settingsSaveState.textContent");
         check(run("settingsFailure") === "", "the save looks failed: " + message);
-        for (const part of present) check(message.includes(part), "missing " + part + ": " + message);
-        for (const part of absent) check(!message.includes(part), "unexpected " + part + ": " + message);
+        check(message === [run("T.saved"), ...present].join(" "), "unexpected save notice: " + message);
+      }
+      console.log(JSON.stringify({ok:true}));
+      return;
+    } else if (ask === "settings-fix-antigravity-model-effort") {
+      const zh = process.argv[4] === "zh";
+      const expected = zh
+        ? ["运行中的 Antigravity", "模型和思考强度", "主机解析", "两轮之间", "/model", "/effort", "立即", "切换服务商", "下次启动"]
+        : ["running Antigravity", "model and effort", "host resolves", "between turns", "/model", "/effort",
+           "immediately", "Switching providers", "next start"];
+      const excluded = zh ? ["清空", "默认", "保留", "保持"] : ["clear", "default", "keep", "retain"];
+      let fixedNote;
+      for (const {settings, draft, reply, providers, notice} of given.coordinator_saves) {
+        given["/api/settings"].settings = settings;
+        await run("loadSettings()");
+        run(`showSettingsGroup(${JSON.stringify(providers ? "providers" : "coordinator")}); Object.assign(S, ${JSON.stringify(draft)})`);
+        settingsPostReply = reply;
+        await run("saveSettings()");
+        const message = run("settingsSaveState.textContent");
+        check(run("settingsFailure") === "", "the save looks failed: " + message);
+        const prefix = [run("T.saved"), ...(providers ? [run("T.savedProviders")] : [])].join(" ");
+        check(message.startsWith(prefix), "missing save confirmation: " + message);
+        if (!notice) {
+          check(message === prefix, "unrelated coordinator note: " + message);
+          continue;
+        }
+        const note = message.slice(prefix.length).trim();
+        check(note === run("T.savedAntigravityModelEffort"), "missing fixed coordinator notice: " + message);
+        if (!providers) {
+          for (const part of expected)
+            check(note.includes(part), "missing " + part + ": " + message);
+          for (const part of excluded)
+            check(!note.toLowerCase().includes(part), "unexpected " + part + ": " + message);
+        }
+        fixedNote ??= note;
+        check(note === fixedNote, "edits gave different coordinator notices: " + message);
       }
       console.log(JSON.stringify({ok:true}));
       return;
@@ -331,8 +347,8 @@ class AntigravityPageTest(DeskCase):
     def test_the_form_fills_the_suggestion_and_saves_only_the_kinds_fields_with_its_help_and_command(self):
         self.page_scenario("antigravity-card")
 
-    def test_coordinator_save_notes_explain_live_and_next_start_changes_in_both_languages(self):
-        self.page_scenario("antigravity-save")
+    def test_saves_explain_compaction_helpers_and_read_restrictions_in_both_languages(self):
+        self.page_scenario("antigravity-other-saves")
 
     def test_terminal_input_settings_show_and_save_the_preference_in_both_languages(self):
         self.page_scenario("antigravity-input")
@@ -473,61 +489,61 @@ class AntigravityPageTest(DeskCase):
         st = plugin.status(self.desk)
         self.assertEqual((st["live_model"], st["live_effort"]), ("gemini-live", "xhigh"))
 
-    def test_reach_classifies_antigravity_model_and_effort_per_field(self):
-        self.record_antigravity_start()
-        st = plugin.status(self.desk)
-        cases = [
-            ("ag", "gemini-next", "high", "turn", "turn", None),
-            ("ag", "gemini-first", "max", "same", "same", None),
-            ("ag", "gemini-first", "xhigh", "same", "same", None),
-            ("ag", "gemini-next", "", "turn", "start", None),
-            ("other", "gemini-next", "high", "start", "start", "provider"),
-            ("ag", "--invalid", "high", "start", "turn", "value"),
-            ("ag", "gemini-first", "unsupported", "same", "start", None),
-        ]
-        for provider, model, effort, model_when, effort_when, why in cases:
-            with self.subTest(provider=provider, model=model, effort=effort):
-                settings = {"coordinator": {"provider": provider, "model": model, "effort": effort}}
-                r = plugin.reach(settings, st)
-                self.assertTrue(r["running"])
-                self.assertEqual(r["session"], "antigravity")
-                self.assertEqual((r["model"], r["effort"], r.get("model_why")), (model_when, effort_when, why))
-
-        settings = {"coordinator": {"provider": "ag", "model": "gemini-next", "effort": "high"}}
-        for stopped in ({"kind": "antigravity"}, {**st, "running": False}):
-            r = plugin.reach(settings, stopped)
-            self.assertEqual((r["session"], r["model"], r["effort"]), ("antigravity", "start", "start"))
-            self.assertFalse(r["running"])
-            self.assertNotIn("model_why", r)
-
-        live = {**st, "live_model": "gemini-next", "live_effort": "high"}
-        r = plugin.reach(settings, live)
-        self.assertEqual((r["model"], r["effort"]), ("same", "same"))
-        settings["coordinator"].update(model="gemini-first", effort="max")
-        r = plugin.reach(settings, live)
-        self.assertEqual((r["model"], r["effort"]), ("turn", "turn"))
-        r = plugin.reach(settings, {**live, "live_effort": "xhigh"})
-        self.assertEqual(r["effort"], "same")
-
-        line = plugin.page_line(settings, st)
-        for words in ("same provider", "when idle", "next turn", "/model", "/effort",
-                      "Switching providers", "clearing effort", "next start"):
-            self.assertIn(words, line)
-
-    def test_settings_save_returns_live_reach_for_the_running_antigravity_coordinator(self):
+    def test_antigravity_model_and_effort_saves_show_the_same_notice_in_both_languages(self):
+        saves = []
         settings = self.desk.settings()
-        settings["providers"]["ag"] = self.ag_entry(model="gemini-first")
+        previous_provider = settings["coordinator"]["provider"]
+        settings["providers"]["ag"] = self.ag_entry(model="gemini-first", effort="low")
         settings["coordinator"] = {"provider": "ag", "effort": "max"}
         self.assertEqual(self.desk.save_settings(settings), [])
-        settings["coordinator"].update(model="gemini-next", effort="high")
-        stopped = web._coordinator_reach(self.desk, {**settings, "coordinator": {"provider": "default"}})
-        self.assertEqual((stopped["session"], stopped["model"], stopped["effort"]), ("antigravity", "start", "start"))
-        self.record_antigravity_start()
-        saved = web._save_settings(self.desk, {"settings": settings})
-        self.assertTrue(saved["ok"], saved)
-        r = saved["coordinator_reach"]
-        self.assertEqual((r["session"], r["model"], r["effort"]), ("antigravity", "turn", "turn"))
-        self.assertTrue(r["moved"])
+        for coordinator in ({"provider": "ag", "model": "gemini-next", "effort": "max"},
+                            {"provider": "ag", "model": "gemini-next", "effort": "high"},
+                            {"provider": "ag", "model": "gemini-next", "effort": ""},
+                            {"provider": previous_provider}):
+            draft = {"coordinator": coordinator}
+            reply = web._save_settings(self.desk, {"settings": {**settings, **draft}})
+            self.assertTrue(reply["ok"], reply)
+            saves.append({"settings": settings, "draft": draft, "reply": reply, "notice": True})
+            settings = self.desk.settings()
+        self.page_scenario("antigravity-model-effort", coordinator_saves=saves)
+        for save in saves:
+            self.assertEqual(save["reply"]["coordinator_reach"], {"session": "antigravity"})
+
+    def test_provider_saves_show_the_fixed_notice_for_the_running_antigravity_provider(self):
+        saves = []
+        settings = self.desk.settings()
+        previous_provider = settings["coordinator"]["provider"]
+        settings["providers"]["ag"] = self.ag_entry(model="gemini-first", effort="low")
+        settings["coordinator"] = {"provider": "ag"}
+        self.assertEqual(self.desk.save_settings(settings), [])
+
+        def save_provider(name, notice, **fields):
+            before = self.desk.settings()
+            draft = {"providers": {**before["providers"], name: {**before["providers"][name], **fields}}}
+            reply = web._save_settings(self.desk, {"settings": {**before, **draft}})
+            self.assertTrue(reply["ok"], reply)
+            saves.append({"settings": before, "draft": draft, "reply": reply, "providers": True, "notice": notice})
+
+        save_provider("ag", False, effort="medium")  # no host running
+        session = self.record_antigravity_start()
+        save_provider("ag", True, effort="high")
+        save_provider("ag", True, model="gemini-next")
+        save_provider("ag", False, note="same model and effort")
+        save_provider(previous_provider, False, model="claude-next")
+
+        settings = self.desk.settings()
+        settings["coordinator"] = {"provider": previous_provider}
+        self.assertEqual(self.desk.save_settings(settings), [])
+        save_provider("ag", True, effort="low")  # the live host still uses ag
+        save_provider(previous_provider, False, effort="high")
+        (self.desk.state_dir / "coordinator.json").unlink()
+        write_json(self.desk.state_dir / up.COORDINATOR_STATUS, {**session, "updated_at": time.time(), "provider": "ag"})
+        save_provider("ag", True, model="gemini-live")
+        self.page_scenario("antigravity-model-effort", coordinator_saves=saves)
+        for save in saves:
+            reach = save["reply"].get("coordinator_reach", {})
+            self.assertEqual(reach.get("provider_model_effort_changed", False), save["notice"])
+            self.assertFalse({"model", "effort", "model_why", "moved"} & reach.keys(), reach)
 
     def test_read_only_antigravity_card_shows_live_autoreview_status_in_both_languages(self):
         path = self.desk.state_dir / "coordinator-status.json"
