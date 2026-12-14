@@ -438,7 +438,10 @@ installed, so the probe is a guard, not proof: hansa also reads each run's
 session record while it runs, and when a Bash result begins with
 `sandbox-exec: ` (macOS) or `bwrap: ` (Linux) before any Bash call of the
 run succeeded, it stops the run and holds its task the same way ("the
-sandbox could not start: ..."), not counting it as a try. The deny patterns
+sandbox could not start: ..."), not counting it as a try. On Linux,
+`bwrap: Can't create file at ...: Read-only file system` can mean that
+Claude Code is older than hansa requires, and `hansa doctor` checks the
+version. The deny patterns
 write their character classes as ranges, `-` first (`[-0-9B-Zb-z._]` for
 all but `a`): macOS refuses a sandbox with two or more classes that list
 some sixty characters one by one, and a negated class cannot stand in,

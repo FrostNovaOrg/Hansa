@@ -3528,23 +3528,28 @@ else:
             self.assertNotIn("不会重复发送", zh)
 
     def test_server_and_sandbox_alerts_say_what_the_trouble_means_and_leave_the_diagnosis_to_the_coordinator(self):
-        from hansa import alert
+        from hansa import alert, run
         self.coordinator_desk("diagnosis")
         write_json(self.desk.state_dir / "heartbeat", time.time() - alert.STUCK_ALERT - 60)
         alert.stuck_check(self.desk, 0)
-        self.desk.event("sandbox_held", lane="a", run="worker", why="the sandbox could not start: srt: bad thing",
+        reason = {"kind": "worker", "why": "the sandbox could not start: srt: bad thing"}
+        self.assertIn("hansa doctor checks what the machine needs", run.sandbox_held_text(reason))
+        self.assertIn("hansa doctor 会检查本机所需的工具", run.sandbox_held_text(reason, zh=True))
+        self.desk.event("sandbox_held", lane="a", run="worker", why=reason["why"],
                         task="t0009", alert=True)
         [(stuck, stuck_zh)], [(held, held_zh)] = self.queued_texts("server_stuck"), self.queued_texts("sandbox")
         for text in (stuck, held):
             self.assertNotIn("see hansa explain server", text)
-            self.assertNotIn("restart hansa serve; hansa explain server", text)
+            self.assertNotIn("restart hansa serve", text)
+            self.assertNotIn("hansa doctor", text)
             self.assertIn(" · next: tell the coordinator; it can find the cause with hansa explain server", text)
         self.assertIn("busy with a long step, or stuck", stuck)
         self.assertIn("lane a cannot run: its worker's sandbox could not start: srt: bad thing", held)
         self.assertIn("task t0009 is held, not failed", held)
         for text in (stuck_zh, held_zh):
             self.assertNotIn("请查看 hansa explain server", text)
-            self.assertNotIn("修复后重启 hansa serve；hansa explain server", text)
+            self.assertNotIn("重启 hansa serve", text)
+            self.assertNotIn("hansa doctor", text)
             self.assertIn(" · 下一步：告诉协调员；它可以用 hansa explain server 查明原因", text)
         self.assertIn("其工作智能体的沙箱无法启动：「srt: bad thing」", held_zh)
         self.assertNotIn("the sandbox could not start", held_zh)
