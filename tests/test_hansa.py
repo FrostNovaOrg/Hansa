@@ -5956,6 +5956,44 @@ class CoordinatorUpTest(unittest.TestCase):
                 self.assertEqual(up.running_coordinator(self.desk)["desktop"], entrypoint == "claude-desktop")
 
 
+class ClosedPipeTest(unittest.TestCase):
+    def closed_pipe(self, *args):
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as output:
+            env = os.environ.copy()
+            env.pop("PYTHONUNBUFFERED", None)
+            return subprocess.run([sys.executable, "-m", "hansa", *args], cwd=Path(__file__).resolve().parents[1],
+                                  env=env, stdout=output, stderr=subprocess.PIPE, timeout=30)
+
+    def test_pipe_closed_during_write(self):
+        result = self.closed_pipe("help", "card")
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+
+    def test_pipe_closed_at_final_flush(self):
+        result = self.closed_pipe("--version")
+        self.assertEqual((result.returncode, result.stderr), (1, b""))
+
+    def test_serve_keeps_pipe_diagnostic(self):
+        for options in ([], ["--desk", "."], ["--desk=."]):
+            with self.subTest(options=options):
+                result = self.closed_pipe(*options, "serve", "--help")
+                self.assertIn(b"BrokenPipeError", result.stderr)
+
+    def test_unrelated_broken_pipe_is_reported(self):
+        script = """import runpy
+from hansa import cli
+def fail():
+    raise BrokenPipeError("another connection")
+cli.main = fail
+runpy.run_module("hansa", run_name="__main__")
+"""
+        result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"another connection", result.stderr)
+
+
 class LauncherTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
