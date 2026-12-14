@@ -4267,6 +4267,10 @@ def cmd_memory_floor(a):
 
 def cmd_gaps(a):
     desk = Desk.find(a.desk)
+    if a.words[:1] == ["add"] and len(a.words) == 3 and not a.all:
+        nid = gaps.add(desk, a.words[1], a.words[2], acting_role(getpass.getuser()), notify.session_here())
+        print(gaps.show(desk, nid))
+        return
     if a.words[:1] == ["mark"] and len(a.words) >= 3 and not a.all:
         _, nid, kind, *args = a.words
         if len(args) <= (2 if kind == "queued" else 1):
@@ -4280,7 +4284,8 @@ def cmd_gaps(a):
     elif not a.words:
         print(gaps.list_text(desk, a.all))
     else:
-        raise SystemExit(f"hansa: use hansa gaps [--all], hansa gaps show ID, or {gaps.mark_usage()}; nothing was changed")
+        raise SystemExit(f"hansa: use hansa gaps [--all], hansa gaps {gaps.ADD_USAGE}, hansa gaps show ID, "
+                         f"or {gaps.mark_usage()}; nothing was changed")
 
 
 def cmd_notes(a):
@@ -5054,19 +5059,25 @@ def main(argv=None):
                    "runs nothing")
     q.add_argument("--every", type=float, default=0.5, help=argparse.SUPPRESS)
     q.epilog = see_more("linux-sandbox")
-    p = add("gaps", cmd_gaps, "verification notes: list those not marked, oldest first; --all includes marks and why")
-    p.description += ('. hansa gaps show ID prints a whole note, its task and title, when it was kept, and its mark, '
+    p = add("gaps", cmd_gaps, "known gaps: list those not marked, oldest first; --all includes marks and why")
+    p.description += ('. When any notes are marked later, hansa gaps gives their count and the date the oldest was kept. '
+                      f'Use hansa gaps {gaps.ADD_USAGE} to record a small defect alongside verification notes. '
+                      'It starts marked later with that reason. To correct a note, mark it wontfix with the reason '
+                      'and add a new one. hansa gaps show ID prints a whole note, its task and title or who added it, '
+                      'when it was kept, and its mark, '
                       f'why, who and when. Use {gaps.mark_usage()} to replace its mark. Only queued allows a missing '
-                      'reason. T is a work task on the same repository and base branch. Show names T and any '
+                      'reason. T is a work task on the same repository and base branch for a verification note, '
+                      'or any work task on the desk for an added note. Show names T and any '
                       'latest retry. A merge of T or its retry marks the note fixed. A close or cancellation '
                       'with no active retry clears its mark. Every unmarked note ends with the mark commands to copy. '
                       'New "holds, with notes" verifications collect each top-level list item (including '
                       'sub-items) under the last Notes heading of any level; a plain Notes: line, bold too, starts '
                       'the notes when no Notes heading follows it, and its list ends at the next heading or non-list '
                       'line at the left margin, such as VERDICT. An absent or empty list keeps one '
-                      'note pointing to the report. Other verdicts and old verifications add nothing. Notes and '
-                      'marks stay in tasks/VID/meta.json across server restarts. List previews stop at 160 characters.')
-    p.add_argument("words", nargs="*", metavar=f'show ID | {gaps.mark_usage(prefix="")}')
+                      'note pointing to the report. Other verdicts and old verifications add nothing. Verification '
+                      'notes and their marks stay in tasks/VID/meta.json across server restarts. Added notes and '
+                      'their marks stay in .hansa/gaps.json. List previews stop at 160 characters.')
+    p.add_argument("words", nargs="*", metavar=f'{gaps.ADD_USAGE} | show ID | {gaps.mark_usage(prefix="")}')
     p.add_argument("--all", action="store_true", help="include marked notes, with their marks and why")
     p = add("notes", cmd_notes, "the coordinator's notes: list the files under notes/ with their headings, or move "
             "a finished section out of one: hansa notes archive FILE HEADING [--to OTHER]")

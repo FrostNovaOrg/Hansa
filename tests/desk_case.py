@@ -5587,16 +5587,18 @@ else if (ask === "gaps") (async () => {
   const zh = process.argv[4] === "zh";
   check(descendants(root, "h1")[0].textContent === (zh ? "已知问题" : "Known gaps"), "title untranslated");
   check(root.textContent.includes(run("T.gapsIntro")) && root.textContent.includes("hansa gaps mark"), "read-only instructions missing");
+  for (const word of (zh ? ["核验", "添加"] : ["verifications", "added"]))
+    check(run("T.gapsIntro").includes(word), "intro missing " + word);
   const labels = descendants(root, "th").map(el => el.textContent);
   check(JSON.stringify(labels) === JSON.stringify(zh
-    ? ["备注编号", "任务", "备注", "标记", "原因", "标记者", "标记时间"]
-    : ["Note ID", "Task", "Note", "Mark", "Why", "Marked by", "Marked at"]), "columns untranslated");
+    ? ["备注编号", "来源", "备注", "标记", "原因", "标记者", "标记时间"]
+    : ["Note ID", "Source", "Note", "Mark", "Why", "Marked by", "Marked at"]), "columns untranslated");
   const options = descendants(root, "option");
   check(JSON.stringify(options.map(el => el.textContent)) === JSON.stringify(zh
     ? ["未标记或以后处理", "全部", "尚未标记", "以后处理", "不修复", "已修复", "已安排修复"]
     : ["Unmarked and later", "All", "None yet", "Later", "Won’t fix", "Fixed", "Queued"]), "filters untranslated");
   check(options.find(el => el.value === "open").attrs.selected === "", "default filter not selected");
-  sameIds([notes[0].id, notes[1].id]);
+  sameIds([notes[0].id, notes[1].id, notes[4].id]);
   check(rows()[0].kids[3].textContent === run("T.gapMarks.none"), "unmarked label missing");
   await choose("all"); sameIds(notes.map(n => n.id));
   for (const [i, row] of rows().entries()) {
@@ -5610,6 +5612,9 @@ else if (ask === "gaps") (async () => {
       check(row.kids[5].textContent === n.mark.by && row.kids[6].textContent === run(`when(${n.mark.at})`), "mark attribution missing");
     }
   }
+  const added = rows()[4].kids[1];
+  check(added.textContent === (zh ? "由 <b>operator</b> 添加" : "added by <b>operator</b>"), "wrong source");
+  check(added.kids.length === 1 && added.kids[0] instanceof Text, "added source should be plain text");
   const button = descendants(rows()[0].kids[1], "button")[0];
   check(button.textContent === notes[0].task + " · " + notes[0].title && !descendants(button, "b").length, "task title not plain text");
   await button.click();
@@ -5618,7 +5623,7 @@ else if (ask === "gaps") (async () => {
   check(!box.hidden && descendants(box, "ol").length === 1, "closed task details not opened");
   check(descendants(box, "pre")[0].textContent.includes("Closed <b>task</b>"), "closed task report missing");
   await choose("none"); sameIds([notes[0].id]);
-  await choose("later"); sameIds([notes[1].id]);
+  await choose("later"); sameIds([notes[1].id, notes[4].id]);
   await choose("wontfix"); sameIds([notes[2].id]);
   await choose("queued"); sameIds([notes[3].id]);
   const fix = descendants(rows()[0].kids[3], "button")[0];

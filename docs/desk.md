@@ -421,11 +421,14 @@ metadata once per request, without git history, reports or logs.
 
 ### Known gaps
 
-Known gaps lists the verification notes kept by `hansa gaps`, oldest first,
-including notes from closed tasks. Each row shows the note ID, its task's title
-(click to open that task in the task panel), the whole note, the latest mark (none yet,
+Known gaps lists verification notes and notes added directly, oldest first,
+including notes from closed tasks. The coordinator can record a small defect
+with `hansa gaps add "what" "why it can wait"`, which marks it `later` with
+that reason. Each row shows the note ID, its source, the whole note, the latest mark (none yet,
 later, wontfix, fixed or queued), its reason, who marked it and when. A queued mark
-links to the task that is fixing the note. The mark filter
+links to the task that is fixing the note. Source shows the verified task's
+title (click to open that task in the task panel) or who added the note.
+The mark filter
 defaults to unmarked notes and those marked later; All includes every note,
 and each mark can also be selected alone. An empty selection says “No known gaps”.
 Use `hansa gaps mark ID fixed|later|wontfix "why"`

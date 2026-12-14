@@ -2,12 +2,12 @@
 
 ## Responsibility
 
-The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, kept as entries that are only ever added (a goal ended, reopened or tied to work, a decision made or replaced), with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: the findings of verifications, kept in the verification's record, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. It also traces retry ancestry for principal to-do holds. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest and probing for its end is [run providers](run-providers.md)'s (a new key or a confirmed top-up on the page ends some too, through [desk](desk.md) and [page](page.md)); showing these records is [views](views.md)' and [page](page.md)'s.
+The desk's records beside the tasks themselves. `hansa/goals.py`: goals and product decisions, kept as entries that are only ever added (a goal ended, reopened or tied to work, a decision made or replaced), with the tasks, evidence, cost and releases linked to them. `hansa/gaps.py`: known gaps from verifications and from `hansa gaps add "what" "why it can wait"`, and what became of each. `hansa/notes.py`: the coordinator's notes, and archiving a finished section. `hansa/cost.py`: tokens and their worth, from workers' usage and the coordinator's and helpers' transcripts, each run counted once. `hansa/after.py`: a task queued behind other tasks' merges, pinned to their repository and base, waiting without a lane. It also traces retry ancestry for principal to-do holds. `hansa/rests.py`: provider rests shared between the account's desks, by hashed login. Deciding a rest and probing for its end is [run providers](run-providers.md)'s (a new key or a confirmed top-up on the page ends some too, through [desk](desk.md) and [page](page.md)); showing these records is [views](views.md)' and [page](page.md)'s.
 
 ## Where to enter
 
 - `hansa/goals.py::add`, `hansa/goals.py::decide` and `hansa/goals.py::show`: goals and decisions.
-- `hansa/gaps.py::collect` and `hansa/gaps.py::mark` keep findings and their marks. `hansa/gaps.py::settle_queued` follows fix tasks through retries and settles marks at merge, close, cancellation and server recovery.
+- `hansa/gaps.py::collect` and `hansa/gaps.py::mark` keep findings and their marks. `hansa/gaps.py::add` saves the note and its initial `later` mark together under the desk lock. `hansa/gaps.py::settle_queued` follows fix tasks through retries and settles marks at merge, close, cancellation and server recovery.
 - `hansa/notes.py::archive`: moving a section out of a note.
 - `hansa/cost.py::report`, `hansa/cost.py::task_runs`, `hansa/cost.py::scan` and `hansa/cost.py::price_for`: what `hansa cost` and the page's cost add up.
 - `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for. `hansa/after.py::retry_roots` walks readable parent records for a merge hold.
@@ -15,7 +15,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 
 ## Data
 
-`.hansa/intent/` (goals and decisions), the verification's task record (findings), `notes/`, the account's provider-rest file outside any desk, and a provider's state in `.hansa/providers.json` (through [desk](desk.md)). Cost owns no file: it reads the tasks' usage and the transcripts Claude Code writes.
+`.hansa/intent/` (goals and decisions), the verification's task record (verification notes), `.hansa/gaps.json` (added notes), `notes/`, the account's provider-rest file outside any desk, and a provider's state in `.hansa/providers.json` (through [desk](desk.md)). Cost owns no file: it reads the tasks' usage and the transcripts Claude Code writes.
 
 ## Dependencies
 
