@@ -42,6 +42,9 @@ Upgrading needs a few things done:
   keeping the earlier file in `.hansa/`; keep your own rules in `.claude/settings.local.json`.
 - A lane whose setup writes or deletes a folder named `.claude`, `.codex` or `.agents` in the worktree is now
   refused there: run `hansa lane try L` once for each lane after upgrading.
+- To get the tested version of srt, run `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`.
+  In a Linux lane, start [headless Chrome](docs/sandbox.md#headless-browsers) with `--no-sandbox`.
+  This turns off Chrome's own sandbox. The lane's srt sandbox stays in place.
 - Every tick that lets a release target go out without asking stops counting once: a tick now records where
   `git push` sends from the repository and, on a base with `release_files`, those files. The principal ticks
   each target again on the page. A release request still waiting from before the upgrade is void: ask again.
@@ -138,6 +141,9 @@ Upgrading needs a few things done:
   with changes. “Holds, with notes” permits merging; saved notes can be tracked as known gaps.
   `hansa gaps` gives each unmarked note its marking command.
   Notes under a plain `Notes:` line are split into separate [known gaps](docs/tasks.md#merging-the-merge-check-and-conflicts).
+- `hansa gaps mark ID queued T` links a verification note to the task fixing it. The Known gaps tab links to T.
+  Hansa follows retries and marks the note fixed when the fix merges. Closing or cancelling the fix without
+  a retry puts the note back on the unmarked list.
 - A verifier or follow-up worker gets earlier workers' reports as quotes between marked lines, and a verifier
   gets hansa's instructions on how to end after the report.
 - Session notifications bring results to the coordinator. `hansa ask` keeps the principal's to-dos;
@@ -177,6 +183,8 @@ Upgrading needs a few things done:
   Tasks tie to goals.
   `hansa goal show` lists each goal's checks, verdicts, merges, releases and what is missing.
   `hansa cost --by goal` shows each goal's cost. See [goals and decisions](docs/tasks.md#goals-and-product-decisions).
+- Repeat `--replaces D` on `hansa decide` to replace several decisions at once. The new decision keeps their
+  shared goal. Give `--goal G` if their goals differ or only some have a goal.
 - The code that runs workers, until now one file, `hansa/run.py`, is split by purpose into modules beside it, with
   no change of behaviour; `hansa.run` still offers every name it did. The [project map](docs/map/README.md) has a
   card for each.
@@ -202,6 +210,9 @@ Upgrading needs a few things done:
   `lane remove`, `lane target`, `up`, `coordinator`) ask first. A coordinator started from a session cannot loosen
   its own permissions, hansa's internal commands answer only their own caller, and scout and reviewer run only
   commands that read, and none at all if their read-only check cannot run.
+- The scout and reviewer check the whole shell command, including words after `#` and all arguments to
+  `hansa notes` and `hansa gaps`. Their shell refuses `rg`, `file` and `diff`. In `find` and `hansa` commands,
+  put patterns and braces in quotes and backslashes in single quotes.
 - Workers and verifiers are kept from the account's shell startup files.
 - Settings lists the places hansa always keeps from workers and marks which exist on this machine,
   beside the box for what else workers may not read.
@@ -247,6 +258,11 @@ Upgrading needs a few things done:
 
 ### Merging and checks
 
+- `hansa ask "<what>" --holds --task T` keeps T and its retries from merging until the coordinator records
+  the principal's answer with `hansa ask --close N "<outcome>"`. A hold can stop a merge even while its
+  check runs. No flag overrides it.
+- `hansa status` and `hansa show` distinguish to-dos holding a merge now from those that held an earlier
+  attempt. For a current hold, `hansa show` and the completion post say how to record the principal's answer.
 - After a check or merge stopped for a reason not the task's doing (a timeout, a failed setup, the owner's uncommitted
   changes, a forbidden word, a conflict), `hansa show` and the coordinator's post give steps that work.
 - A merge git cannot make is shown as that, not as a failed merge check, and suggests `--update` only for a conflict.
@@ -346,6 +362,9 @@ Upgrading needs a few things done:
 - `hansa explain lane L` gives each target short lines for its command, approval and last successful release,
   with the latest request separately. `hansa lane target L` shows every target's approval tick;
   both commands and a release request say when a tick lapsed and why.
+- When a target's tick for release without asking lapses, Settings shows a half-tick and the reason.
+  Tick it again and save to approve the changed target. For a request the old tick approved, `hansa status`
+  and the page say hansa will check the approval again before release.
 - A release command's local `git push` destination is described as where it sends, without advice to move it into the repository.
 - A release request and a tick for going out without asking record and show where `git push` sends (each
   remote's address, without user names or passwords) and stop counting when that changes. Release and watch
@@ -597,6 +616,8 @@ Upgrading needs a few things done:
   the task's note says what is still pending. Once a verification has ended `blocked`, closing, retrying or merging
   the task it checked records the verification as closed, and it leaves `hansa status` once its to-do is closed
   ([When a provider's safety check stops a run](docs/tasks.md#when-a-providers-safety-check-stops-a-run)).
+- When a provider's safety check stops a run, hansa clears Git's cached `info/refs` and the reflogs of
+  notes refs it rewrites, so they no longer name the stopped run.
 - When a timed rest holds tasks, the coordinator hears once with the provider, reason, end time and waiting tasks; `hansa wait` shows the reason.
 - Use Claude's login or compatible providers, with per-provider models, effort and ordered lane
   selection. Known keys are redacted from published text and logs.
@@ -605,6 +626,9 @@ Upgrading needs a few things done:
   Saving a key with a backslash or double quote also removes it from stored checks, task records and to-dos.
   Checks and rests remove keys saved while the check or run was in progress before storing their text.
   Checks remove known keys before cutting text to 200 characters.
+- Wherever hansa hides keys, it also replaces signatures it recognises in signed links with `[redacted]`.
+  This includes links with JSON or HTML escapes, encoded parameter names and one level of nested links.
+  The page and `hansa release --show` hide signatures in older release logs without rewriting the files.
 - **The helpers' model and effort on the page hold for every subagent of the coordinator's session** (under
   Settings, Coordinator): scout, reviewer and operator, and also general-purpose, Explore and forked subagents, in a
   session started by `hansa coordinator` or by `hansa up` from a recorded command. The effort applies from each
@@ -627,6 +651,8 @@ Upgrading needs a few things done:
 
 ### The terminal menu and `hansa doctor`
 
+- Hansa now exits quietly with status 1 when a pipe reader closes early, except for `hansa serve`.
+- When a run's sandbox cannot start, `hansa status` now points to `hansa doctor`.
 - `hansa desks --json` rows without a problem gain `id` (the `/d/<id>/` of that desk) and `pass` (whether
   its page can be shown through another desk's server, and why not)
   ([Starting the server and the coordinator again](docs/desk.md#starting-the-server-and-the-coordinator-again)).
