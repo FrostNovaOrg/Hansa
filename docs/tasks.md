@@ -817,8 +817,9 @@ A [merge lane](desk.md) serves its repository and base's checks with its own wor
   checked, and two changes that each pass can fail together. Then `hansa merge`
   does not merge at once: the task becomes `merging`, and its merge check waits
   for the lane to be free. hansa merges the task onto the base as it is then, in
-  the lane's worktree, runs the lane's setup and its merge check there, and if
-  that passes moves the base to exactly that merge commit. The coordinator is
+  the lane's worktree, runs the lane's setup and its merge check there, and
+  moves the base to exactly that merge commit if the check passes and no
+  principal to-do opened meanwhile holds the merge. The coordinator is
   told when it ends: the task ends `merged`, or back in review with `hansa show
   ID` saying why nothing was merged (the check's last lines, or a conflict). If
   the base moves again while it is checked alone, it is checked once more on the new
@@ -847,9 +848,9 @@ A [merge lane](desk.md) serves its repository and base's checks with its own wor
   each member's show points to that check's output and keeps its companions after
   merging. Events record the members at check start and on each merge;
   `merge_checked` keeps the members and any recheck steps with their exits.
-  Merges also wait while a release runs in that repository. A plain merge waits
-  its turn and goes in without a check if the base has still not moved, or with
-  a check as above if it has.
+  Merges also wait while a release runs in that repository. A plain merge
+  waits its turn and, unless a to-do now holds it, goes in without a check
+  if the base has still not moved, or with a check as above if it has.
 - **Cancelling.** On a running task, `hansa cancel ID` acknowledges the request;
   `hansa serve` ends the task as `cancelled` within seconds. Until then, show and
   status say `cancel requested`, and show's next step is to wait for it to stop.
@@ -867,10 +868,11 @@ A [merge lane](desk.md) serves its repository and base's checks with its own wor
   are; `--json` gives the count of all of them as `failed_count`), nor counted failed by a goal.
   A task queued `--after` it is held as for a prerequisite closed without merging; `hansa retry`
   goes as for any closed task. `cancel` on a failed task refuses and points to `close`.
-- **`--recheck`.** `hansa merge ID --recheck` goes the same way whether or not
-  the base has moved: the task merged onto the base's tip, the lane's setup and
-  merge check run there when the lane is free, and exactly that merged if what
-  ran passed. If the task's check failed or could not run, its lane's check runs
+- **`--recheck`.** Whether or not the base has moved, `hansa merge ID --recheck`
+  merges the task onto the base's tip when the lane is free, runs the lane's
+  setup and merge check there, and lands exactly that commit if the checks
+  pass and no to-do holds the merge.
+  If the task's check failed or could not run, its lane's check runs
   there too, before the merge check, using the same worktree, sandbox and env
   (the merge lane's when one serves it). Identical commands run once. A failed
   command stops the sequence and nothing merges. This prevents a different
@@ -898,8 +900,11 @@ A [merge lane](desk.md) serves its repository and base's checks with its own wor
   points to removing the words with a fresh retry, correcting the title or
   lane's merge message or identity, or asking the principal; `--despite-check`
   cannot override the word scan. A conflict points to `hansa retry ID --update
-  "<how to settle it>"`, or `--fresh` to redo the work. A check that ran and
-  failed still offers a worker retry, a diff to review, and `--despite-check`.
+  "<how to settle it>"`, or `--fresh` to redo the work. A task check that ran
+  and failed normally offers a worker retry, a diff to review, and `--despite-check`.
+  If an open to-do holds the merge, `hansa show ID` and the coordinator's post
+  offer `hansa ask --close N "<outcome>"` to record the principal's answer
+  in place of `--despite-check`.
 - **`merge_check` and `merge_timeout_min`.** A lane's merge check runs its check
   unless the lane has a command of its own for it: `hansa lane set L
   merge_check "<command>"`, for what is too slow to run after every task (the
@@ -1223,6 +1228,8 @@ say so.
 | `cancelled` | stopped or closed on request |
 | `replaced` | a follow-up task took its place |
 | `blocked` | its provider's safety check stopped the run: it is over, nothing tries it again, its output is set aside where this session does not read, and a to-do is open for the principal |
+
+[To-dos that can still stop a `merging` task when its check passes or its wait ends](#merging-the-merge-check-and-conflicts)
 
 A process hansa cannot look at is not taken as ended: only a lookup that says there is no such process (`ESRCH`), or a start time that reads differently from the one hansa saved, counts as gone. `EPERM`, `EACCES`, `EIO` and other errors leave the run as it is. A task an earlier server left `starting` fails after five minutes if hansa still cannot read the process list, as before; its lane then takes no other task until a look that works finds no process of that run. `hansa status` says why on the lane's line, and a queued task waiting for that lane says the same.
 

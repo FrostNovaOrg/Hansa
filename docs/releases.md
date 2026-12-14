@@ -113,10 +113,11 @@ whether it is `--fixed` are what they were when the list was saved, and where gi
 repository (as a request records it) has not changed, no entry has been taken out of the
 `release_files` of the lanes on that repository and base branch (an entry added keeps it), and
 while the desk is not paused: a
-change to any of them, `--after` dropped or changed included, unticks it
-until the principal takes it back in (the page's button that takes changed
-entries back in as they are now, or unticking and ticking it again, then
-Save; a plain Save keeps the old entry); `--minutes` or `--about` alone does not, and a
+change to any of them, `--after` dropped or changed included, makes the tick
+lapse, and Settings shows the target half-ticked with the reason.
+To approve the changed target, the principal ticks it once and presses Save
+or takes all changed entries back in and saves (a plain Save keeps the old entry).
+Changing `--minutes` or `--about` alone keeps the tick, and a
 target taken out and set again with the same command and `--after` keeps its
 tick. An entry for a target no lane has now (the lane is gone, has no release, or its
 release command became named targets) stays on the list, ticked, among the
@@ -238,7 +239,7 @@ A release request's `state` is one of these:
 | State | Meaning |
 |---|---|
 | `waiting` | waits for the principal's answer |
-| `approved` | goes out without asking, or the principal said yes; waits its turn |
+| `approved` | waits its turn after the principal said yes or a tick approved it. If that tick lapses, `hansa status` and the page say hansa will check the approval again before release. If the tick still does not count then, an automatic request after merges becomes `void` and any other request goes back to `waiting` for the principal |
 | `starting` | its command is being started |
 | `running` | its command runs |
 | `done` | its command succeeded |
