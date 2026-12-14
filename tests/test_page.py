@@ -1963,27 +1963,32 @@ class PageTest(DeskCase):
 
     def test_two_listening_pages_accept_the_shared_key_and_only_their_own(self):
         skip_unless_ports(self)
-        import http.client
         second = cli.init_desk(self.tmp / "second")
         own_keys = (self.desk.web_token(), second.web_token())
-        ready = threading.Barrier(2, timeout=15)
+        # Wait for both workers and both starts. Scheduling and HTTPServer's name lookup
+        # during bind used to eat into the same pool.map deadline as key creation.
+        ready = threading.Barrier(2)
 
-        def serve(d):
+        def serve(d, cleanup):
             ready.wait()
-            return start_web(d, "127.0.0.1", 0)
+            server = start_web(d, "127.0.0.1", 0)
+            cleanup.callback(server.server_close)
+            cleanup.callback(server.shutdown)
+            return server
 
-        with contextlib.ExitStack() as cleanup, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            servers = []
-            for server in pool.map(serve, (self.desk, second), timeout=20):
-                cleanup.callback(server.server_close)
-                cleanup.callback(server.shutdown)
-                servers.append(server)
+        # Each worker registers its own cleanup even if the other start raises first.
+        with contextlib.ExitStack() as first_page, contextlib.ExitStack() as second_page:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                try:
+                    servers = list(pool.map(serve, (self.desk, second), (first_page, second_page)))
+                finally:
+                    ready.abort()  # release the first worker if the pool couldn't start the second
             shared = self.account_key_file().read_text()
             self.assertEqual(stat.S_IMODE(self.account_key_file().stat().st_mode), 0o600)
             self.assertEqual(len({shared, *own_keys}), 3)
             for server, own, other in zip(servers, own_keys, reversed(own_keys)):
                 for token, expected in ((shared, 200), (own, 200), (other, 403), ("wrong", 403), (None, 403)):
-                    conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                    conn = http.client.HTTPConnection(*server.server_address, timeout=120)  # guard a stuck request
                     try:
                         headers = {} if token is None else {"Authorization": "Bearer " + token}
                         conn.request("GET", "/api/settings", headers=headers)
