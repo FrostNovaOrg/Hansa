@@ -566,13 +566,13 @@ def sandbox_held_text(h: dict, zh: bool = False, short: bool = False, lane: str 
             "the sandbox could not start: ")
         return (f"其{kind}的{problem}：「{said}」；这会暂缓其工作智能体和核验者，沙箱试跑通过后会自动恢复"
                 + ("（修复后 hansa serve 重新启动或设置改动时会再试）" if principal else
-                   "（修复后重启 hansa serve；hansa explain server）"))
+                   "（hansa doctor 会检查本机所需的工具；修复后重启 hansa serve；hansa explain server）"))
     return (f"its {h.get('kind') or 'run'}'s "
             + (why.removeprefix("the ") if why.startswith("the sandbox starts, but ") else
                "sandbox could not start: " + why.removeprefix("the sandbox could not start: "))
             + f"; this holds {SANDBOX_GROUPS['work']}, which start by themselves once a try of the sandbox passes "
             + ("(after a fix, as hansa serve starts again or the settings change)" if principal else
-               "(after a fix, restart hansa serve; hansa explain server)"))
+               "(hansa doctor checks what the machine needs; after a fix, restart hansa serve; hansa explain server)"))
 
 
 def sandbox_clear(desk: Desk, lane_name: str, group: str) -> None:
