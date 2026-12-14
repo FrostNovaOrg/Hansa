@@ -2171,7 +2171,8 @@ with `x` in `hansa menu`, Ctrl-C, or `kill PID`.
 Copy the desk with `cp -a` or `tar -p`: `secrets/` must stay mode 0700, its files 0600, and hansa does not repair them.
 Copy everything (settings, `tasks/`, `events.jsonl`, `asks.json`, `notes/`, `lanes/`, `PAUSED`, `.claude/`) except
 `worktrees/`, which hansa remakes, and `.hansa/`. From `.hansa/` keep `releases.json`, `releases/`, `attachments/`,
-`alerts.json`, `providers.json`, `settings-history.jsonl`, `intent/` and `claude-*/`; hansa rebuilds the rest.
+`alerts.json`, `providers.json`, `settings-history.jsonl`, `gaps.json`, `intent/` and `claude-*/`; hansa rebuilds the rest.
+`gaps.json` holds notes added with `hansa gaps add` and their marks.
 The [intent records](tasks.md#goals-and-product-decisions) keep goals and decisions,
 including their reasons, replacements and outcomes.
 
