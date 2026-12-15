@@ -4665,6 +4665,10 @@ class Desk:
         """Queue-time copies, kept in state so every run's sandbox denies reading them."""
         return self.state_dir / "attachments" / tid
 
+    def _task_folders(self) -> list[str]:
+        with os.scandir(self.tasks_dir) as entries:
+            return [entry.name for entry in entries if entry.is_dir()]
+
     def new_task(self, text: str, **opts) -> str:
         text = text.strip()
         if not text:
@@ -4688,8 +4692,10 @@ class Desk:
             if opts.get("session"):  # the desk's first sign of a coordinator, maybe: seen new before it
                 from .up import mark_new
                 mark_new(self)
-            ids =[int(d.name[1:]) for d in self.tasks_dir.iterdir() if d.name[1:].isdigit()]
-            tid = f"t{max(ids, default=0) + 1:04d}"
+            ids = [int(name[1:]) for name in self._task_folders() if name[1:].isdigit()]
+            number = max(ids, default=0) + 1
+            while os.path.lexists(self.tasks_dir / (tid := f"t{number:04d}")):
+                number += 1  # a file can occupy this name without being a task
             d = self.tasks_dir / tid
             d.mkdir()
             write_text(d / "task.md", text + "\n")
@@ -4772,8 +4778,8 @@ class Desk:
         if not self.tasks_dir.is_dir():
             return []
         out = []
-        for d in sorted(self.tasks_dir.iterdir()):
-            path = d / "meta.json"
+        for name in sorted(self._task_folders()):
+            path = self.tasks_dir / name / "meta.json"
             m = read_desk_record(path, dict) if strict else read_json(path)
             if isinstance(m, dict):
                 out.append(m)
