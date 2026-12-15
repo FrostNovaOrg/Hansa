@@ -62,7 +62,8 @@ p { margin:8px 0; }
 .work-time { align-self:center; }
 table { width:100%; border-collapse:collapse; }
 #tab-gaps table { min-width:740px; }
-#tab-gaps td:nth-child(4) { white-space:nowrap; }
+#tab-gaps td:first-child, #tab-gaps td:nth-child(4) { white-space:nowrap; }
+#tab-gaps td:nth-child(2), #tab-gaps td:nth-child(6) { min-width:8em; }
 th, td { text-align:left; padding:9px 10px; border-top:1px solid var(--line); vertical-align:top; }
 th { color:var(--muted); font-size:12px; font-weight:500; border-top:none; white-space:nowrap; }
 input, select, textarea { font:inherit; padding:8px 10px; border:1px solid var(--control-line); border-radius:7px; background:var(--input); color:var(--fg); max-width:100%; transition:border-color .14s, box-shadow .14s, background-color .14s; }
@@ -1466,12 +1467,14 @@ Object.assign(T, ZH ? {
   deskProblems:{gone:"Its folder is gone.", unreadable:"Its folder cannot be read as a desk.", records:null}
 });
 Object.assign(T, ZH ? {
-  gaps:"已知问题", gapsIntro:"核验留下的备注。此处只读；请用 hansa gaps mark 标记。", noGaps:"暂无已知问题",
+  gaps:"已知问题", gapsIntro:"已知问题包括核验留下的备注和手动添加的备注。此处只读，请用 hansa gaps mark 标记。", noGaps:"暂无已知问题",
+  gapSource:"来源", gapAdded:who => `由 ${who} 添加`,
   gapId:"备注编号", gapText:"备注", gapMark:"标记", gapWhy:"原因", gapBy:"标记者", gapAt:"标记时间",
   gapMarks:{open:"未标记或以后处理", all:"全部", none:"尚未标记", later:"以后处理", wontfix:"不修复", fixed:"已修复", queued:"已安排修复"},
   gapsLoading:"正在加载已知问题…", gapsFailed:"已知问题加载失败，请重试。"
 } : {
-  gaps:"Known gaps", gapsIntro:"Verification notes. Read only; mark them with hansa gaps mark.", noGaps:"No known gaps",
+  gaps:"Known gaps", gapsIntro:"Known gaps include notes from verifications and notes added by hand. This tab is read only. Use hansa gaps mark to mark a note.", noGaps:"No known gaps",
+  gapSource:"Source", gapAdded:who => `added by ${who}`,
   gapId:"Note ID", gapText:"Note", gapMark:"Mark", gapWhy:"Why", gapBy:"Marked by", gapAt:"Marked at",
   gapMarks:{open:"Unmarked and later", all:"All", none:"None yet", later:"Later", wontfix:"Won’t fix", fixed:"Fixed", queued:"Queued"},
   gapsLoading:"Loading known gaps…", gapsFailed:"Could not load known gaps. Try again."
@@ -4320,11 +4323,11 @@ async function loadGaps() {
     if (epoch !== gapsEpoch) return;
     const rows = notes.filter(n => gapMark === "all" || (gapMark === "open"
       ? !n.mark?.kind || n.mark.kind === "later" : (n.mark?.kind || "none") === gapMark));
-    results.replaceChildren(rows.length ? table([T.gapId, T.task, T.gapText, T.gapMark, T.gapWhy, T.gapBy, T.gapAt], rows.map(n => {
-      const mark = n.mark || {}, button = taskLink(n.task);
-      button.textContent = n.task + " · " + n.title;
+    results.replaceChildren(rows.length ? table([T.gapId, T.gapSource, T.gapText, T.gapMark, T.gapWhy, T.gapBy, T.gapAt], rows.map(n => {
+      const mark = n.mark || {}, source = "task" in n ? taskLink(n.task) : T.gapAdded(n.by);
+      if ("task" in n) source.textContent = n.task + " · " + n.title;
       const label = T.gapMarks[mark.kind || "none"];
-      return [n.id, button, h("pre", {}, n.text), mark.task ? [label, " ", taskLink(mark.task)] : label,
+      return [n.id, source, h("pre", {}, n.text), mark.task ? [label, " ", taskLink(mark.task)] : label,
         h("pre", {}, mark.why || "—"), mark.by || "—", when(mark.at)];
     })) : h("p", {}, T.noGaps));
   } catch (e) {

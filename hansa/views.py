@@ -1594,7 +1594,7 @@ def status_text(st: dict) -> str:
     out += [f"helpers' model and effort: {st['helpers_line']}"] if st.get("helpers_line") else []
     out += [project_text(st["project"])] if st.get("project") else []
     if st.get("verification_notes"):
-        out.append(f"verification notes: {st['verification_notes']} not marked (hansa gaps)")
+        out.append(f"known gaps: {st['verification_notes']} not marked (hansa gaps)")
     out += [f"sandbox probe: {st['try_note']}"] if st.get("try_note") else []
     at_work = st.get("at_work") or []
     ran = lambda w: f"{w['minutes']} min (limit {w['limit_min']})"

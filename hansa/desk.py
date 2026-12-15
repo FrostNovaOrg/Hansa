@@ -4062,6 +4062,7 @@ class Desk:
         self.mod_dir = self.state_dir / "coordinator-mod"  # the coordinator's mod's files here (hansa/plugin.py)
         self.events_path = self.root / "events.jsonl"
         self.asks_path = self.root / "asks.json"
+        self.gaps_path = self.state_dir / "gaps.json"
         self.paused_path = self.root / "PAUSED"
         self._mutex = threading.RLock()  # the desk lock, within this process
         self._held = 0
@@ -4463,7 +4464,7 @@ class Desk:
 
     def scrub(self, key: str, provider: str) -> list[Path]:
         """Take a newly saved key out of what hansa has already written down (text that was not a key
-        when it was written): the task folders, the requests, the providers' stored checks and rest texts
+        when it was written): the task folders, the requests, added gaps, the providers' stored checks and rest texts
         (providers.json; the caller holds the desk lock, under which set_provider_state writes it) and the
         lanes' kept try output. The event log only ever grows, so it keeps it. Return paths that could
         not be scrubbed."""
@@ -4471,9 +4472,10 @@ class Desk:
         lanes = list(self.lanes_dir.iterdir()) if self.lanes_dir.is_dir() else []
         key_bytes, marker = key.encode("utf-8"), f"[key of {provider}]"
         failed = []
-        for f in [self.asks_path, self.state_dir / "providers.json", *(d / name for d in tasks for name in self.PUBLISHED),
+        for f in [self.asks_path, self.gaps_path, self.state_dir / "providers.json",
+                  *(d / name for d in tasks for name in self.PUBLISHED),
                   *(d / name for d in lanes for name in ("try.log", "merge-check-try.log"))]:
-            if f.name not in ("meta.json", "asks.json", "providers.json"):
+            if f.name not in ("meta.json", "asks.json", "gaps.json", "providers.json"):
                 try:
                     data = f.read_bytes()
                 except OSError:

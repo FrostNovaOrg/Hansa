@@ -737,12 +737,25 @@ non-list line at the left margin, such as `VERDICT: ...`.
 After a Notes section starts, a `Not looked at:` line at the left margin
 outside a code fence ends it, even when the label is bold. Missing or unlisted
 Notes keeps one report pointer. Other verdicts and past verifications add
-nothing. `hansa gaps` lists unmarked notes oldest first (160-character
+nothing.
+
+Known gaps also include small defects the coordinator spots directly.
+Use `hansa gaps add "what" "why it can wait"` to say what went wrong and
+where you saw it, with the reason for the initial `later` mark.
+The note gets an ID such as `n1` and keeps who added it, from which session
+and when, even if the mark changes.
+Neither kind of note can be edited or removed, so mark a mistake `wontfix`
+with the reason and add the correction.
+
+`hansa gaps` lists unmarked notes oldest first (160-character
 previews). Each unmarked note ends with the commands to mark it.
+If any notes are marked `later`, the last line gives their count and the
+date the oldest was kept.
 `hansa gaps mark ID fixed|later|wontfix "why"` requires a reason.
-`hansa gaps mark ID queued T ["why"]` names a work task on the same repository
-and base branch, with an optional reason. Marking again replaces the whole
-mark and records who marked it and when.
+`hansa gaps mark ID queued T ["why"]` names a work task, with an optional
+reason. A verification note needs a task on the same repository and base
+branch, while an added note can name any work task on the desk.
+Marking again replaces the whole mark and records who marked it and when.
 
 `hansa gaps --all` includes marks and reasons, with `[queued T]` for a fix
 in progress. `hansa gaps show ID` prints the whole note and, for a queued
@@ -753,7 +766,8 @@ the note fixed and names the task that merged, including when it already
 merged before the note was marked. Closing or cancelling the fix without
 a retry to carry it on clears the mark so the note shows up again.
 A failed fix stays queued while it waits for a retry or a close.
-Records persist in `tasks/VID/meta.json`. Posts give the count of kept notes.
+Verification notes and their marks persist in `tasks/VID/meta.json`, added
+notes and their marks in `.hansa/gaps.json`. Posts give the count of kept notes.
 If settlement was interrupted,
 it runs again when `hansa serve` starts or another task merges or closes.
 

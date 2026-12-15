@@ -62,7 +62,7 @@ A desk is one folder of plain files:
 | `asks.json` | Requests from the agents to the principal |
 | `PAUSED` | Present: queued tasks and releases without asking wait |
 | `statusline.json` | What `hansa serve` last counted, for the status line of the coordinator's session |
-| `.hansa/` | Runtime state: providers' rests, the heartbeat, the desk's own page key and port, releases |
+| `.hansa/` | Runtime state: providers' rests, the heartbeat, the desk's own page key and port, releases, and `gaps.json` (notes added with `hansa gaps add` and their marks) |
 
 Pausing stops queued tasks from starting, including follow-ups and verifications.
 Running work finishes, including its checks. Lane tries (`hansa lane try`), merge
