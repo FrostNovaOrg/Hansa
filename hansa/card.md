@@ -110,7 +110,7 @@ they show what is merged, missing evidence and released; `show` also gives the g
 | `hansa release [L [TARGET] ["<note>"]]`, `--show ID`, `--stop ID`, `yes\|no ID CODE` | ask for or list releases; `--show`: its kept output; `--stop`: call it off, and stop a running watch; answer one |
 | `hansa changelog L [TARGET]` | list workers' changelog lines for the next release |
 | `hansa notes [PATH]` / `notes archive FILE HEADING` | notes/ with headings / move a section out |
-| `hansa gaps [--all]` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"\|queued T` | notes |
+| `hansa gaps [--all]` / `gaps add "<what and where>" "<why it can wait>"` / `gaps show ID` / `gaps mark ID fixed\|later\|wontfix "why"\|queued T` | notes; `add`: a defect you met |
 | `hansa goal add\|list\|show\|done\|drop\|reopen\|tie` | goals and the work tied to them. More: `hansa help intent-records` |
 | `hansa decide "<text>" --why W` / `hansa decisions` | record a product decision / the current ones |
 | `hansa ping [NAME]` | one short answer from a provider (or all); a good one ends a usage-limit, lost-login or unknown-model rest; a credit rest waits for the principal |
@@ -197,6 +197,17 @@ The lane's check runs on every changed task; `hansa diff <id> --stat` shows the 
 - A verify lane (`hansa lane set V verify_for L ...`) takes the verifications of the lanes it lists.
 - Security, credentials, money, releases or stored data: `hansa verify <id>`, and also have the
   `reviewer` helper read the change.
+- A defect that blocks no work, or shows only in a rare case, is not fixed at once: it is recorded with
+  why it can wait, and such defects are fixed together later. A verification's notes are kept by
+  themselves; add one you meet yourself with `hansa gaps add`. Never put off one that concerns security
+  or keys, loses data, blocks other work or makes a check fail now and then: queue its fix or tell the
+  principal at once. Mark one not worth fixing `wontfix`, with the reason and the limit it leaves. A
+  wish for something new is no defect: do not record it, ask the principal.
+- When a batch of work ends, run `hansa gaps`: fix with that batch the waiting ones next to what it
+  changed; queue a batch of fixes of their own, apart from other work, when the number marked `later`
+  or the age of the oldest passes what `notes/PROJECT.md` sets (it sets none: ask the principal); one
+  that two batches have passed over is decided: fixed or marked `wontfix`. Then tell the principal how many were recorded, fixed and marked
+  `wontfix`, naming each `wontfix`.
 
 ## Merging
 - If the task's branch holds the base's tip and the lane has no `merge_check` of its own, or the task
