@@ -61,6 +61,8 @@ Upgrading needs a few things done:
   repository's config.
 - A bench built before this version takes no hand-ins until it is built again once: `hansa bench off`,
   `hansa bench rebuild`, `hansa bench selftest`, then `hansa bench on`.
+- If you [back up a desk](docs/desk.md#backing-up-and-moving-a-desk) by listing files, add `.hansa/gaps.json`
+  to the list. It holds notes added with `hansa gaps add` and their marks.
 
 ### Work that goes on where it stopped
 
@@ -80,6 +82,8 @@ Upgrading needs a few things done:
 
 ### Tasks and workers
 
+- A stray file in the desk's tasks folder, such as the .DS_Store macOS Finder leaves, no longer stops
+  hansa's commands and server.
 - `hansa retry` says when it stops an open verification of the task it replaces, names its lane, and gives
   the `hansa verify` command to ask again for the follow-up.
 - Hand-edited lanes without limits stop at 200 turns, like new lanes.
@@ -144,6 +148,9 @@ Upgrading needs a few things done:
 - `hansa gaps mark ID queued T` links a verification note to the task fixing it. The Known gaps tab links to T.
   Hansa follows retries and marks the note fixed when the fix merges. Closing or cancelling the fix without
   a retry puts the note back on the unmarked list.
+- With `hansa gaps add "<what and where>" "<why it can wait>"` the coordinator can record a defect it found.
+  The note starts marked `later` and shows who added it. When any notes are marked `later`, `hansa gaps`
+  ends with their count and the date of the oldest.
 - A verifier or follow-up worker gets earlier workers' reports as quotes between marked lines, and a verifier
   gets hansa's instructions on how to end after the report.
 - Session notifications bring results to the coordinator. `hansa ask` keeps the principal's to-dos;
@@ -454,6 +461,7 @@ Upgrading needs a few things done:
 
 ### The web page
 
+- The Source column on the Known gaps tab shows the verified task's title or who added the note.
 - **One page for every desk of an account.** An account now has an account key (`account-web-token` beside
   the account's desk list), which every desk's server accepts beside its own page key. On a page opened
   with it, when the account lists two or more desks, the header counts the releases, to-dos and blocked
@@ -739,6 +747,8 @@ Upgrading needs a few things done:
 
 ### Documentation
 
+- The card says what to do with a small defect: record it and fix such defects together, except those
+  that concern security, lose data, block work or make a check fail now and then.
 - `hansa help release-flow` (how a release goes out) has a subheading for each subject; `hansa help alerts` and
   the Alerts section of [the releases guide](docs/releases.md) are split into subsections, such as adding a push
   address, setting up Bark, alert levels and when an alert fails. No wording changed.
