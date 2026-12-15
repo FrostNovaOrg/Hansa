@@ -747,6 +747,22 @@ and when, even if the mark changes.
 Neither kind of note can be edited or removed, so mark a mistake `wontfix`
 with the reason and add the correction.
 
+A defect that blocks no work, or shows only in a rare case, waits: record it
+with why it can wait, and fix such defects together later.
+Never put off one that concerns security or keys, loses data, blocks other
+work or makes a check fail now and then: queue its fix or tell the principal
+at once.
+Mark one not worth fixing `wontfix`, with the reason and the limit it leaves;
+a wish for something new is no defect, so ask the principal instead of
+recording it.
+When a batch of work ends, run `hansa gaps`: fix with that batch the waiting
+ones next to what it changed, queue a batch of fixes of their own, apart from
+other work, when the number marked `later` or the age of the oldest passes
+what `notes/PROJECT.md` sets, and decide any that two batches have passed
+over (fixed or marked `wontfix`).
+Then tell the principal how many were recorded, fixed and marked `wontfix`,
+naming each `wontfix`.
+
 `hansa gaps` lists unmarked notes oldest first (160-character
 previews). Each unmarked note ends with the commands to mark it.
 If any notes are marked `later`, the last line gives their count and the
