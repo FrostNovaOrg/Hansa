@@ -758,8 +758,8 @@ recording it.
 When a batch of work ends, run `hansa gaps`: fix with that batch the waiting
 ones next to what it changed, queue a batch of fixes of their own, apart from
 other work, when the number marked `later` or the age of the oldest passes
-what `notes/PROJECT.md` sets, and decide any that two batches have passed
-over (fixed or marked `wontfix`).
+what `notes/PROJECT.md` sets (when it sets none, ask the principal), and
+decide any that two batches have passed over (fixed or marked `wontfix`).
 Then tell the principal how many were recorded, fixed and marked `wontfix`,
 naming each `wontfix`.
 

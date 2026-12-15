@@ -205,8 +205,8 @@ The lane's check runs on every changed task; `hansa diff <id> --stat` shows the 
   wish for something new is no defect: do not record it, ask the principal.
 - When a batch of work ends, run `hansa gaps`: fix with that batch the waiting ones next to what it
   changed; queue a batch of fixes of their own, apart from other work, when the number marked `later`
-  or the age of the oldest passes what `notes/PROJECT.md` sets; one that two batches have passed over
-  is decided: fixed or marked `wontfix`. Then tell the principal how many were recorded, fixed and marked
+  or the age of the oldest passes what `notes/PROJECT.md` sets (it sets none: ask the principal); one
+  that two batches have passed over is decided: fixed or marked `wontfix`. Then tell the principal how many were recorded, fixed and marked
   `wontfix`, naming each `wontfix`.
 
 ## Merging
