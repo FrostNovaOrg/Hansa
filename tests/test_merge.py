@@ -274,6 +274,31 @@ class MergeTest(DeskCase):
                 self.assertIn(str(path), err.getvalue())
                 self.assertIn("could not be read", err.getvalue())
 
+    def test_task_listings_ignore_plain_files(self):
+        tid = self.finished_for_hold()
+        names = (".DS_Store", "t9999")
+        for name in names:
+            (self.desk.tasks_dir / name).write_text("stray")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for strict in (False, True):
+                with self.subTest(strict=strict):
+                    self.assertEqual(self.desk.tasks(strict=strict), [self.desk.meta(tid)])
+            status = self.hansa("status")
+            self.assertIn(tid, status)
+            Dispatcher(self.desk).tick()
+            merged = self.hansa("merge", tid)
+            self.assertIn(f"{tid} merged", merged)
+        self.assertEqual(err.getvalue(), "")
+        for name in names:
+            self.assertNotIn(name, status + merged)
+
+    def test_new_task_ignores_plain_files_and_skips_occupied_names(self):
+        (self.desk.tasks_dir / "t0003").mkdir()  # no record yet, but the number is taken
+        for name in ("t²", "t0004", "t9999"):
+            (self.desk.tasks_dir / name).write_text("stray")
+        self.assertEqual(self.desk.new_task("Prepare a sample"), "t0005")
+        self.assertEqual((self.desk.tasks_dir / "t0004").read_text(), "stray")
+
     def test_unreadable_task_stops_task_listings(self):
         free = self.finished_for_hold()
         running = self.desk.new_task("In the worktree", lane="a", state="running")

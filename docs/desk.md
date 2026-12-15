@@ -2008,6 +2008,7 @@ settings are stored in this file.
 ### Where a desk's files are
 
 The desk's files are under its directory; see the top of [`hansa/desk.py`](../hansa/desk.py).
+When listing tasks, hansa ignores files directly in `tasks/`, such as Finder's `.DS_Store`.
 The account's desk list lives outside it, as described [above](#starting-the-server-and-the-coordinator-again).
 A write that fails leaves the previous file, with its permissions, and no temporary file.
 The [settings history](concepts.md#settings-history) is kept separately in
