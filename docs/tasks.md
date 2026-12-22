@@ -821,6 +821,10 @@ it is needed while verification can end without a definite verdict.
 differ. The page's task list, goal evidence, the count of rounds that did not
 hold, and the verification report given to a follow-up use that standing verdict.
 A newest verification still queued or running continues to hold the merge.
+If an earlier verification of the same task and commit reached the opposite
+conclusion, Hansa shows the most recent such verification and its verdict
+alongside the standing verdict. Both `holds` and `holds, with notes` count
+as agreement that the change holds.
 
 The base must still hold the commit the task started from. If the lane was
 repointed on an older desk, or its history rewritten, hansa refuses the merge,

@@ -203,13 +203,14 @@ def _quoted(desk: Desk, text: str, *, width: int = 200) -> str:
 def task_line(desk: Desk, m: dict) -> str:
     """A task that ended, as it is now, in one line with the next command."""
     tid, st = m["id"], m["state"]
-    from .views import after_ceiling
+    from .views import after_ceiling, verdict_history, verdict_note
     from .run import blocked_line, run_output_hidden
     if run_output_hidden(desk, m):
         return blocked_line(desk, m)
     if m.get("kind") == "verify":
+        note = verdict_note(verdict_history(desk.tasks()).get(tid, {})) if m.get("verdict") else ""
         head = (f"{tid}, the verification of {m.get('parent')}, ended: "
-                + (f"verdict: {m['verdict']}{after_ceiling(m)}" if m.get("verdict") else f"{st}, without a verdict"))
+                + (f"verdict: {m['verdict']}{note}{after_ceiling(m)}" if m.get("verdict") else f"{st}, without a verdict"))
     else:
         head = f"{tid} {st}"
     head += f": {m.get('title', '')}"

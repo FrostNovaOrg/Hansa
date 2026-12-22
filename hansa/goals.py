@@ -439,12 +439,16 @@ def task_evidence(desk: Desk, m: dict, context: dict) -> dict:
 
 def show(desk: Desk, gid: str, *, tasks: list | None = None, context: dict | None = None) -> dict:
     """The goal's recorded intent, latest chains and lifetime cost; verifications are not extra chains."""
+    from .views import verdict_history
     g = goal(desk, gid)
     tasks = desk.tasks() if tasks is None else tasks
     linked = [m for m in tasks if m.get("goal") == gid]
     latest = latest_tasks(linked, gid)
     context = evidence_records(desk) if context is None else context
     chains = [task_evidence(desk, m, context) for m in latest if m.get("kind") != "verify"]
+    history = verdict_history(linked)
+    for chain in chains:
+        chain.update(history.get(chain["verification_task"], {}))
     totals = cost.grouped(cost.worker_rows(desk, 0, tasks=linked), "goal").get(
         gid, {"tokens": 0, "usd": 0.0, "unpriced_tokens": 0, "turns": 0, "runs": 0})
     return {**g, "decisions": [d for d in reversed(list(records(desk)[1].values())) if d["goal"] == gid],
@@ -479,6 +483,7 @@ def history_text(h: dict) -> str:
 
 
 def show_text(desk: Desk, gid: str, *, all_: bool = False) -> str:
+    from .views import verdict_note
     tasks = desk.tasks()
     g = show(desk, gid, tasks=tasks)
     closed = {m["id"] for m in tasks if m.get("closed") or
@@ -513,7 +518,7 @@ def show_text(desk: Desk, gid: str, *, all_: bool = False) -> str:
         out += [f"{m['id']} {m['state']}{' (closed)' if m['id'] in closed else ''}{held_text(m['id'])} · "
                 f"{rounds} round{'s' if rounds != 1 else ''} · {one_line(m['title'])}",
                 f"  check: {m['check']}", f"  verification: {m['verification']}"
-                + (f" ({m['verification_task']})" if m["verification_task"] else ""), f"  merge: {m['merge']}"]
+                + verdict_note(m, m["verification_task"]), f"  merge: {m['merge']}"]
         out += [f"  release #{r['id']}: {r['target']} · {r['state']}" for r in m["releases"]] or ["  releases: none"]
         if m["missing"] is not None:
             out += ["  missing: " + ("; ".join(m["missing"]) or "nothing")]
@@ -522,6 +527,7 @@ def show_text(desk: Desk, gid: str, *, all_: bool = False) -> str:
                 f"(hansa goal show {gid} --all lists them)"]
     out += [f"{v['id']} {v['state']}{' (closed)' if v['id'] in closed else ''}{held_text(v['id'])} · "
             f"1 round · {one_line(v['title'])} · verification of {v['parent']}"
+            + (f" · {v['verdict']}" if v.get("verdict") else "")
             for v in reversed(g["verifications"])]
     c = g["cost"]
     out += [f"cost: {c['tokens']:,} tokens · ${c['usd']:.6f} worth"

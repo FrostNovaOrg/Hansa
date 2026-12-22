@@ -2786,6 +2786,125 @@ class VerifyTest(DeskCase):
                 self.assertIn(f"hansa show {tid}", ordinary)
                 self.assertNotIn("verdict:", ordinary)
 
+    def repeated_verdicts(self, *verdicts):
+        self.hansa("goal", "add", "Monthly reports")
+        commit = self.git_out("rev-parse", "HEAD")
+        tid = self.desk.new_task("Export CSV", lane="a", state="done", goal="g1", branch="main",
+                                 commits=1, base=commit, head=commit)
+        for verdict in verdicts:
+            self.hansa("verify", tid)
+            vid = self.desk.meta(tid)["verify"]
+            self.desk.update(vid, state="done", verdict=verdict)
+        return tid
+
+    def test_opposite_verdict_show(self):
+        tid = self.repeated_verdicts("does not hold", "holds")
+        self.assertIn("t0003: holds (t0002 judged the same commit: does not hold); hansa show t0003",
+                      self.hansa("show", tid))
+
+    def test_opposite_verdict_status(self):
+        self.repeated_verdicts("does not hold", "holds")
+        self.assertIn("verification t0003: holds (t0002 judged the same commit: does not hold)", self.hansa("status"))
+
+    def test_opposite_verdict_goal_evidence(self):
+        self.repeated_verdicts("does not hold", "holds")
+        self.assertIn("verification: holds (t0003; t0002 judged the same commit: does not hold)",
+                      self.hansa("goal", "show", "g1"))
+
+    def test_opposite_verdict_goal_rows_give_each_verifications_own_answer(self):
+        self.repeated_verdicts("does not hold", "holds", "unsure", "")
+        lines = self.hansa("goal", "show", "g1").splitlines()
+        for vid, verdict in (("t0002", "does not hold"), ("t0003", "holds"), ("t0004", "unsure"), ("t0005", "")):
+            row = next(line for line in lines if line.startswith(vid + " "))
+            self.assertTrue(row.endswith("verification of t0001" + (" · " + verdict if verdict else "")), row)
+
+    def test_opposite_verdict_post(self):
+        self.repeated_verdicts("does not hold", "holds")
+        [post] = notify.items_for(self.desk, [{"event": "task_finished", "task": "t0003", "state": "done"}], {})
+        self.assertIn("verdict: holds (t0002 judged the same commit: does not hold)", post["line"])
+        self.assertIn("hansa merge t0001", post["line"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page's script")
+    def test_opposite_verdict_page_in_both_languages(self):
+        from hansa import goals, web
+        tid = self.repeated_verdicts("does not hold", "holds")
+        harness = self.tmp / "verdict.js"
+        harness.write_text(self.PAGE_HARNESS)
+        replies = {"/api/status": views.status(self.desk), "/api/tasks": views.task_list(self.desk),
+                   "/api/goals": goals.page_list(self.desk), "/api/task?id=" + tid: views.task_page(self.desk, tid),
+                   "/api/task?id=t0003": views.task_page(self.desk, "t0003")}
+        for language, expected, goal in (
+                ("en", "holds (t0002 judged the same commit: does not hold)",
+                 "holds (t0003; t0002 judged the same commit: does not hold)"),
+                ("zh", "通过（t0002 对同一提交的核验结论：未通过）", "通过（t0003；t0002 对同一提交的核验结论：未通过）")):
+            result = subprocess.run(["node", str(harness), str(web.UI), "opposite-verdict", language],
+                                    input=json.dumps(replies), capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = json.loads(result.stdout)
+            for place in ("step", "report", "tasks", "review", "goal"):
+                with self.subTest(language=language, place=place):
+                    self.assertIn(goal if place == "goal" else expected, page[place])
+            self.assertTrue(any("t0002" in note for note in page["muted"]))
+
+    def test_opposite_verdict_step_distinguishes_a_later_unsure_attempt(self):
+        tid = self.repeated_verdicts("does not hold", "holds", "unsure")
+        page = views.task_page(self.desk, tid)
+        related = {"t0004": views.task_page(self.desk, "t0004")["meta"]}
+        step = self.task_steps_page(page["meta"], "en", related)["steps"][-1]["text"]
+        self.assertIn("unsure", step)
+        self.assertIn("holds (t0003; t0002 judged the same commit: does not hold)", step)
+        self.assertNotIn("unsure (t0002", step)
+
+    def test_opposite_verdict_requires_same_task_and_commit(self):
+        tid = self.repeated_verdicts("does not hold", "holds")
+        self.desk.update("t0002", start_from="b" * 40, base="b" * 40)
+        self.assertNotIn("judged the same commit", self.hansa("show", tid))
+        follow = self.desk.new_task("Follow-up", parent=tid, lane="a", state="done", head="b" * 40, commits=1)
+        self.desk.update("t0002", verdict="holds")
+        vid = self.desk.new_task("Verify follow-up", parent=follow, kind="verify", state="done",
+                                 start_from="b" * 40, verdict="does not hold")
+        self.desk.update(follow, verify=vid)
+        self.assertNotIn("judged the same commit", self.hansa("show", follow))
+
+    def test_opposite_verdict_holds_with_notes_is_still_holds(self):
+        tid = self.repeated_verdicts("holds", "holds, with notes", "holds")
+        for vid in ("t0003", "t0004"):
+            self.desk.update(tid, verify=vid)
+            self.assertNotIn("judged the same commit", self.hansa("show", tid))
+
+    def test_opposite_verdict_excludes_inconclusive_cancelled_and_blocked(self):
+        tid = self.repeated_verdicts("unsure", "holds")
+        for state, verdict in (("done", "unsure"), ("done", ""), ("cancelled", "does not hold"),
+                               ("blocked", "does not hold"), ("failed", "does not hold")):
+            with self.subTest(state=state, verdict=verdict):
+                self.desk.update("t0002", state=state, verdict=verdict)
+                self.assertNotIn("judged the same commit", self.hansa("show", tid))
+
+    def test_opposite_verdict_survives_a_second_holds(self):
+        tid = self.repeated_verdicts("does not hold", "holds", "holds")
+        self.assertIn("t0004: holds (t0002 judged the same commit: does not hold)", self.hansa("show", tid))
+
+    def test_opposite_verdict_latest_disagreement_survives_agreement_and_unsure(self):
+        tid = self.repeated_verdicts("does not hold", "does not hold", "holds, with notes", "holds", "unsure")
+        self.assertIn("verdict: holds, with notes (t0003 judged the same commit: does not hold)",
+                      notify.task_line(self.desk, self.desk.meta("t0004")))
+        self.assertIn("t0005: holds (t0003 judged the same commit: does not hold); latest: t0006: unsure",
+                      self.hansa("show", tid))
+
+    def test_opposite_verdict_from_holding_to_refusal(self):
+        tid = self.repeated_verdicts("holds", "does not hold")
+        for earlier in ("holds", "holds, with notes"):
+            self.desk.update("t0002", verdict=earlier)
+            self.assertIn(f"t0003: does not hold (t0002 judged the same commit: {earlier})", self.hansa("show", tid))
+
+    def test_opposite_verdict_waits_for_a_definite_answer(self):
+        tid = self.repeated_verdicts("does not hold", "")
+        for state in ("queued", "running"):
+            self.desk.update("t0003", state=state)
+            shown = self.hansa("show", tid)
+            self.assertIn(f"t0002: does not hold; latest: t0003 {state}", shown)
+            self.assertNotIn("judged the same commit", shown)
+
     def test_standing_verdict_survives_inconclusive_verifications(self):
         from hansa.run import _latest_verdict, unverified_note
         for outcome in ("cancelled", "failed", "none", "unsure"):

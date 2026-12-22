@@ -20,7 +20,7 @@ from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
-from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
+from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, DEFINITE_VERDICTS, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, run_output_hidden, standing_verification,
                   credit_text, ADAPTERS, model_text, provider_problem, providers_waited_for, quota_probe_text, rest_text, rethink_text, rounds_line, sandbox_held, sandbox_held_text, serve_code, serve_session, server_state,
                   lane_env, read_task_log, server_text, slots_taken, srt_needed, srt_problem, srt_record, srt_when, task_providers, tried_lanes, waiting_detail, waiting_looks, write_list)
@@ -244,7 +244,32 @@ def as_closed_now(m: dict) -> dict:
     return m
 
 
-def verification(desk: Desk, m: dict, *, latest: bool = False):
+def verdict_history(tasks: list) -> dict:
+    """Display fields by verification id. In standing_verification's numeric order, remember the latest
+    verdict on each side for each task and commit. A verification starts at the commit it judges."""
+    latest, history = {}, {}
+    definite = (v for v in tasks if v.get("kind") == "verify" and v.get("state") == "done"
+                and v.get("verdict") in DEFINITE_VERDICTS and v.get("parent"))
+    for v in sorted(definite, key=lambda v: int(v["id"][1:])):
+        commit = (v.get("run_start") or {}).get("commit") or v.get("start_from") or v.get("base")
+        if not commit:
+            continue
+        held = v["verdict"] in HOLDING_VERDICTS
+        opposite = latest.get((v["parent"], commit, not held))
+        if opposite:
+            history[v["id"]] = {"opposite": opposite}
+        latest[v["parent"], commit, held] = {"task": v["id"], "verdict": v["verdict"]}
+    return history
+
+
+def verdict_note(row: dict, task: str | None = None) -> str:
+    parts = [task] if task else []
+    if earlier := row.get("opposite"):
+        parts.append(f"{earlier['task']} judged the same commit: {earlier['verdict']}")
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
+def verification(desk: Desk, m: dict, *, latest: bool = False, history: dict | None = None):
     """The standing verification, with the newest attempt alongside it; latest=True for run/cancel guards."""
     vid = m.get("verify")
     if not vid:
@@ -257,6 +282,8 @@ def verification(desk: Desk, m: dict, *, latest: bool = False):
     if latest:
         return newest
     v = row(standing_verification(desk, m))
+    if history:
+        v.update(history.get(v["task"], {}))
     if v["task"] != vid and newest["state"] in UNFINISHED:
         return {**newest, "standing": v}
     return {**v, **({"latest": newest} if v["task"] != vid else {})}
@@ -267,6 +294,7 @@ def task_list(desk: Desk, *, page: int = 1, state: str = "", lane: str = "", wor
     """One page of work tasks, from metadata only, showing their standing verdicts."""
     records = desk.tasks()
     by_id = {m.get("id"): m for m in records}
+    history = verdict_history(records)
     tasks = [m for m in records if m.get("kind") != "verify"]
     states = sorted({m["state"] for m in tasks if m.get("state")})
     lanes = sorted({m["lane"] for m in tasks if m.get("lane")})
@@ -279,9 +307,11 @@ def task_list(desk: Desk, *, page: int = 1, state: str = "", lane: str = "", wor
     tasks.sort(key=lambda m: (m.get("created") or 0, int(m["id"][1:])), reverse=True)
     pages = max(1, (len(tasks) + 49) // 50)
     page = max(1, min(page, pages))
-    rows = [{**{k: m.get(k) for k in ("id", "title", "lane", "state", "created", "finished")},
-             "verdict": (standing_verification(desk, m, by_id) or {}).get("verdict", "")}
-            for m in tasks[(page - 1) * 50:page * 50]]
+    rows = []
+    for m in tasks[(page - 1) * 50:page * 50]:
+        v = standing_verification(desk, m, by_id) or {}
+        rows.append({**{k: m.get(k) for k in ("id", "title", "lane", "state", "created", "finished")},
+                     "verdict": v.get("verdict", ""), **history.get(v.get("id"), {})})
     return {"rows": rows, "page": page, "pages": pages, "total": len(tasks), "states": states, "lanes": lanes}
 
 
@@ -293,7 +323,7 @@ def _verification_line(v) -> str:
         return _verification_line({k: value for k, value in v.items() if k != "latest"}) + "; latest: " + _verification_line(v["latest"])
     if v["state"] in UNFINISHED:
         return f"{v['task']} {v['state']}"
-    return (f"{v['task']}: {v['verdict']}{v.get('after_ceiling') or ''}" if v["verdict"]
+    return (f"{v['task']}: {v['verdict']}{verdict_note(v)}{v.get('after_ceiling') or ''}" if v["verdict"]
             else f"{v['task']} {v['state']} without a verdict")
 
 
@@ -1253,6 +1283,7 @@ def desks_text(st: dict) -> str:
 def status(desk: Desk) -> dict:
     s = desk.settings()
     tasks = desk.tasks()
+    verdicts = verdict_history(tasks)
     asks_problem = ""
     try:
         asks = [a for a in desk.asks(strict=True) if not a.get("closed")]
@@ -1413,7 +1444,8 @@ def status(desk: Desk) -> dict:
                     "commits": m.get("commits", 0), "denied": len(m.get("denials", [])), "leaked": m.get("leaked", []),
                     "markers": sorted(m.get("markers") or {}),
                     "check": None if not m.get("check") else m["check"]["ok"],
-                    "check_could_not_run": bool((m.get("check") or {}).get("could_not_run")), "verify": verification(desk, m),
+                    "check_could_not_run": bool((m.get("check") or {}).get("could_not_run")),
+                    "verify": verification(desk, m, history=verdicts),
                     "merge_check": (m.get("merge_check_result") or {}).get("ok"),
                     "merge_direct": bool((m.get("merge_check_result") or {}).get("direct")),
                     "merge_waited": bool((m.get("merge_check_result") or {}).get("waited")),
@@ -2102,6 +2134,8 @@ def task_page(desk: Desk, tid: str) -> dict:
             meta[key] = page_check(meta[key])
     messages = {}
     text = show_text(desk, tid, full=True, page_messages=messages)
+    if messages.get("standing"):
+        meta["standing"] = messages["standing"]
     return {"meta": meta, "text": text, "text_parts": messages["parts"]}
 
 
@@ -2428,11 +2462,15 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
             page_messages[str(len(out))] = message(
                 "task_writing_report", shown, **progress["wrap_up"], note=Desk.display_text(progress["note"], width=160))
         out.append(shown)
-    v = verification(desk, m)
+    v = verification(desk, m, history=verdict_history(desk.tasks()) if m.get("verify") else None)
     if v:
         out.append(f"verification (a worker ran the change): {_verification_line(v)}"
                    + (f"; on lane {v['lane']}" if v["lane"] and v["lane"] != m.get("lane") else "")
                    + ("" if v["state"] in ("queued", "running", "blocked") else f"; hansa show {v['task']} says what it ran"))
+        standing = v.get("standing") or v
+        if page_messages is not None and standing.get("opposite"):
+            page_messages[str(len(out) - 1)] = message("task_verification", out[-1], verification=v, lane=m.get("lane"))
+            page_messages["standing"] = {key: standing[key] for key in ("task", "verdict", "opposite")}
     if verification_blocked_line(desk, m):
         out.append(verification_blocked_line(desk, m))
     if verifying and (m.get("state") == "done" or m.get("verdict")):  # kept after it closes with its task
