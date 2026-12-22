@@ -27,7 +27,7 @@ git_env.apply()
 import hansa  # noqa: E402
 from hansa import account, alert, cli, notify, plugin, up, views  # noqa: E402
 from hansa.cli import init_desk, main  # noqa: E402
-from hansa.desk import now, public_settings, validate, write_json, write_problems  # noqa: E402
+from hansa.desk import Desk, now, public_settings, validate, write_json, write_problems  # noqa: E402
 from hansa.run import Dispatcher, provider_problem, waiting_reason  # noqa: E402
 from tests.kit import setUpModule, skip_unless_ports, stop_started_on, sh, as_home, unreadable_proc_root  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
@@ -90,6 +90,172 @@ class ServerTest(DeskCase):
         path.write_text(json.dumps({"replies": 2, "last": time.time(), "note": "run\ncheck · 2\x1b[2K"}))
         for shown in (self.hansa("show", tid), self.hansa("status")):
             self.assertIn(r'last note: "run\ncheck - 2\x1b[2K"', shown)
+
+    def idle_dispatcher(self):
+        d = Dispatcher(self.desk)
+        d.tick()  # finish startup and its daily trim before counting opens
+        return d
+
+    @contextlib.contextmanager
+    def task_opens(self, at=None):
+        """Count real record opens. Advance only the clock used to compare file timestamps."""
+        original = Path.open
+        opened = []
+
+        def traced(path, *args, **kwargs):
+            if path.name == "meta.json":
+                opened.append(path.parent.name)
+            return original(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(Path, "open", traced), \
+                unittest.mock.patch.object(time, "time_ns", return_value=at or time.time_ns() + 60_000_000_000):
+            yield opened
+
+    def test_round_opens_no_unchanged_task_records(self):
+        d = self.idle_dispatcher()
+        ids = [self.desk.new_task(f"Finished {i}", state=state)
+               for i, state in enumerate(("done", "failed", "merged", "cancelled"))]
+        with self.task_opens() as opened:
+            d.tick()
+            self.assertEqual(opened, ids)
+            opened.clear()
+            d.tick()
+            self.assertEqual(opened, [])
+            self.assertEqual([m["id"] for m in d.tasks()], ids)
+
+    def test_round_sees_a_command_replace_one_task_record(self):
+        d = self.idle_dispatcher()
+        tid = self.desk.new_task("Close this", state="done")
+        self.desk.new_task("Keep this", state="done")
+        with self.task_opens() as opened:
+            d.tick()
+            subprocess.run([sys.executable, "-m", "hansa", "--desk", str(self.desk.root), "close", tid],
+                           check=True, capture_output=True, timeout=60)
+            opened.clear()
+            d.tick()
+            self.assertEqual(opened, [tid])
+            self.assertEqual([m["state"] for m in d.tasks()], ["cancelled", "done"])
+
+    def test_round_sees_new_and_removed_task_folders(self):
+        d = self.idle_dispatcher()
+        other = Desk(self.desk.root)
+        first = other.new_task("First", state="done")
+        with self.task_opens() as opened:
+            d.tick()
+            second = other.new_task("Second", state="done")
+            (self.desk.tasks_dir / first).rename(self.tmp / "aside")
+            opened.clear()
+            d.tick()
+            self.assertEqual([m["title"] for m in d.tasks()], ["Second"])
+            self.assertEqual(opened, [second])
+            (self.tmp / "aside").rename(self.desk.tasks_dir / first)
+            opened.clear()
+            d.tick()
+            self.assertEqual([m["id"] for m in d.tasks()], [first, second])
+            self.assertEqual(opened, [first])
+
+    def test_round_retries_unreadable_and_malformed_records(self):
+        d = self.idle_dispatcher()
+        tid = self.desk.new_task("Old", state="done")
+        path = self.desk.tasks_dir / tid / "meta.json"
+        with self.task_opens() as opened:
+            d.tick()
+            path.unlink()
+            path.mkdir()
+            opened.clear()
+            for _ in range(2):
+                with self.assertRaises(IsADirectoryError):
+                    d.tick()
+            self.assertEqual(opened, [tid, tid])
+            path.rmdir()
+            for data in (b"\xff", b"{", b"[]", None):
+                with self.subTest(data=data):
+                    if data is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(data)
+                    opened.clear()
+                    for _ in range(2):
+                        if data == b"\xff":
+                            with self.assertRaises(UnicodeDecodeError):
+                                d.tick()
+                        else:  # like read_json, omit missing, malformed or non-object records
+                            d.tick()
+                            self.assertEqual(d.tasks(), [])
+                    self.assertEqual(opened, [tid, tid])
+            write_json(path, {"id": tid, "state": "done", "title": "Repaired"})
+            d.tick()
+            self.assertEqual(d.tasks()[0]["title"], "Repaired")
+
+    def test_round_cannot_change_a_later_rounds_nested_task_fields(self):
+        d = self.idle_dispatcher()
+        tid = self.desk.new_task("Saved", state="done", attempts=[{"notes": ["original"]}])
+        saved = self.desk.meta(tid)
+        with self.task_opens() as opened:
+            for _ in range(3):  # mutate both a new read and a reused one
+                d.tick()
+                [task] = d.tasks()
+                self.assertEqual(task, saved)
+                task["title"] = "Temporary"
+                task["attempts"][0]["notes"].append("temporary")
+            self.assertEqual(opened, [tid])
+
+    def test_round_rereads_recent_changes_until_two_seconds_old(self):
+        d = self.idle_dispatcher()
+        tid = self.desk.new_task("Recent", state="done")
+        path = self.desk.tasks_dir / tid / "meta.json"
+        for mtime in (1, time.time() + 60):  # exercise ctime and mtime independently
+            with self.subTest(mtime=mtime):
+                os.utime(path, (mtime, mtime))
+                st = path.stat()
+                changed = max(st.st_ctime_ns, st.st_mtime_ns)
+                with self.task_opens(changed + 1_999_999_999) as opened:
+                    d.tick()
+                    d.tick()
+                    self.assertEqual(opened, [tid, tid])
+                with self.task_opens(changed + 2_000_000_000) as opened:
+                    d.tick()
+                    d.tick()
+                    self.assertEqual(opened, [tid])
+
+    def test_round_and_desk_reads_under_lock_go_to_disk(self):
+        d = self.idle_dispatcher()
+        tid = self.desk.new_task("Read me", state="done")
+        with self.task_opens() as opened:
+            d.tick()
+            opened.clear()
+            with self.desk.lock():
+                d.tasks()
+                self.desk.tasks()
+            self.assertEqual(opened, [tid, tid])
+            opened.clear()
+            self.desk.tasks()
+            self.desk.tasks(strict=True)
+            self.assertEqual(opened, [tid, tid])
+
+    def test_round_checks_every_file_attribute_from_the_open_record(self):
+        tid = self.desk.new_task("Check the open file", state="done")
+        path = self.desk.tasks_dir / tid / "meta.json"
+        st, fstat = path.stat(), os.fstat
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+
+        def changed(fd):
+            actual = fstat(fd)
+            if os.path.samestat(actual, st):
+                return types.SimpleNamespace(**{k: getattr(actual, k) + (k == field) for k in fields})
+            return actual
+
+        for field in fields:
+            with self.subTest(field=field), self.task_opens() as opened:
+                d = Dispatcher(self.desk)
+                with unittest.mock.patch.object(os, "fstat", changed):
+                    d.tick()
+                opened.clear()
+                d.tick()
+                self.assertEqual(opened, [tid])
+                opened.clear()
+                d.tick()
+                self.assertEqual(opened, [])
 
     def test_a_worker_started_just_before_the_server_stopped_is_taken_over(self):
         tid, orphan = self.orphan_starting()

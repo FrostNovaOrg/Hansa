@@ -2010,6 +2010,14 @@ settings are stored in this file.
 The desk's files are under its directory; see the top of [`hansa/desk.py`](../hansa/desk.py).
 When listing tasks, hansa ignores files directly in `tasks/`, such as Finder's `.DS_Store`.
 The account's desk list lives outside it, as described [above](#starting-the-server-and-the-coordinator-again).
+
+Each round of `hansa serve` lists the task folders and checks each `meta.json`.
+The dispatcher reuses a record only if the file's device, inode, size, modification
+time and change time still match. It keeps no record read within two seconds of
+a change, since the file's clock may give two writes the same time. Changes made
+from the command line or the page appear in the next round. Both read task
+records from disk, as do decisions made under the desk lock.
+
 A write that fails leaves the previous file, with its permissions, and no temporary file.
 The [settings history](concepts.md#settings-history) is kept separately in
 `.hansa/settings-history.jsonl`; keep it when copying or restoring the desk.
