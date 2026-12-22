@@ -3643,11 +3643,28 @@ class DeskDiscoveryTest(unittest.TestCase):
                 said = self.bring_up(0, ["serve", "coordinator"])
                 self.assertIn("coordinator started in tmux", said)
 
-    def test_up_with_rm_guard_in_the_desktop_session_path(self):
-        self.starts(session={"PATH": self.guarded}, entrypoint="claude-desktop", first=CoordinatorUpTest.APP)
+    def assert_desktop_recovery(self):
         said = self.bring_up(1, ["serve"])
         for words in ("server started", "Claude desktop app", "hansa notify on"):
             self.assertIn(words, said)
+
+    def test_up_with_rm_guard_in_the_desktop_session_path(self):
+        self.starts(session={"PATH": self.guarded}, entrypoint="claude-desktop", first=CoordinatorUpTest.APP)
+        self.assert_desktop_recovery()
+
+    def test_up_with_another_claude_on_the_desktop_path(self):
+        other = self.runnable(self.tmp / "app" / "claude")
+        self.starts(session={"PATH": f"{self.guard}:{other.parent}"}, entrypoint="claude-desktop")
+        self.assert_desktop_recovery()
+
+    def test_up_with_another_program_as_the_desktop_first_word(self):
+        other = self.runnable(self.tmp / "app" / "other-program")
+        self.starts(session={"PATH": self.guarded}, first=str(other), entrypoint="claude-desktop")
+        self.assert_desktop_recovery()
+
+    def test_up_still_checks_the_server_with_a_desktop_session(self):
+        self.starts(server={"PATH": str(self.desk.root / "bin")}, entrypoint="claude-desktop")
+        self.assertIn("inside a desk's folder", self.bring_up(1, []))
 
     def test_up_with_rm_guard_in_the_server_path(self):
         self.starts(server={"PATH": self.guarded})

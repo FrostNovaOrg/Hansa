@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import hansa
 from hansa import cli, menu, up, views
-from hansa.desk import Desk, desks_file, write_json
+from hansa.desk import Desk, desks_file, program_candidates, write_json
 
 
 def skip_in_sandbox(test, why):
@@ -222,8 +222,53 @@ class MenuTest(unittest.TestCase):
         write_json(self.first.state_dir / up.COORDINATOR_START, rec)
         with patch.dict(os.environ, {"TMUX": str(socket) + ",12,0"}):
             self.assertIn("switch-client", menu.command(row, "\r", "en")[0])
-        with patch.object(menu, "program", return_value=""):
+        with patch.object(up, "program", return_value=""):
             self.assertIn("tmux is missing", menu.command(row, "\r", "en")[2])
+
+    def record_in_tmux(self, entrypoint, launch):
+        saved = {"server": ["-L", "remembered"], "session": "principal"}
+        with patch.dict(os.environ, launch), patch.object(up, "record_tmux", return_value=saved):
+            self.assertEqual(up.record_session(self.first, {"pid": 4242}, ["claude"], str(self.tmp),
+                                               entrypoint=entrypoint), "")
+
+    def test_enter_uses_saved_tmux_only_for_a_terminal_session(self):
+        (self.tmp / "tmux").symlink_to(self.tmux)
+        terminal = Mock(outside=contextlib.nullcontext)
+
+        def candidates(name, env=None):
+            # No tmux in the shell running the menu, even on machines with a system installation.
+            return [] if name == "tmux" and env is None else program_candidates(name, env)
+
+        with patch.dict(os.environ, PATH="/empty", HANSA_TMUX=""), patch.object(up, "still_runs", return_value=4242), \
+                patch("hansa.desk.program_candidates", side_effect=candidates):
+            for launch in ({"PATH": str(self.tmp)}, {"HANSA_TMUX": str(self.tmux)}):
+                for entrypoint in ("claude-desktop", "cli"):
+                    with self.subTest(launch=launch, entrypoint=entrypoint):
+                        self.tmux_calls.unlink(missing_ok=True)
+                        self.record_in_tmux(entrypoint, launch)
+                        row = self.state()["desks"][0]
+                        with contextlib.redirect_stdout(io.StringIO()) as out:
+                            menu.perform("\r", row, [row], terminal, "en")
+                        if entrypoint == "claude-desktop":
+                            self.assertFalse(self.tmux_calls.exists())
+                            self.assertIn("tmux is missing", out.getvalue())
+                            with self.assertRaises(SystemExit) as stopped:
+                                cli.main(["--desk", str(self.first.root), "coordinator"])
+                            self.assertIn("Reach it with: tmux -L remembered attach -t principal", str(stopped.exception))
+                        else:
+                            self.assertEqual(json.loads(self.tmux_calls.read_text()),
+                                             ["-L", "remembered", "attach", "-t", "principal"])
+
+    def test_desktop_attach_instructions_use_the_callers_tmux_and_socket_directory(self):
+        self.record_in_tmux("claude-desktop", {"HANSA_TMUX": "/saved/tmux", "TMUX_TMPDIR": "/saved"})
+        with patch.dict(os.environ, TMUX_TMPDIR="/caller"), patch.object(up, "still_runs", return_value=4242):
+            expected = ["env", "TMUX_TMPDIR=/caller", str(self.tmux), "-L", "remembered", "attach", "-t", "principal"]
+            argv, env, _ = menu.command(self.state()["desks"][0], "\r", "en")
+            self.assertEqual(argv, expected)
+            self.assertEqual(env["TMUX_TMPDIR"], "/caller")
+            with self.assertRaises(SystemExit) as stopped:
+                cli.main(["--desk", str(self.first.root), "coordinator"])
+            self.assertIn(shlex.join(expected), str(stopped.exception))
 
     def test_stop_refuses_each_running_kind_and_counts_starting_work(self):
         for kind in ("task", "verify"):
@@ -377,7 +422,7 @@ class MenuTest(unittest.TestCase):
                 with self.subTest(server=server, coordinator=coordinator, problem=problem, lang=lang):
                     row = state["desks"][0]
                     row.update(server=server, coordinator=coordinator, problem=problem)
-                    with patch.object(menu, "program", return_value="tmux"), \
+                    with patch.object(up, "program", return_value="tmux"), \
                             patch.object(up, "read_coordinator", return_value={"tmux": tmux}):
                         lines = menu.screen(state, 0, set(), lang, 80, 24).replace("\x1b[H\x1b[2J", "").splitlines()
                     guide = lines[4:-2]
@@ -405,7 +450,7 @@ class MenuTest(unittest.TestCase):
             rec = {"tmux": {"server": server, "session": "shop-coordinator"}, "env": launch}
             with self.subTest(server=server), patch.dict(os.environ, {"TMUX_TMPDIR": "/wrong"}), \
                     patch.object(up, "read_coordinator", return_value=rec), \
-                    patch.object(menu, "program", return_value="/tools/tmux"), \
+                    patch.object(up, "program", return_value="/tools/tmux"), \
                     patch.object(menu.subprocess, "Popen", side_effect=AssertionError("no process on draw")):
                 argv, env, _ = menu.command(row, "\r", "en")
                 self.assertEqual(argv, shlex.split(expected))
@@ -422,7 +467,7 @@ class MenuTest(unittest.TestCase):
         state = self.state()
         state["desks"][1].update(server="up", coordinator=True)
         rec = {"tmux": {"server": ["-L", "default"], "session": "shop-coordinator"}}
-        with patch.object(up, "read_coordinator", return_value=rec), patch.object(menu, "program", return_value="tmux"):
+        with patch.object(up, "read_coordinator", return_value=rec), patch.object(up, "program", return_value="tmux"):
             for lang in ("en", "zh"):
                 full = menu.screen(state, 1, set(), lang, 80, 24).splitlines()
                 for height in (4, 5, 6, 7):
@@ -450,7 +495,7 @@ class MenuTest(unittest.TestCase):
 
             with self.subTest(lang=lang), patch.object(up, "listed_desk_up", side_effect=start) as launch, \
                     patch.object(views, "server_state", side_effect=server), \
-                    patch.object(menu, "program", return_value="tmux"), contextlib.redirect_stdout(io.StringIO()) as out:
+                    patch.object(up, "program", return_value="tmux"), contextlib.redirect_stdout(io.StringIO()) as out:
                 menu.perform("s", state["desks"][0], state["desks"], terminal, lang)
             self.assertEqual(launch.call_count, 2)
             lines = out.getvalue().splitlines()

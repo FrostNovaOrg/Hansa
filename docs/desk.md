@@ -1371,7 +1371,10 @@ and returning. A second Ctrl+C during that wait kills it immediately and returns
 Drawing the list runs no tmux command and writes nothing in a desk. Enter uses
 `switch-client` inside the same tmux server; for another server it asks you to
 detach first and gives the attach command. An attached session can still be
-entered from elsewhere.
+entered from elsewhere. The menu and `hansa coordinator` look for tmux in
+the caller's environment first. For a terminal session they can also use
+its recorded environment. For a [desktop app session](#desktop-session)
+only the caller's environment counts, even if the record names a tmux session.
 
 `x` refuses while tasks, verifications, merge checks, releases or lane tries
 run, and lists their kinds and counts. Use `p` to keep new work from starting,
@@ -1426,6 +1429,9 @@ words, and for a port in use, how to pick another.
 The command path keeps links to the installation, so switching such a link
 makes future starts use the new installation.
 
+`hansa up` checks the server's record and the record of a session it can
+restart. It skips the [desktop app session's record](#desktop-session)
+because only the app can start that session. For the records it checks,
 `hansa up` starts a recorded program only when it is hansa's or claude:
 the `bin/hansa` that `serve-start.json` or `coordinator-start.json` names must
 be the same file as the running hansa's own, or as one the account's list of
