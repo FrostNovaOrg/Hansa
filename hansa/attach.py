@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from .desk import _above, _chain, _forms, _one_look, _seen
+from .desk import _above, _chain, _forms, _once, _one_look, _seen
 from .pictures import _FLAGS
 
 MAX_FILES = 20
@@ -70,6 +70,37 @@ def _read_denied(paths, real, inode):
     return any(_seen(d) == inode or _above(d, real) for d in paths)
 
 
+@_once
+def _is_link(path: str) -> bool:
+    """A missing name is common on the deny list. Other errors cannot rule out a link."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _through_link(path: str) -> bool:
+    """Whether a denial may pass through a symbolic link whose parent is not /."""
+    # Check each component before a later '..' or the final realpath can hide a link.
+    parts = os.fspath(path).split("/")[::-1]
+    folder, hops = "/", 0
+    while parts:
+        step = os.path.normpath(os.path.join(folder, parts.pop()))
+        try:
+            if not _is_link(step):
+                folder = step
+                continue
+            # Workers cannot change /tmp or other links directly in /. Walk their
+            # targets too, falling back to per-file checks on a loop or read error.
+            if folder != "/" or hops == 40:
+                return True
+            hops += 1
+            parts.extend(reversed(os.readlink(step).split("/")))
+        except (OSError, ValueError):
+            return True
+    return False
+
+
 class ScanDenials:
     """The fixed side of the worker read check for one bench scan."""
 
@@ -77,8 +108,9 @@ class ScanDenials:
     def __init__(self, worktree, paths):
         self.inodes, self.forms, self.changing = set(), set(), []
         for path in paths:
-            # A principal may hide a path inside the worktree, including through a link.
-            if _above(str(worktree), path):
+            # Even a denial that starts and ends outside the worktree can pass
+            # through a link the worker can redirect between two files.
+            if _through_link(path) or _above(str(worktree), path):
                 self.changing.append(path)
             else:
                 self.inodes.add(_seen(path))
@@ -87,7 +119,7 @@ class ScanDenials:
     @_one_look
     def denies(self, real, inode):
         # As in _above, compare every spelling with the file's entire chain.
-        # This look, including any worktree denials, ends with this file.
+        # This look, including any changing denials, ends with this file.
         return (inode in self.inodes or not self.forms.isdisjoint(_chain(real))
                 or _read_denied(self.changing, real, inode))
 

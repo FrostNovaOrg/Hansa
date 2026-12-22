@@ -3,6 +3,7 @@ from collections import Counter
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -81,6 +82,7 @@ class BenchSnapshotTest(unittest.TestCase):
         (folder / "first").touch()
         denied = [str(self.root / f"denied-{i}") for i in range(5)]
         Path(denied[0]).mkdir()  # the others do not exist yet
+        denied.append(f"/tmp/{self.root.name}-denied")  # /tmp itself is a fixed link on macOS
 
         def counts(paths):
             calls = Counter()
@@ -123,10 +125,24 @@ class BenchSnapshotTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.denied.return_value = [str(path)]
                 self.assertEqual(self.contents(), {"tracked": b"committed"})
-        # A fixed denial above the tree must also match through a link.
+        # A denial above the tree must also match through a link.
         link.unlink()
         link.symlink_to(self.root)
         self.denied.return_value = [str(link)]
+        self.assertEqual(self.contents(), {})
+
+    @unittest.skipUnless(sys.platform == "darwin", "only macOS maps the data volume to /")
+    def test_denied_data_volume(self):
+        self.denied.return_value = ["/System/Volumes/Data"]
+        self.assertEqual(self.contents(), {})
+
+    def test_denied_parent_of_link_target(self):
+        outside, target = self.root / "o", self.root / "sub"
+        outside.mkdir()
+        target.mkdir()
+        (outside / "link").symlink_to(target)
+        # The parent of the target contains the tree. The parent of the link does not.
+        self.denied.return_value = [str(outside / "link" / "..")]
         self.assertEqual(self.contents(), {})
 
     def test_scan_checks_open_inode_after_hard_link_replaced(self):
@@ -146,12 +162,60 @@ class BenchSnapshotTest(unittest.TestCase):
         folder, link = self.wt / "private", self.root / "alias"
         folder.mkdir()
         link.symlink_to(folder)
-        checks = attach.ScanDenials(self.wt, [str(link)])
+        checks = [attach.ScanDenials(self.wt, [str(path)]) for path in (folder, link)]
         source = self.wt / "tracked"
-        self.assertEqual(attach.read_problem(self.desk, source, source.stat(), checks), "")
+        for check in checks:
+            self.assertEqual(attach.read_problem(self.desk, source, source.stat(), check), "")
         folder.rmdir()
         folder.symlink_to(self.wt)
+        for check in checks:
+            self.assertIn("workers may not read", attach.read_problem(self.desk, source, source.stat(), check))
+
+    def test_denied_link_hidden_at_scan_start(self):
+        folder = self.root / "writable"
+        folder.mkdir()
+        link = folder / "link"
+        link.symlink_to(self.wt)
+        folder.chmod(0)
+        try:
+            checks = attach.ScanDenials(self.wt, [str(link)])
+        finally:
+            folder.chmod(0o700)
+        source = self.wt / "tracked"
         self.assertIn("workers may not read", attach.read_problem(self.desk, source, source.stat(), checks))
+
+    def test_denied_link_redirected_during_second_scan(self):
+        first, data = self.wt / "a", self.wt / "data"
+        first.touch()
+        data.mkdir()
+        (data / "f").write_text("private")
+        (self.repo / "f").touch()
+        read_problem = attach.read_problem
+
+        for folder in (self.wt / ".venv", self.root / "writable"):
+            folder.mkdir()
+            link = folder / "link"
+            alias = self.root / ("alias-" + folder.name)
+            alias.symlink_to(link)
+            for denied in (alias, alias / "f"):
+                link.unlink(missing_ok=True)
+                link.symlink_to(self.repo)
+                self.denied.return_value = [str(denied)]
+                visits = 0
+
+                def redirect(desk, path, *args):
+                    nonlocal visits
+                    problem = read_problem(desk, path, *args)
+                    if path == first:
+                        visits += 1
+                        if visits == 2:  # after the scan has checked a, before data/f
+                            link.unlink()
+                            link.symlink_to(data)
+                    return problem
+
+                with self.subTest(denied=denied), patch.object(attach, "read_problem", redirect), \
+                        self.assertRaisesRegex(ValueError, "source changed"):
+                    self.contents()
 
     def test_denied_link_rechecked_in_second_scan(self):
         link = self.root / "alias"
