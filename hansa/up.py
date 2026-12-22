@@ -858,6 +858,19 @@ def interactive(words: list) -> bool:
     return not any(x in ONE_OFF for x in words[:words.index("--") if "--" in words else len(words)])
 
 
+def recorded_tmux(rec: dict) -> tuple[list, str]:
+    """The tmux server and session a coordinator's start record names, for the menu and the printed attach command:
+    only the forms record_tmux writes (["-L", NAME] or ["-S", PATH], and a session's name), as tmux takes other words
+    too, such as -f and a file of commands to run. ([], "") for anything else, as for a record without them."""
+    saved = rec.get("tmux")
+    saved = saved if isinstance(saved, dict) else {}
+    server, session = saved.get("server"), saved.get("session")
+    if isinstance(server, list) and len(server) == 2 and all(isinstance(x, str) and x for x in server) \
+            and server[0] in ("-L", "-S") and isinstance(session, str) and session:
+        return server, session
+    return [], ""
+
+
 def attachment_tmux(rec: dict) -> tuple[str, str]:
     """The tmux program and socket directory for both the menu and the printed attach command.
     The desktop app starts its own session, so only the caller's environment is used for it."""
@@ -865,7 +878,8 @@ def attachment_tmux(rec: dict) -> tuple[str, str]:
     if in_desktop(rec):
         return tmux, os.environ.get("TMUX_TMPDIR", "")
     launch = rec.get("env") if isinstance(rec.get("env"), dict) else {}
-    return tmux or program("tmux", env=launch), launch.get("TMUX_TMPDIR", "")
+    tmpdir = launch.get("TMUX_TMPDIR")
+    return tmux or program("tmux", env=launch), tmpdir if isinstance(tmpdir, str) else ""
 
 
 def running_coordinator(desk: Desk) -> dict:
@@ -881,11 +895,9 @@ def running_coordinator(desk: Desk) -> dict:
     if not sess:
         return {}
     name = next((r.get("name") or "" for r in lives if notify.same(r.get("session"), sess)), "")
-    saved = rec.get("tmux") if notify.same(rec.get("session"), sess) and isinstance(rec.get("tmux"), dict) else {}
-    server, session = saved.get("server"), saved.get("session")
+    server, session = recorded_tmux(rec) if notify.same(rec.get("session"), sess) else ([], "")
     attach = ""
-    if isinstance(server, list) and len(server) == 2 and all(isinstance(x, str) for x in server) \
-            and isinstance(session, str) and session:
+    if server:
         tmux, tmpdir = attachment_tmux(rec)
         attach = attach_command(tmux or "tmux", server, session, {"TMUX_TMPDIR": tmpdir})
     return {"pid": sess.get("pid"), "name": name, "attach": attach,

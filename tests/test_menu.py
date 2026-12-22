@@ -270,6 +270,60 @@ class MenuTest(unittest.TestCase):
                 cli.main(["--desk", str(self.first.root), "coordinator"])
             self.assertIn(shlex.join(expected), str(stopped.exception))
 
+    def reach(self, tmux, launch=None):
+        """What both places make of a terminal session's record with this tmux entry: Enter's (argv, environment,
+        message) and the menu's guide, then what hansa coordinator says."""
+        rec = {"kind": "notify", "session": {"pid": 4242}, "env": launch or {}}
+        if tmux is not None:
+            rec["tmux"] = tmux
+        write_json(self.first.state_dir / up.COORDINATOR_START, rec)
+        with patch.object(up, "still_runs", return_value=4242):
+            row = self.state()["desks"][0]
+            row["server"] = "up"
+            entered, guide = menu.command(row, "\r", "en"), menu.guide(row, "en")
+            with self.assertRaises(SystemExit) as stopped:
+                cli.main(["--desk", str(self.first.root), "coordinator"])
+        return entered, guide, str(stopped.exception)
+
+    def test_a_recorded_tmux_server_and_session_are_attached_to_in_both_places(self):
+        for server in (["-L", "remembered"], ["-S", "/some socket"]):
+            with self.subTest(server=server):
+                (argv, _, _), guide, said = self.reach({"server": server, "session": "principal"})
+                expected = [str(self.tmux), *server, "attach", "-t", "principal"]
+                self.assertEqual(argv, expected)
+                self.assertIn(shlex.join(expected), guide[0])
+                self.assertIn("Reach it with: " + shlex.join(expected), said)
+
+    def test_any_other_recorded_tmux_entry_is_as_none_in_both_places(self):
+        none = self.reach(None)
+        self.assertEqual(none[0][0], [])
+        self.assertIn("not in tmux", none[0][2])
+        self.assertIn("It does not run in tmux", none[2])
+        good = ["-L", "remembered"]
+        for tmux in (*({"server": server, "session": "principal"} for server in (
+                         ["-f", "/path/x.conf"], ["remembered", "-L"], ["-L", ""], ["-S", ""], ["", "remembered"],
+                         [], ["-L"], [*good, "-f", "/path/x.conf"], ["-Lremembered"],
+                         ["-L", 7], [7, "remembered"], ["-S", None], [["-L"], "remembered"],
+                         "-L", {"-L": 1, "x": 2}, 7, None)),
+                     {"server": good}, *({"server": good, "session": x} for x in ("", None, 7, ["principal"])),
+                     {"session": "principal"}, {}, [], "words", 7):
+            for inside in ("", "/tmp/other,12,0"):  # Enter in a terminal, and from within tmux
+                with self.subTest(tmux=tmux, inside=inside), patch.dict(os.environ, {"TMUX": inside}):
+                    self.assertEqual(self.reach(tmux)[1:], none[1:])
+                    argv, _, note = self.reach(tmux)[0]
+                    self.assertEqual((argv, note), (none[0][0], none[0][2]))
+        self.assertFalse(self.tmux_calls.exists())
+
+    def test_a_recorded_socket_directory_that_is_no_string_is_as_none_in_both_places(self):
+        tmux = {"server": ["-L", "remembered"], "session": "principal"}
+        with patch.dict(os.environ, TMUX_TMPDIR="/caller"):
+            none = self.reach(tmux)
+            self.assertNotIn("TMUX_TMPDIR", none[0][1])
+            self.assertIn("Reach it with: " + shlex.join(none[0][0]), none[2])
+            for value in (7, True, ["/x"], {"a": "b"}, None):
+                with self.subTest(value=value):
+                    self.assertEqual(self.reach(tmux, {"TMUX_TMPDIR": value}), none)
+
     def test_stop_refuses_each_running_kind_and_counts_starting_work(self):
         for kind in ("task", "verify"):
             self.task(state="running", kind=kind)
