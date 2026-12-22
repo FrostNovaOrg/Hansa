@@ -314,6 +314,17 @@ def new_pane(prefix: list, session: str, window: str, folder: str, pane: str, en
                           timeout=10, check=True)
 
 
+def tmux_command(words: list) -> str:
+    """One terminal line to paste into a shell or split again for the menu."""
+    from .views import plain
+    quoted = []
+    for word in words:
+        text = shlex.quote(plain(word, width=None))
+        # shlex leaves simple exact targets like =serve bare, which zsh expands as program paths.
+        quoted.append(f"'{text}'" if text.startswith("=") else text)
+    return " ".join(quoted)
+
+
 def launch_tmux(desk: Desk, rec: dict, cmd: list, env: dict, tmux: str, log: Path) -> str:
     server, session = recorded_tmux(rec)
     if not server:
@@ -323,7 +334,7 @@ def launch_tmux(desk: Desk, rec: dict, cmd: list, env: dict, tmux: str, log: Pat
     attach = [*prefix, "attach-session", "-t", "=" + tmux_argument(session)]
     if env.get("TMUX_TMPDIR") and server[0] == "-L":
         attach = ["env", "TMUX_TMPDIR=" + env["TMUX_TMPDIR"], *attach]
-    return shlex.join(attach)
+    return tmux_command(attach)
 
 
 def server_up(desk: Desk) -> bool:
@@ -1723,10 +1734,10 @@ def coordinator_line(desk: Desk) -> str:
 
 def attach_command(tmux: str, server: list, session: str, env: dict) -> str:
     name = os.path.basename(tmux) if shutil.which(os.path.basename(tmux)) == tmux else tmux
-    attach = [name, *([] if server == ["-L", "default"] else server), "attach", "-t", tmux_argument(session)]
+    attach = [name, *([] if server == ["-L", "default"] else server), "attach", "-t", "=" + tmux_argument(session)]
     if env.get("TMUX_TMPDIR") and server[0] == "-L":
         attach = ["env", "TMUX_TMPDIR=" + env["TMUX_TMPDIR"], *attach]
-    return shlex.join(attach)
+    return tmux_command(attach)
 
 
 def pane_ended(prefix: list, pane: str, env: dict) -> bool:

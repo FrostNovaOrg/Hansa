@@ -3003,7 +3003,7 @@ class UpTest(unittest.TestCase):
                              ["/usr/bin/tee", "-a", str(self.desk.state_dir / "serve.log")])
             self.assertIn("started (pid 123)", said)
             self.assertIn("port 9123", said)
-            self.assertIn("/tools/tmux -L saved-server attach-session -t =saved-session", said)
+            self.assertIn("/tools/tmux -L saved-server attach-session -t '=saved-session'", said)
 
     def test_up_without_record_uses_defaults_and_a_safe_tmux_name(self):
         from hansa import up
@@ -3777,12 +3777,41 @@ class CoordinatorUpTest(unittest.TestCase):
                     self.assertEqual(call.args[0][:3], prefix)
                 self.assertEqual(serve_create.args[0][6], "serve")
                 self.assertEqual(coordinator_create.args[0][6], "coordinator")
-                self.assertIn(shlex.join([*prefix, "attach-session", "-t", "=serve"]), said)
-                self.assertIn(shlex.join([*prefix, "attach", "-t", "coordinator"]), said)
+                self.assertIn(shlex.join(prefix) + " attach-session -t '=serve'", said)
+                self.assertIn(shlex.join(prefix) + " attach -t '=coordinator'", said)
                 starts.append(prefix[2])
             self.assertEqual(starts[0], starts[1])
             names.append(starts[0])
         self.assertNotEqual(names[0], names[1])
+
+    def test_up_watch_and_attach_paste_into_zsh(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh is not installed")
+        said, _ = self.up_in_tmux()
+        for label, session in (("watch", "serve"), ("attach", "coordinator")):
+            with self.subTest(label=label):
+                command = next(line for line in said.splitlines() if line.startswith(label + ": "))
+                script = "print -r -- " + command.split(": ", 1)[1]
+                result = subprocess.run(["zsh", "-f", "-c", script],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split()[-2:], ["-t", "=" + session])
+
+    def test_up_prints_tmux_commands_without_terminal_controls(self):
+        for server, env in ((["-S", "/some\r\n\x1b[2Ksocket"], {}),
+                            (["-L", "work"], {"TMUX_TMPDIR": "/saved\r\n\x1b[2Ktmp"})):
+            with self.subTest(server=server):
+                name = "x" * 220 + "\r\n\x1b[2Kattach: echo other"
+                rec = {"tmux": {"server": server, "session": name}, "env": env}
+                write_json(self.desk.state_dir / "serve-start.json", rec)
+                write_json(self.desk.state_dir / up.COORDINATOR_START, dict(rec, kind="coordinator"))
+                said, _ = self.up_in_tmux()
+                self.assertNotRegex(said, r"[\r\x1b]")
+                for label in ("watch", "attach"):
+                    command = next(line for line in said.splitlines() if line.startswith(label + ": "))
+                    words = shlex.split(command.split(": ", 1)[1])
+                    self.assertEqual(words[-1], "=" + "x" * 220 + r"\r\nattach: echo other")
+                    self.assertIn(r"/some\r\nsocket" if not env else r"TMUX_TMPDIR=/saved\r\ntmp", words)
 
     def check_tmux_starts(self, serve, coordinator, expected_serve, expected_coordinator):
         """Run hansa up with both records and check the tmux words for each pane, including the session lookup."""
@@ -3885,7 +3914,7 @@ class CoordinatorUpTest(unittest.TestCase):
                 argv = create.args[0]
                 self.assertEqual(argv[5:7], ["-t", r"=c#\;"] if exists == 0 else ["-s", r"c##\;"])
                 self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + r"/notes\;")
-                self.assertIn(shlex.join(["attach", "-t", r"c#\;"]), said)
+                self.assertIn(shlex.join(["attach", "-t", r"=c#\;"]), said)
         write_json(self.desk.state_dir / "serve-start.json", {"tmux": location})
         said, _ = self.up_in_tmux()
         self.assertIn(shlex.join(["attach-session", "-t", r"=c#\;"]), said)
@@ -3902,7 +3931,7 @@ class CoordinatorUpTest(unittest.TestCase):
             said, calls, ok = self.coordinator_up(rec)
         self.assertTrue(ok)
         self.assertEqual(calls[0].args[0][:3], ["/tools/tmux", "-L", "hansa-desk"])
-        self.assertIn("-L hansa-desk attach -t 'saved session'", said)
+        self.assertIn("-L hansa-desk attach -t '=saved session'", said)
 
     def own_folder(self):
         folder = self.tmp / "own folder"
@@ -4603,9 +4632,9 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(look.args[0], ["/tools/tmux", "-L", "work", "display-message", "-p", "-t", "%5",
                                         "#{pane_dead}"])
         self.assertIn("coordinator started in tmux", said)
-        self.assertIn("attach: /tools/tmux -L work attach -t main", said)
+        self.assertIn("attach: /tools/tmux -L work attach -t '=main'", said)
         self.assertEqual(up.attach_command("/tools/tmux", ["-L", "default"], "main", {}),
-                         "/tools/tmux attach -t main")  # tmux's default server
+                         "/tools/tmux attach -t '=main'")  # tmux's default server
 
     def test_up_starts_a_notify_on_record_through_the_launcher_in_its_folder(self):
         from hansa import up
@@ -4623,7 +4652,7 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(create.args[0][create.args[0].index("-c") + 1], str(folder))
         self.assertEqual(self.pane_words(create), ["/saved/bin/hansa", "--desk", str(self.desk.root), "notify-launch",
                                                    "claude", "--name", "desk b", "--continue"])
-        self.assertIn(shlex.join([*up.desk_server(self.desk), "attach", "-t", "coordinator"]), said)
+        self.assertIn(shlex.join(up.desk_server(self.desk)) + " attach -t '=coordinator'", said)
         # the pane ended: the start failed, and the command to run by hand
         said, _, ok = self.coordinator_up(answers=(1, "%5\n", "ended"))
         self.assertFalse(ok)

@@ -1864,8 +1864,8 @@ coordinator as before and run `hansa notify on` in it, or start it with
 three seconds and prints that the session started, a `conversation:` line
 saying whether it resumed the coordinator's own conversation (and its id),
 started a new one (and why), or continued the folder's most recent one, and
-the attach command (`tmux -L NAME attach -t SESSION`, or `tmux attach -t
-SESSION` for tmux's default server). Only a pane tmux says is there and not
+the attach command (`tmux -L NAME attach -t '=SESSION'`, or `tmux attach -t
+'=SESSION'` for tmux's default server). Only a pane tmux says is there and not
 dead counts as running: for a pane that ended and closed, tmux answers with
 nothing and exits 0. Only a start that ends at once leaves a file: when the
 pane's command ends within a minute of its start, the pane writes its last

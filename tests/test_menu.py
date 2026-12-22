@@ -206,17 +206,17 @@ class MenuTest(unittest.TestCase):
         row = self.state()["desks"][0]
         self.assertTrue(row["coordinator"])
         argv, env, note = menu.command(row, "\r", "en")
-        self.assertEqual(argv, ["env", "TMUX_TMPDIR=" + str(self.tmp), str(self.tmux), "-L", "remembered", "attach", "-t", "principal"])
+        self.assertEqual(argv, ["env", "TMUX_TMPDIR=" + str(self.tmp), str(self.tmux), "-L", "remembered", "attach", "-t", "=principal"])
         self.assertIn("Ctrl+B", note)
         subprocess.run(argv, env=env, check=True)
         socket = self.tmp / f"tmux-{os.getuid()}" / "remembered"
         with patch.dict(os.environ, {"TMUX": str(socket) + ",12,0"}):
-            self.assertEqual(menu.command(row, "\r", "en")[0], [str(self.tmux), "-L", "remembered", "switch-client", "-t", "principal"])
+            self.assertEqual(menu.command(row, "\r", "en")[0], [str(self.tmux), "-L", "remembered", "switch-client", "-t", "=principal"])
         with patch.dict(os.environ, {"TMUX": str(self.tmp / "other") + ",12,0"}):
             argv, _, note = menu.command(row, "\r", "en")
             self.assertFalse(argv)
             self.assertIn("Leave tmux", note)
-            self.assertIn("attach -t principal", note)
+            self.assertIn("attach -t '=principal'", note)
         self.assertEqual(len(self.tmux_calls.read_text().splitlines()), 1)
         rec["tmux"]["server"] = ["-S", str(socket)]
         write_json(self.first.state_dir / up.COORDINATOR_START, rec)
@@ -254,21 +254,21 @@ class MenuTest(unittest.TestCase):
                             self.assertIn("tmux is missing", out.getvalue())
                             with self.assertRaises(SystemExit) as stopped:
                                 cli.main(["--desk", str(self.first.root), "coordinator"])
-                            self.assertIn("Reach it with: tmux -L remembered attach -t principal", str(stopped.exception))
+                            self.assertIn("Reach it with: tmux -L remembered attach -t '=principal'", str(stopped.exception))
                         else:
                             self.assertEqual(json.loads(self.tmux_calls.read_text()),
-                                             ["-L", "remembered", "attach", "-t", "principal"])
+                                             ["-L", "remembered", "attach", "-t", "=principal"])
 
     def test_desktop_attach_instructions_use_the_callers_tmux_and_socket_directory(self):
         self.record_in_tmux("claude-desktop", {"HANSA_TMUX": "/saved/tmux", "TMUX_TMPDIR": "/saved"})
         with patch.dict(os.environ, TMUX_TMPDIR="/caller"), patch.object(up, "still_runs", return_value=4242):
-            expected = ["env", "TMUX_TMPDIR=/caller", str(self.tmux), "-L", "remembered", "attach", "-t", "principal"]
+            expected = ["env", "TMUX_TMPDIR=/caller", str(self.tmux), "-L", "remembered", "attach", "-t", "=principal"]
             argv, env, _ = menu.command(self.state()["desks"][0], "\r", "en")
             self.assertEqual(argv, expected)
             self.assertEqual(env["TMUX_TMPDIR"], "/caller")
             with self.assertRaises(SystemExit) as stopped:
                 cli.main(["--desk", str(self.first.root), "coordinator"])
-            self.assertIn(shlex.join(expected), str(stopped.exception))
+            self.assertIn(shlex.join(expected[:-1]) + " '=principal'", str(stopped.exception))
 
     def reach(self, tmux, launch=None):
         """What both places make of a terminal session's record with this tmux entry: Enter's (argv, environment,
@@ -289,10 +289,18 @@ class MenuTest(unittest.TestCase):
         for server in (["-L", "remembered"], ["-S", "/some socket"]):
             with self.subTest(server=server):
                 (argv, _, _), guide, said = self.reach({"server": server, "session": "principal"})
-                expected = [str(self.tmux), *server, "attach", "-t", "principal"]
+                expected = [str(self.tmux), *server, "attach", "-t", "=principal"]
                 self.assertEqual(argv, expected)
-                self.assertIn(shlex.join(expected), guide[0])
-                self.assertIn("Reach it with: " + shlex.join(expected), said)
+                self.assertIn(shlex.join(expected[:-1]) + " '=principal'", guide[0])
+                self.assertIn("Reach it with: " + shlex.join(expected[:-1]) + " '=principal'", said)
+
+    def test_enter_targets_only_the_recorded_session(self):
+        socket = str(self.tmp / "socket")
+        for name in ("ma", "desk's #[old]", "$1", "@2"):
+            for inside, command in (("", "attach"), (socket + ",12,0", "switch-client")):
+                with self.subTest(name=name, inside=inside), patch.dict(os.environ, {"TMUX": inside}):
+                    (argv, _, _), _, _ = self.reach({"server": ["-S", socket], "session": name})
+                    self.assertEqual(argv, [str(self.tmux), "-S", socket, command, "-t", "=" + name])
 
     def test_enter_keeps_a_final_semicolon_in_the_session(self):
         socket = str(self.tmp / "socket")
@@ -300,7 +308,7 @@ class MenuTest(unittest.TestCase):
         for inside, command in (("", "attach"), (socket + ",12,0", "switch-client")):
             with self.subTest(inside=inside), patch.dict(os.environ, {"TMUX": inside}):
                 (argv, _, _), _, _ = self.reach(location)
-                self.assertEqual(argv, [str(self.tmux), "-S", socket, command, "-t", r"main\;"])
+                self.assertEqual(argv, [str(self.tmux), "-S", socket, command, "-t", r"=main\;"])
 
     def test_any_other_recorded_tmux_entry_is_as_none_in_both_places(self):
         none = self.reach(None)
@@ -327,7 +335,8 @@ class MenuTest(unittest.TestCase):
         with patch.dict(os.environ, TMUX_TMPDIR="/caller"):
             none = self.reach(tmux)
             self.assertNotIn("TMUX_TMPDIR", none[0][1])
-            self.assertIn("Reach it with: " + shlex.join(none[0][0]), none[2])
+            self.assertIn("Reach it with: " + shlex.quote(str(self.tmux)) + " -L remembered attach -t '=principal'",
+                          none[2])
             for value in (7, True, ["/x"], {"a": "b"}, None):
                 with self.subTest(value=value):
                     self.assertEqual(self.reach(tmux, {"TMUX_TMPDIR": value}), none)
@@ -470,8 +479,8 @@ class MenuTest(unittest.TestCase):
         cases = [
             ("gone", False, {}, None, (("s", "start", "Space", "several"), ("s", "启动", "空格", "多个"))),
             ("up", True, {"server": ["-L", "default"], "session": "shop-coordinator"}, None,
-             (("Enter", "coordinator", "on this machine", "tmux attach -t shop-coordin"),  # Clipped at 80 columns.
-              ("回车", "协调员", "本机", "tmux attach -t shop-coordinator"))),
+             (("Enter", "coordinator", "on this machine", "tmux attach -t '=shop-coord"),  # Clipped at 80 columns.
+              ("回车", "协调员", "本机", "tmux attach -t '=shop-coordinator'"))),
             ("up", False, {}, None, (("s", "open", "coordinator"), ("s", "打开", "协调员"))),
             ("up", True, {}, None, (("not in tmux", "Enter cannot"), ("不在 tmux", "回车无法"))),
             ("gone", False, {}, "folder is gone", ((), ())),
@@ -506,9 +515,9 @@ class MenuTest(unittest.TestCase):
         row.update(server="up", coordinator=True)
         for server, launch, expected in (
                 (["-L", "remembered"], {"TMUX_TMPDIR": "/saved tmp"},
-                 "env 'TMUX_TMPDIR=/saved tmp' /tools/tmux -L remembered attach -t shop-coordinator"),
-                (["-S", "/saved socket"], {}, "/tools/tmux -S '/saved socket' attach -t shop-coordinator"),
-                (["-L", "default"], {}, "/tools/tmux attach -t shop-coordinator")):
+                 "env 'TMUX_TMPDIR=/saved tmp' /tools/tmux -L remembered attach -t '=shop-coordinator'"),
+                (["-S", "/saved socket"], {}, "/tools/tmux -S '/saved socket' attach -t '=shop-coordinator'"),
+                (["-L", "default"], {}, "/tools/tmux attach -t '=shop-coordinator'")):
             rec = {"tmux": {"server": server, "session": "shop-coordinator"}, "env": launch}
             with self.subTest(server=server), patch.dict(os.environ, {"TMUX_TMPDIR": "/wrong"}), \
                     patch.object(up, "read_coordinator", return_value=rec), \
@@ -564,7 +573,7 @@ class MenuTest(unittest.TestCase):
             self.assertEqual(lines[:2], ["own startup output"] * 2)
             self.assertIn(str(self.first.root), lines[2])
             self.assertIn("started;" if lang == "en" else "已启动", lines[2])
-            self.assertIn("env TMUX_TMPDIR=/saved tmux -L remembered attach -t shop-coordinator", lines[2])
+            self.assertIn("env TMUX_TMPDIR=/saved tmux -L remembered attach -t '=shop-coordinator'", lines[2])
             self.assertIn(str(self.second.root), lines[3])
             self.assertIn("not started" if lang == "en" else "未启动", lines[3])
             self.assertIn("above" if lang == "en" else "上面的输出", lines[3])
