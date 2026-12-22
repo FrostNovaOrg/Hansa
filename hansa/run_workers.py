@@ -87,7 +87,7 @@ on branch task/{tid}, which was made for this task.
   than asked, and why, a step you did not take out of caution too; if there is nothing of the
   kind, say so. Then what you changed, and how you checked it. Be plain and brief, but leave
   nothing of the first part out to keep it short.
-  Its last line is `Changelog: ` and one sentence on the change for the project's users,
+  The report's last line is `Changelog: ` and one sentence on the change for the project's users,
   or `Changelog: none` when they would not notice it. A follow-up writes that line for the
   whole change as it stands on its branch, not only for this round.
   The report's numbers come from this run, not from earlier text.
@@ -147,8 +147,8 @@ LONG_RUNS = """- Run a long build or test suite in the foreground, in one Bash c
 VERIFY_TASK = """Find out, by running things, whether task {id} does what it asked. Its change is
 `git diff {base}..{head}`, already on this branch. Do not fix anything.
 
-1. Before you run anything, list what the task asked for, from its own text and its later rounds'
-   notes, not from the worker's report. Find each in the change: done, done in part, not done, or
+1. Before you run anything, list what the task asked for, from its own text and, for a follow-up,
+   this round's note, not from the worker's report. Find each in the change: done, done in part, not done, or
    done another way. Then read the report, and name what it leaves out or calls done that is not.
 2. Then run.
    - If the change adds or changes tests: undo the code part of the change (keep the tests) and

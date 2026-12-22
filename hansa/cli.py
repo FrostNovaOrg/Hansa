@@ -38,7 +38,7 @@ from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO
                   not_looking, own_merge_check, proc_start, provider_env, pulse,
                   quiet_text, read_try, record_merged, record_serve_code, record_serve_locale, record_serve_session, serve_session_text, server_state, stop, try_file, try_log, try_srt_at_start, unverified_note, earlier_not_held, waiting_detail, words_text, write_try,
                   merge_recheck_steps, release_files_touched as _release_files_touched, standing_verification, landing_problem, merge_hold_problem,
-                  is_local, mac_loopback_listeners, worktree_git_settings)
+                  is_local, mac_loopback_listeners, worker_adapter, worktree_git_settings)
 from .states import IN_PROGRESS, REPLACEABLE, UNFINISHED, awaiting_review, task_uses_lane
 
 CARD = Path(__file__).with_name("card.md")
@@ -1718,7 +1718,19 @@ def queue_verification(desk: Desk, tid: str, *, lane="", effort="", note="", ses
                "which restates what still holds of earlier rounds' notes. Where the two differ, the note stands; "
                "judge each of those asks against the whole change.\n" if m.get("parent") else "")
             + f"\n## Task {tid} as it was given\n{task}\n\n## The report of the worker who did it\n"
-            + (quoted_report(report, "the worker who did it") if report else "(none)") + "\n\n" + VERIFY_END)
+            + (quoted_report(report, "the worker who did it") if report else "(none)"))
+    if v and v["lane"] == lane:
+        previous = desk.meta(v["task"])
+        adapter = previous.get("adapter_run")
+        if adapter is None:  # older run records
+            adapter = bool(worker_adapter(provider_entry(s, previous.get("provider"))))
+        if adapter and (earlier_report := views.report_of(desk, v["task"])):
+            earlier_id = v["task"]
+            text += (f"\n\n## Earlier verification {earlier_id} (verdict: {v['verdict'] or 'none'})\n"
+                     "These are the words of an earlier check of this same commit; judge for yourself, "
+                     "and say of each defect it named whether you find it too.\n"
+                     + quoted_report(earlier_report[-6000:], f"the worker who verified it ({earlier_id})"))
+    text += "\n\n" + VERIFY_END
     # the note alone too: a verification that goes on in an earlier one's conversation is given it, not the text
     vid = desk.new_task(text, kind="verify", parent=tid, lane=lane, effort=effort or "", verify_note=desk.redact(note),
                         attachments_from=tid,

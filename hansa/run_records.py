@@ -44,10 +44,12 @@ A coverage test the task asked for that passes either
 way does not count against the change; a test whose name promises one case and tests another
 does, coverage or not.
 Judge by what you saw when you ran it, not by the verdict you think is expected. A note that
-takes back one demand takes back that one only.
-When the task's own text is wrong (it says something about the code that is not so, or two of
-its demands cannot both hold), say so at the top of your report, with what you found, and judge
-the rest. If nothing else is against the change, end with `VERDICT: unsure`.
+takes back one demand of the task takes back that one only.
+When the task's own text is wrong (it says something about the code that is not so, two of its
+demands cannot both hold, or it would lose data or break what works), say so at the top of your
+report, with what you found, and judge the rest. If the fault is real, the part the worker left
+out because of it does not count against the change.
+If nothing else is against the change, end with `VERDICT: unsure`.
 """
 # A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
 VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(" + "|".join(map(re.escape, VERDICTS)) + r")\b", re.I)

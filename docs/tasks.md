@@ -701,9 +701,9 @@ When these options lead to a verification, the review alert starts when the veri
 itself. After a verification is cancelled, no review alert fires; the task shows in `hansa status`.
 A verification queued by hand leaves the review alert unchanged for tasks queued without these options.
 
-Before running anything, the verifier lists requests from the task and later notes and checks
-each against the change for full, partial, missing or different work. It then flags omissions
-and false claims in the worker's report and judges by what it sees when it runs the change.
+Before running anything, the verifier lists requests from the task and, for a follow-up,
+this round's note. It checks each against the change for full, partial, missing or different work.
+It then flags omissions and false claims in the worker's report and judges by what it sees when it runs the change.
 
 Just before the verdict, the verifier writes `Not looked at:` followed by a line or short list in
 plain words. It names what someone might assume the verifier saw or tried, such as a phone width,
@@ -735,8 +735,9 @@ into the wrong branch, loses work, shows a key, or reports a check passed that
 did not pass; or when the only tests for a named defect still pass with the
 code undone. Reporting an omission does not excuse it unless the task or a later note allows
 it, and a note withdrawing one demand leaves the others in force. If the task misstates the
-code or makes incompatible demands, the verifier explains the fault at the top of its report,
-judges the rest and ends with `VERDICT: unsure` if nothing else counts against the change.
+code, makes incompatible demands or would lose data or break what works, the verifier explains
+the fault at the top of its report. It excuses only what the worker left out because of that
+fault, judges the rest and ends with `VERDICT: unsure` if nothing else counts against the change.
 
 "Holds, with notes" means everything holds in ordinary use and the gaps found
 show only in rare combinations of states: something coming between two steps
@@ -1166,6 +1167,10 @@ verdict on the whole change. Its task text is not sent again. `hansa show` of th
 reason (the first verification of a task has no such line). Its numbers, notes and leftovers are its
 own part only, and its verdict is read from its own answer, never from the earlier verification's
 rows its record copied.
+
+If the latest verification ran on Codex or Antigravity, a new verification on that same lane
+gets the last 6,000 characters of its report and judges each defect for itself. A verification
+on another lane gets a fresh look, and a blocked or missing report is never passed on.
 
 ## What work costs
 
