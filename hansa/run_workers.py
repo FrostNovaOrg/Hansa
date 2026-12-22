@@ -82,14 +82,26 @@ on branch task/{tid}, which was made for this task.
   The principal checks them on the page without reading code. Changes nobody sees need no pictures.
 - When the task says to leave something as it is, or not to do something yet, leave it, even where
   a change looks better, and name it in the report.
-- End with a short report: what you changed, how you checked it, and anything left undone.
+- End with a report. Before you write it, read the task's text once more and go through what it
+  asks, one thing at a time. Say first what you left out, did only in part or did another way
+  than asked, and why, a step you did not take out of caution too; if there is nothing of the
+  kind, say so. Then what you changed, and how you checked it. Be plain and brief, but leave
+  nothing of the first part out to keep it short.
   Its last line is `Changelog: ` and one sentence on the change for the project's users,
   or `Changelog: none` when they would not notice it. A follow-up writes that line for the
   whole change as it stands on its branch, not only for this round.
   The report's numbers come from this run, not from earlier text.
   Stop or wait for any background work you started before you write the report: your last message
   is taken as your report.
-- Nobody will wake you later or answer questions: wait for your own work before you report.
+- When the task itself is wrong: if you find, once you have looked, that building what it says
+  would be building the wrong thing (it says something about the code that is not so, two of its
+  demands cannot both hold, or it would lose data or break what works), do not build that part,
+  and do not put an idea of your own in its place. Do the parts that do not depend on it, and
+  give the matter one line of your report, near the top, that can be understood by itself:
+  `Question: `, what you found, and what you propose. Nobody answers while you run; the task
+  comes back with the answer. A small doubt is no question: take the reading that serves the
+  task's purpose, and say in the report which one you took.
+- Nobody will wake you later: wait for your own work before you report.
 """
 
 
@@ -135,7 +147,10 @@ LONG_RUNS = """- Run a long build or test suite in the foreground, in one Bash c
 VERIFY_TASK = """Find out, by running things, whether task {id} does what it asked. Its change is
 `git diff {base}..{head}`, already on this branch. Do not fix anything.
 
-1. Run first.
+1. Before you run anything, list what the task asked for, from its own text and its later rounds'
+   notes, not from the worker's report. Find each in the change: done, done in part, not done, or
+   done another way. Then read the report, and name what it leaves out or calls done that is not.
+2. Then run.
    - If the change adds or changes tests: undo the code part of the change (keep the tests) and
      run only the tests it adds or changes, selected by name (one test, a class, or a name pattern,
      as the project's test runner allows), not their whole file or suite. Also undo each part the task
@@ -148,8 +163,8 @@ VERIFY_TASK = """Find out, by running things, whether task {id} does what it ask
    - Try the edge cases you can think of: empty or missing values, data or settings left from
      before the change, errors, other languages.
    - Run the project's whole check at most once, at the end, and only if you need to.
-2. Read the code only to decide what to run and to explain what you saw.
-3. For text or documentation, compare what it says with the code it describes.
+3. Read the code only to decide what to run and to explain what you saw.
+4. For text or documentation, compare what it says with the code it describes.
 """
 
 UPDATE_NOTE = """

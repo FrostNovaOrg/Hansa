@@ -188,10 +188,17 @@ turn.
 A failed write in `hansa serve` does not keep it from stopping runs at their time limit: see
 [Free space](desk.md#free-space).
 
+The worker rereads each request and reports omissions, partial work, departures and steps
+skipped out of caution first, with reasons, or says there were none. It then says what it
+changed and how it checked it. If the task gets the code wrong, contradicts itself or would
+lose data or break working behaviour, the worker leaves that part alone, does the independent
+work and gives the finding and proposal on one `Question:` line near the top. For a small
+doubt it chooses the reading that serves the task and reports that choice.
+
 A worker's report ends with `Changelog: SENTENCE` for users, or `Changelog: none`.
 Follow-ups describe the whole change on their branch. Verifications need no changelog line.
 
-A worker ends with a short report: its last message before a notice from its
+The report is the worker's last message before a notice from its
 own background work (a watch it started timing out, say) opened another turn
 after it had stopped. Text it wrote answering such a notice follows the
 report, under a line saying it was written after, when a background notice
@@ -690,6 +697,10 @@ When these options lead to a verification, the review alert starts when the veri
 itself. After a verification is cancelled, no review alert fires; the task shows in `hansa status`.
 A verification queued by hand leaves the review alert unchanged for tasks queued without these options.
 
+Before running anything, the verifier lists requests from the task and later notes and checks
+each against the change for full, partial, missing or different work. It then flags omissions
+and false claims in the worker's report and judges by what it sees when it runs the change.
+
 Just before the verdict, the verifier writes `Not looked at:` followed by a line or short list in
 plain words. It names what someone might assume the verifier saw or tried, such as a phone width,
 a language, a browser, a state or opening the page from outside. If there is nothing to list, the
@@ -718,7 +729,10 @@ It says "does not hold" when ordinary use misses something the task asked for
 or breaks something that worked before; in any state, when the change merges
 into the wrong branch, loses work, shows a key, or reports a check passed that
 did not pass; or when the only tests for a named defect still pass with the
-code undone.
+code undone. Reporting an omission does not excuse it unless the task or a later note allows
+it, and a note withdrawing one demand leaves the others in force. If the task misstates the
+code or makes incompatible demands, the verifier explains the fault at the top of its report,
+judges the rest and ends with `VERDICT: unsure` if nothing else counts against the change.
 
 "Holds, with notes" means everything holds in ordinary use and the gaps found
 show only in rare combinations of states: something coming between two steps

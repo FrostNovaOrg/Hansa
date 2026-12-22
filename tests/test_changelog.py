@@ -304,6 +304,27 @@ class ChangelogTest(DeskCase):
         self.assertIn("release-flow", self.hansa("help", "changelog"))
         self.assertIn("hansa changelog L [TARGET]", self.hansa("help", "release-flow"))
 
+    def test_worker_reports_omissions_first(self):
+        from hansa import run
+        text = " ".join(run.PROTOCOL.split())
+        for words in ("read the task's text once more", "one thing at a time",
+                      "Say first what you left out, did only in part or did another way than asked, and why",
+                      "a step you did not take out of caution too", "if there is nothing of the kind, say so",
+                      "Then what you changed, and how you checked it", "leave nothing of the first part out"):
+            self.assertIn(words, text)
+
+    def test_worker_questions_a_fault_in_the_task(self):
+        from hansa import run
+        text = " ".join(run.PROTOCOL.split())
+        for words in ("When the task itself is wrong", "lose data or break what works",
+                      "do not build that part", "do not put an idea of your own in its place",
+                      "Do the parts that do not depend on it", "one line of your report, near the top",
+                      "`Question: `, what you found, and what you propose", "Nobody answers while you run",
+                      "A small doubt is no question", "say in the report which one you took",
+                      "Nobody will wake you later: wait for your own work"):
+            self.assertIn(words, text)
+        self.assertIn("Nobody will wake you later or answer questions", run.VERIFY_PROTOCOL)
+
     def test_changelog_instruction_is_for_task_workers_and_whole_followups_only(self):
         from hansa import run
         self.assertIn("Changelog: ", run.PROTOCOL)

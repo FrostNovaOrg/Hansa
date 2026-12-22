@@ -1293,6 +1293,35 @@ class VerifyTest(DeskCase):
             replies.append(self.desk.meta(tid)["state"])
         self.assertEqual(replies, ["cancelled", "cancelled"])
 
+    def test_verifier_lists_demands_before_running(self):
+        from hansa.run import VERIFY_TASK
+        self.assertEqual(re.findall(r"^(\d+)\. ", VERIFY_TASK, re.M), ["1", "2", "3", "4"])
+        first, rest = " ".join(VERIFY_TASK.split()).split("2. Then run.")
+        for words in ("1. Before you run anything, list what the task asked for",
+                      "its own text and its later rounds' notes, not from the worker's report",
+                      "Find each in the change: done, done in part, not done, or done another way",
+                      "Then read the report", "what it leaves out or calls done that is not"):
+            self.assertIn(words, first)
+        self.assertIn("3. Read the code", rest)
+        self.assertIn("4. For text or documentation", rest)
+
+    def test_disclosed_omissions_still_fail_verification(self):
+        from hansa.run import VERIFY_END
+        text = " ".join(VERIFY_END.split())
+        self.assertIn('Say "does not hold" when any of these is true: - In ordinary use, '
+                      'something the task asked for is missing or does not hold', text)
+        self.assertIn("that the worker's report says so changes nothing, unless the task or a later note allows it",
+                      text)
+
+    def test_verifier_judges_the_rest_of_a_faulty_task(self):
+        from hansa.run import VERIFY_END
+        text = " ".join(VERIFY_END.split())
+        for words in ("Judge by what you saw when you ran it", "not by the verdict you think is expected",
+                      "takes back one demand takes back that one only", "When the task's own text is wrong",
+                      "two of its demands cannot both hold", "say so at the top of your report",
+                      "judge the rest", "If nothing else is against the change, end with `VERDICT: unsure`"):
+            self.assertIn(words, text)
+
     def test_the_verification_tells_tests_for_a_defect_from_coverage_tests(self):
         from hansa.run import VERIFY_END, VERIFY_TASK
         text = " ".join((VERIFY_TASK + VERIFY_END).split())  # the verifier's instructions, before and after the task

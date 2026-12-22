@@ -28,8 +28,9 @@ anything the change does that the task did not ask for and each part no test wat
 exactly one of these lines, as your report's last line:
 """ + "".join(f"VERDICT: {v}\n" for v in VERDICTS) + """Write it in English exactly as shown, whatever the report's language: hansa reads only those words.
 Say "does not hold" when any of these is true:
-- In ordinary use, something the task asked for does not hold, or something that worked before
-  no longer does.
+- In ordinary use, something the task asked for is missing or does not hold (that the worker's
+  report says so changes nothing, unless the task or a later note allows it), or something that
+  worked before no longer does.
 - In any state, the change merges into the wrong branch, loses work, shows a key, or reports
   a check passed that did not pass.
 - The only tests for a defect the task names still pass with the code undone: such a test checks
@@ -42,6 +43,11 @@ each with what it would take to meet it.
 A coverage test the task asked for that passes either
 way does not count against the change; a test whose name promises one case and tests another
 does, coverage or not.
+Judge by what you saw when you ran it, not by the verdict you think is expected. A note that
+takes back one demand takes back that one only.
+When the task's own text is wrong (it says something about the code that is not so, or two of
+its demands cannot both hold), say so at the top of your report, with what you found, and judge
+the rest. If nothing else is against the change, end with `VERDICT: unsure`.
 """
 # A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
 VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(" + "|".join(map(re.escape, VERDICTS)) + r")\b", re.I)
