@@ -59,8 +59,13 @@ Upgrading needs a few things done:
 - `--file` (and `--file -`) takes at most 1 MiB.
 - Release and watch commands run without `GIT_*` variables: settings such as `core.sshCommand` belong in the
   repository's config.
-- A bench built before this version takes no hand-ins until it is built again once: `hansa bench off`,
-  `hansa bench rebuild`, `hansa bench selftest`, then `hansa bench on`.
+- A test bench built before this version, or for an earlier alpha of it, takes no hand-ins from workers until it
+  is built again: `hansa bench off`, `hansa bench rebuild`, `hansa bench selftest`, then `hansa bench on`. While
+  such a bench is on, `hansa status` ends with “bench: on, not in use: the recipe changed since the bench was built”
+  and these commands ([The Linux test bench](docs/bench.md#the-linux-test-bench)).
+- A desk folder that holds neither `lanes/` nor `.hansa/` (a backup that dropped empty folders, say) is no longer
+  found as a desk: make an empty `lanes/` in it
+  ([what makes a folder a desk](docs/desk.md#the-desk-files-keys-and-notes)).
 - If you [back up a desk](docs/desk.md#backing-up-and-moving-a-desk) by listing files, add `.hansa/gaps.json`
   to the list. It holds notes added with `hansa gaps add` and their marks.
 
@@ -77,6 +82,9 @@ Upgrading needs a few things done:
   failing or using a try. `hansa show` says whether it went on, and why not.
 - `hansa verify` of a task verified before goes on in the earlier verification's conversation;
   verifying on another lane (`--lane L`) gives a fresh look. `hansa show` says which.
+  After a verification on Codex or Antigravity, which cannot be continued, a new one on the same lane is given
+  the end of the earlier report and judges each defect in it for itself
+  ([A repeated verification](docs/tasks.md#a-repeated-verification)).
 - A task or verification hansa starts again after a dropped connection, a kill by the system, a usage limit
   or a lost login carries on in its earlier conversation, told what happened.
 
@@ -84,6 +92,8 @@ Upgrading needs a few things done:
 
 - A stray file in the desk's tasks folder, such as the .DS_Store macOS Finder leaves, no longer stops
   hansa's commands and server.
+- `hansa serve` no longer rereads every unchanged task record each round, so a desk with many finished tasks
+  keeps it less busy.
 - `hansa retry` says when it stops an open verification of the task it replaces, names its lane, and gives
   the `hansa verify` command to ask again for the follow-up.
 - Hand-edited lanes without limits stop at 200 turns, like new lanes.
@@ -112,6 +122,7 @@ Upgrading needs a few things done:
 - `hansa diff --new` on an updated follow-up leaves out the base's changes; a removed lane's task still shows.
 - `hansa notes archive` moves only a whole-matching heading and loses nothing when two run at once.
 - `hansa lane brief L none` empties standing instructions; a re-added lane no longer takes over old ones.
+  `hansa lane add NEW --like OLD` says when it copied OLD's standing instructions, with the command that shows them.
 - A new desk whose first task came from a session no longer reports an earlier coordinator.
 - `hansa coordinator` removes an unedited card copy left by `hansa notify on` and names an edited one.
 - `hansa retry --model` changes a follow-up's model for Claude subscription providers.
@@ -122,9 +133,17 @@ Upgrading needs a few things done:
   Workers change files and report; hansa commits their work and cleans up processes.
   Workers try changes as their user would and report what a page or command showed before and after.
   They leave alone what the task says to leave.
+  Their reports say first what they left out, did only in part or did another way than asked, and why.
   Leftover processes are also found by their working folder and stopped before the commit and check.
 - Workers are told to leave pictures of changes people see, at desktop and phone widths and with one per language.
-  Verifiers end their reports by saying what they did not look at.
+  Verifiers list what the task asked for before they run anything, name what the worker's report leaves out,
+  and end their reports by saying what they did not look at.
+- A worker that finds the task itself wrong (it misstates the code, contradicts itself, or would lose data or break
+  what works) leaves that part unbuilt and puts what it found and proposes on a `Question:` line of its report.
+  The post to the coordinator, `hansa status` and `hansa wait` then say that the task asks a question, and
+  `hansa show` gives the `hansa retry` command that sends the answer back. Such a task is not verified by itself;
+  the command keeps the verification options it was queued with
+  ([how a worker reports](docs/tasks.md#time-limits-and-work-left-running-in-the-background)).
 - Workers and verifiers have auto memory off, whatever repository settings say; their CLAUDE.md still loads.
 - Workers and verifiers can again start local subagents (not named, team or cloud ones) and keep their own
   checklist; when hansa cannot read a subagent type's definition exactly, subagents are off for that run.
@@ -142,8 +161,8 @@ Upgrading needs a few things done:
 - Follow-ups of merged work count as new work in goals; the merged task keeps its releases and evidence.
 - Request verification by another worker, optionally on another lane or model. `add --verify`
   and `retry --verify` queue it after a passing check, or with no check, for completed work
-  with changes. “Holds, with notes” permits merging; saved notes can be tracked as known gaps.
-  `hansa gaps` gives each unmarked note its marking command.
+  with changes, unless its worker asks a question. “Holds, with notes” permits merging; saved notes can be
+  tracked as known gaps. `hansa gaps` gives each unmarked note its marking command.
   Notes under a plain `Notes:` line are split into separate [known gaps](docs/tasks.md#merging-the-merge-check-and-conflicts).
 - `hansa gaps mark ID queued T` links a verification note to the task fixing it. The Known gaps tab links to T.
   Hansa follows retries and marks the note fixed when the fix merges. Closing or cancelling the fix without
@@ -259,6 +278,7 @@ Upgrading needs a few things done:
   The command reports a failed download in one plain sentence.
 - If installing the guest goes wrong, `hansa bench rebuild` and `hansa bench status` name the step,
   say whether it failed, ran out of time or was killed, and show its last 20 lines.
+- Copying a worktree to the bench takes a second or two instead of most of a minute on a repository of 300 files.
 - The bench reads a bounded number of requests from each worker (64 in an epoch, the limit reported once),
   scans up to 4,096 entries per poll, and lets runs that ended go on while a poll runs. A reset has its own
   120-second allowance, so a short request can time out and leave the bench to the next worker.
@@ -312,6 +332,8 @@ Upgrading needs a few things done:
 - The last definite verification verdict stands until another definite verdict replaces it.
   An `unsure`, cancelled or failed verification, or one without a verdict, does not clear it;
   `hansa show`, the page and goals show the standing verdict.
+  When an earlier verification of the same task and commit came to the opposite verdict, they, `hansa status` and
+  the post to the coordinator name it beside the later one.
 - A verification's verdict is read only from the final line of the verifier's answer: a verdict quoted, listed
   or fenced earlier cannot stand in for it, text written after it leaves no verdict, and two different verdict
   lines in one answer read “unsure”.
@@ -708,6 +730,8 @@ Upgrading needs a few things done:
   when available. Runs with `-p`, help or version leave the interactive session's saved start alone.
 - A failed `hansa serve` bind gives one line with host, port and the system's reason and keeps the last successful
   start for `hansa up`. Simultaneous `hansa up` calls wait for the first start, then report the server running.
+- hansa no longer takes Claude Code's own folder, `~/.claude`, for a desk. `hansa up` therefore no longer refuses to
+  start a desk whose recorded `PATH` names a folder in it.
 - From a Claude Code session or a run, hansa never takes a folder inside a desk as a desk of its own.
   `hansa up` starts only a hansa this account runs, and only the claude its shell finds, the one at
   `~/.local/bin/claude` or hansa's own Codex adapter; for any other claude it says to set `PATH` or `HANSA_CLAUDE`
@@ -724,7 +748,10 @@ Upgrading needs a few things done:
   leaves the words the start added out of the record
   ([When the coordinator's settings apply](docs/desk.md#when-the-coordinators-settings-apply)).
 - For a coordinator session in the Claude desktop app, `hansa up` replaces the tmux restart attempt with a message
-  naming the app and telling you to reopen the session there.
+  naming the app and telling you to reopen the session there. It still starts the desk's server, whatever `PATH`
+  or program the app's session recorded.
+- Enter in the menu and the attach command `hansa coordinator` prints ignore a recorded tmux entry in a form hansa
+  does not write.
 - When the coordinator fails to start, `hansa up` reports its last output and the command to run by hand;
   a failed resume also gives the command for a new conversation. Only starts ending within their first minute
   leave the pane's last screen on disk.
