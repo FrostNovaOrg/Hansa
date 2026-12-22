@@ -3682,7 +3682,7 @@ def inner_desk_problem(root) -> str:
     """Why hansa does not take the folder `root` as a desk (to use or to make) here: in a Claude Code session or a
     run hansa started (session_or_run), a folder inside another desk (outer_desk: its notes/, worktrees/, a lane's
     worktree, anywhere below its top) is part of that desk, never a desk of its own, so that what a session or a
-    worker may write there (a settings.json and tasks/ of its own) is never read as the principal's settings or
+    worker may write there (a settings.json, tasks/ and lanes/ of its own) is never read as the principal's settings or
     records. '' when it may: elsewhere, or from the principal's own terminal (a desk the principal keeps inside
     another stays theirs to use, as hansa init only warns of it)."""
     if not session_or_run():
@@ -4087,9 +4087,9 @@ class Desk:
                     return desk
             except OSError as e:
                 raise SystemExit(f"hansa: cannot read {desk.given}, named by {how} ({e.strerror or e})") from None
-            raise SystemExit(f"hansa: {desk.given}, named by {how}, is not a desk (it holds no settings.json and "
-                             "tasks/); nothing was done. Name the desk's own folder, or make a new desk with "
-                             "hansa init DIR")
+            raise SystemExit(f"hansa: {desk.given}, named by {how}, is not a desk (a desk needs settings.json, "
+                             "tasks/ and either lanes/ or .hansa/), so nothing was done. Name the desk's own folder, "
+                             "or make a new desk with hansa init DIR")
         here = Path.cwd().resolve()
         for d in (here, *here.parents):
             try:
@@ -4122,9 +4122,10 @@ class Desk:
                 f"name it with --desk {shlex.quote(str(self.root))}")
 
     def is_desk(self) -> bool:
-        """Whether this folder is a desk: hansa init made its settings.json and tasks/. Raises OSError when a
-        folder on the way cannot be looked into."""
-        return self.settings_path.is_file() and self.tasks_dir.is_dir()
+        """Claude Code also keeps settings.json and tasks/ in its own folder. Require one of the other
+        folders hansa init makes too. A restored desk keeps lanes/ even before hansa rebuilds .hansa/."""
+        return (self.settings_path.is_file() and self.tasks_dir.is_dir()
+                and (self.lanes_dir.is_dir() or self.state_dir.is_dir()))
 
     # -- settings ---------------------------------------------------------
     def _saved_settings(self) -> dict:

@@ -6,16 +6,20 @@ This reference covers the desk's [web page](#status-work-and-cost-on-the-web-pag
 [notifications to the coordinator](#hearing-from-hansa).
 
 Without `--desk` or `HANSA_DESK`, hansa searches the current folder and then its
-parents for `settings.json` and a `tasks/` directory. If either cannot be
-looked at (for example, a run's sandbox closes an enclosing desk), it skips
-that folder and keeps searching. With no desk found, commands that need one
-give the usual "no desk here" refusal.
+parents for a desk. It looks for a `settings.json` file, a `tasks/` directory
+and at least one of the directories `lanes/` and `.hansa/`. Claude Code also
+keeps `settings.json` and `tasks/` in `~/.claude`. The extra check keeps hansa
+from taking that folder for a desk. A [restored desk](#backing-up-and-moving-a-desk)
+still has `lanes/` even before hansa rebuilds `.hansa/`.
+If hansa cannot check a folder (for example, a run's sandbox closes an
+enclosing desk), it skips that folder and keeps searching. With no desk found,
+commands that need one give the usual "no desk here" refusal.
 
-A folder named with `--desk` or `HANSA_DESK` must be a desk in the same sense:
-it must hold `settings.json` and `tasks/`. When it does not, or does not exist,
-a command that needs a desk refuses with a non-zero exit before it reads or
-writes anything there. The refusal names the folder and which of the two named
-it, and points to `hansa init DIR` for a new desk. So a mistyped `--desk`
+A folder named with `--desk` or `HANSA_DESK` must meet the same requirements.
+If the folder is missing or fails the check, a command that needs a desk exits
+with a non-zero status before it reads or writes anything there. The refusal
+names the folder, says whether it came from `--desk` or `HANSA_DESK`, and
+points to `hansa init DIR` for a new desk. So a mistyped `--desk`
 cannot queue work that no server will run. `hansa up` refuses the same way.
 Commands that need no desk ignore the name: `hansa init`, `hansa desks`,
 `hansa help`, `--version` and the menu. If the desk's `settings.json` is there
@@ -2113,8 +2117,9 @@ desk for hansa to find:
 ### A folder inside a desk
 
 A Claude Code session may write in its desk's `notes/` without asking, and a
-worker in its lane's worktree, so either could write a `settings.json` and a
-`tasks/` there: a folder that looks like a desk, with ticks and records of its own.
+worker may write in its lane's worktree. Either could make a folder there with
+`settings.json`, `tasks/` and `lanes/` that looks like a desk with ticks and
+records of its own.
 So, inside a Claude Code session (its Bash tool, a helper's, the `!` prefix) or
 a run hansa started (a worker, a setup, a check), a folder that lies inside
 another desk (its `notes/`, `worktrees/`, a lane's worktree, anywhere below its

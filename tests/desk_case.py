@@ -2667,10 +2667,11 @@ class DeskCase(unittest.TestCase):
         return json.loads((self.desk.mod_dir / "start.json").read_text())
 
     def look_alike(self, folder: Path) -> Path:
-        """A folder that looks like a desk (a settings.json and tasks/, as a session may write under notes/), with a
+        """A folder that looks like a desk (settings.json, tasks/ and lanes/, as a session may write under notes/), with a
         tick of its own that a release goes out without asking."""
         folder.mkdir(parents=True)
         (folder / "tasks").mkdir()
+        (folder / "lanes").mkdir()
         s = self.desk.settings()
         s["lanes"]["a"]["targets"] = {"t": {"command": "true", "ask": False}}
         (folder / "settings.json").write_text(json.dumps(s))
