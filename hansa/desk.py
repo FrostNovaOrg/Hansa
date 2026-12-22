@@ -4774,13 +4774,17 @@ class Desk:
         """Set these fields only while the task is in one of these states; None when it has moved on."""
         return self.change(tid, lambda m: fields if m["state"] in states else None)
 
-    def tasks(self, *, strict: bool = False) -> list:
+    def tasks(self, *, strict: bool = False, read_record=None) -> list:
+        """List task folders in order. Only the dispatcher supplies a reader for each folder name."""
         if not self.tasks_dir.is_dir():
             return []
         out = []
         for name in sorted(self._task_folders()):
-            path = self.tasks_dir / name / "meta.json"
-            m = read_desk_record(path, dict) if strict else read_json(path)
+            if read_record is not None and not strict:
+                m = read_record(name)
+            else:
+                path = self.tasks_dir / name / "meta.json"
+                m = read_desk_record(path, dict) if strict else read_json(path)
             if isinstance(m, dict):
                 out.append(m)
         return out

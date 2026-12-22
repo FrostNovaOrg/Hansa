@@ -238,6 +238,19 @@ class WorkerBench:
             self.pool.shutdown(wait=True)
 
 
+def _task_stamp(st) -> tuple:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _copy_record(value):
+    """Only JSON objects and arrays need fresh copies, even deep inside a record."""
+    out = value.copy()
+    for key, item in (value.items() if isinstance(value, dict) else enumerate(value)):
+        if isinstance(item, (dict, list)):
+            out[key] = _copy_record(item)
+    return out
+
+
 class Dispatcher:
     """Starts queued tasks while lanes are free, and finishes the ones that ended: it decides when; starting a
     worker is hansa/run_workers.py's (start), and finishing one hansa/run_results.py's (finish)."""
@@ -266,13 +279,40 @@ class Dispatcher:
         self.memory_error = None  # a failed available-memory reading, recorded once per change
         self.bench_error = None  # the latest failed bench poll, reported once per change
         self.read = None  # (desk.writes, the tasks) as this round last read them; None at the start of a round
+        self.task_records = {}  # folder name -> (path, stamp, private record) from the last scan
+
+    def _round_task(self, previous: dict, name: str) -> dict | None:
+        """Read like read_json, keeping a private copy only for files past the same-tick write window."""
+        saved = previous.get(name)
+        try:
+            if saved is not None:
+                path, stamp, record = saved
+                if _task_stamp(path.stat()) == stamp:
+                    self.task_records[name] = saved
+                    return _copy_record(record)
+            path = self.desk.tasks_dir / name / "meta.json"
+            with path.open(encoding="utf-8") as f:
+                # A writer may replace the path while it is open. Stamp the file we actually read.
+                cutoff = time.time_ns() - 2_000_000_000
+                st = os.fstat(f.fileno())
+                record = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        if max(st.st_mtime_ns, st.st_ctime_ns) <= cutoff:
+            self.task_records[name] = path, _task_stamp(st), _copy_record(record)
+        return record
 
     def tasks(self) -> list:
-        """The desk's tasks, read once a round and again only after this process changed one (Desk.writes): a
-        change writes what it read again under the lock (Desk.change), so a list read earlier in the round cannot
-        make it wrong."""
-        if self.read is None or self.read[0] != self.desk.writes:
+        """Scan once a round and again after local writes. Locked decisions always read the disk."""
+        if self.desk._held:
             self.read = (self.desk.writes, self.desk.tasks())
+        elif self.read is None or self.read[0] != self.desk.writes:
+            # Rebuild on every scan so removed folders and failed reads leave no record behind.
+            previous, self.task_records = self.task_records, {}
+            read = functools.partial(self._round_task, previous)
+            self.read = (self.desk.writes, self.desk.tasks(read_record=read))
         return self.read[1]
 
     def recover_ends(self) -> None:
@@ -629,7 +669,7 @@ class Dispatcher:
         # and none, nor a merge, where a release runs: it sends out the commit the principal saw (one that runs
         # from a fixed checkout of that commit holds nothing)
         releasing = {r.get("repo") for r in releases(desk) if holds_repo(r)}
-        for m in sorted(tasks, key=merge_order):
+        for m in sorted((m for m in tasks if m["state"] == "merging"), key=merge_order):
             with serve_step():
                 m = desk.meta(m["id"])  # an earlier start may have taken this task into its batch
                 if m["state"] != "merging" or (m.get("merge_check") or {}).get("phase") != "queued":
