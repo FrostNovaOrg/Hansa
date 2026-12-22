@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from .desk import _above, _seen
+from .desk import _above, _chain, _forms, _one_look, _seen
 from .pictures import _FLAGS
 
 MAX_FILES = 20
@@ -66,6 +66,32 @@ def read_source(fd: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _read_denied(paths, real, inode):
+    return any(_seen(d) == inode or _above(d, real) for d in paths)
+
+
+class ScanDenials:
+    """The fixed side of the worker read check for one bench scan."""
+
+    @_one_look
+    def __init__(self, worktree, paths):
+        self.inodes, self.forms, self.changing = set(), set(), []
+        for path in paths:
+            # A principal may hide a path inside the worktree, including through a link.
+            if _above(str(worktree), path):
+                self.changing.append(path)
+            else:
+                self.inodes.add(_seen(path))
+                self.forms.update(_seen(form) for form in _forms(path))
+
+    @_one_look
+    def denies(self, real, inode):
+        # As in _above, compare every spelling with the file's entire chain.
+        # This look, including any worktree denials, ends with this file.
+        return (inode in self.inodes or not self.forms.isdisjoint(_chain(real))
+                or _read_denied(self.changing, real, inode))
+
+
 def read_problem(desk, path, st, denied=None) -> str:
     """Whether an open source may supply content to workers, by its resolved path and inode."""
     from .run import worker_read_denials
@@ -79,7 +105,11 @@ def read_problem(desk, path, st, denied=None) -> str:
     if denied is None:
         denied = worker_read_denials(desk)
     inode = (st.st_dev, st.st_ino, ())
-    if any(_seen(d) == inode or _above(d, real) for d in denied):
+    if isinstance(denied, ScanDenials):
+        blocked = denied.denies(real, inode)
+    else:
+        blocked = _read_denied(denied, real, inode)
+    if blocked:
         return "is a file workers may not read"
     return ""
 

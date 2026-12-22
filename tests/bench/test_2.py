@@ -1,4 +1,5 @@
 """Admission snapshots use local Git and files; no network or VM."""
+from collections import Counter
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hansa import run
+from hansa import attach, run
 from hansa.bench.channel import Channel, claim, submit
 from hansa.desk import Desk
 
@@ -37,7 +38,7 @@ class BenchSnapshotTest(unittest.TestCase):
         self.queue = Channel(self.root, "recorded-run", self.wt)
         self.addCleanup(self.queue.close)
         denied = patch.object(run, "worker_read_denials", return_value=[str(self.wt / "blocked")])
-        denied.start()
+        self.denied = denied.start()
         self.addCleanup(denied.stop)
 
     def git(self, *args):
@@ -73,6 +74,98 @@ class BenchSnapshotTest(unittest.TestCase):
         (self.wt / ".bash_aliases").write_text("alias project=true\n")
         self.assertEqual(self.contents(), {"tracked": b"committed", ".zshenv": b"export PROJECT=value\n",
                                           ".bash_aliases": b"alias project=true\n"})
+
+    def test_denied_lookups_per_scan_and_ancestors_per_file(self):
+        folder = self.wt / "nested"
+        folder.mkdir()
+        (folder / "first").touch()
+        denied = [str(self.root / f"denied-{i}") for i in range(5)]
+        Path(denied[0]).mkdir()  # the others do not exist yet
+
+        def counts(paths):
+            calls = Counter()
+
+            def counted(fn):
+                def look(path, *args, **kwargs):
+                    calls[str(path)] += 1
+                    return fn(path, *args, **kwargs)
+                return look
+
+            self.denied.return_value = paths
+            with patch.object(os, "stat", counted(os.stat)), patch.object(os, "lstat", counted(os.lstat)):
+                self.contents()
+            return calls
+
+        one = counts(denied[:1])
+        few = counts(denied)
+        for i in range(7):
+            (folder / str(i)).touch()
+        many = counts(denied)
+        for path in denied:
+            self.assertGreater(few[path], 0)
+            self.assertEqual(many[path], few[path], path)
+        # A shared worktree parent is checked afresh for every sibling in both scans.
+        self.assertGreater(one[str(folder)], 0)
+        self.assertEqual(few[str(folder)], one[str(folder)])
+        self.assertEqual(many[str(folder)], 8 * one[str(folder)])
+
+    def test_denied_folder_and_aliases(self):
+        folder = self.wt / "private"
+        folder.mkdir()
+        (folder / "data").write_text("private")
+        link = self.root / "alias"
+        link.symlink_to(folder)
+        paths = [folder, link]
+        upper = self.wt / "PRIVATE"
+        if upper.exists() and upper.samefile(folder):
+            paths.append(upper)
+        for path in paths:
+            with self.subTest(path=path):
+                self.denied.return_value = [str(path)]
+                self.assertEqual(self.contents(), {"tracked": b"committed"})
+        # A fixed denial above the tree must also match through a link.
+        link.unlink()
+        link.symlink_to(self.root)
+        self.denied.return_value = [str(link)]
+        self.assertEqual(self.contents(), {})
+
+    def test_scan_checks_open_inode_after_hard_link_replaced(self):
+        # safe_open already rejects multiple links. Exercise the read check itself.
+        private, source = self.root / "private", self.wt / "source"
+        private.touch()
+        os.link(private, source)
+        checks = attach.ScanDenials(self.wt, [str(private)])
+        with source.open() as f:
+            source.unlink()
+            source.touch()
+            problem = attach.read_problem(self.desk, source, os.fstat(f.fileno()), checks)
+            self.assertIn("workers may not read", problem)
+        self.assertEqual(attach.read_problem(self.desk, source, source.stat(), checks), "")
+
+    def test_worktree_denial_refreshed_within_scan(self):
+        folder, link = self.wt / "private", self.root / "alias"
+        folder.mkdir()
+        link.symlink_to(folder)
+        checks = attach.ScanDenials(self.wt, [str(link)])
+        source = self.wt / "tracked"
+        self.assertEqual(attach.read_problem(self.desk, source, source.stat(), checks), "")
+        folder.rmdir()
+        folder.symlink_to(self.wt)
+        self.assertIn("workers may not read", attach.read_problem(self.desk, source, source.stat(), checks))
+
+    def test_denied_link_rechecked_in_second_scan(self):
+        link = self.root / "alias"
+        link.symlink_to(self.repo)
+        add = tarfile.TarFile.addfile
+
+        def redirect(archive, info, fileobj=None):
+            add(archive, info, fileobj)
+            link.unlink()
+            link.symlink_to(self.wt / "tracked")
+
+        self.denied.return_value = [str(link)]
+        with patch.object(tarfile.TarFile, "addfile", redirect), self.assertRaisesRegex(ValueError, "changed"):
+            self.contents()
 
     def test_secret_link_and_mutation_refused(self):
         secret = self.root / "secret"
