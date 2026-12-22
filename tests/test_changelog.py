@@ -329,7 +329,7 @@ class ChangelogTest(DeskCase):
         from hansa import run
         self.assertIn("Changelog: ", run.PROTOCOL)
         self.assertIn("Changelog: none", run.PROTOCOL)
-        self.assertIn("last line", run.PROTOCOL)
+        self.assertIn("The report's last line is", run.PROTOCOL)
         self.assertIn("whole change", run.PROTOCOL)
         self.assertIn("follow-up", run.PROTOCOL.lower())
         self.assertIn("The report's numbers", run.PROTOCOL)

@@ -1298,7 +1298,7 @@ class VerifyTest(DeskCase):
         self.assertEqual(re.findall(r"^(\d+)\. ", VERIFY_TASK, re.M), ["1", "2", "3", "4"])
         first, rest = " ".join(VERIFY_TASK.split()).split("2. Then run.")
         for words in ("1. Before you run anything, list what the task asked for",
-                      "its own text and its later rounds' notes, not from the worker's report",
+                      "its own text and, for a follow-up, this round's note, not from the worker's report",
                       "Find each in the change: done, done in part, not done, or done another way",
                       "Then read the report", "what it leaves out or calls done that is not"):
             self.assertIn(words, first)
@@ -1317,10 +1317,19 @@ class VerifyTest(DeskCase):
         from hansa.run import VERIFY_END
         text = " ".join(VERIFY_END.split())
         for words in ("Judge by what you saw when you ran it", "not by the verdict you think is expected",
-                      "takes back one demand takes back that one only", "When the task's own text is wrong",
+                      "takes back one demand of the task takes back that one only", "When the task's own text is wrong",
                       "two of its demands cannot both hold", "say so at the top of your report",
                       "judge the rest", "If nothing else is against the change, end with `VERDICT: unsure`"):
             self.assertIn(words, text)
+
+    def test_verifier_allows_omissions_for_real_faults_including_data_loss(self):
+        from hansa.run import PROTOCOL, VERIFY_END
+        faults = ("it says something about the code that is not so, two of its demands cannot both hold, "
+                  "or it would lose data or break what works")
+        for prompt in (PROTOCOL, VERIFY_END):
+            self.assertIn(faults, " ".join(prompt.split()))
+        self.assertIn("If the fault is real, the part the worker left out because of it does not count against "
+                      "the change", " ".join(VERIFY_END.split()))
 
     def test_the_verification_tells_tests_for_a_defect_from_coverage_tests(self):
         from hansa.run import VERIFY_END, VERIFY_TASK
@@ -2159,6 +2168,58 @@ class VerifyTest(DeskCase):
         new, _ = self.follow_up(tid, "Make the badge bold")
         talk = run.continuation(self.desk, {**self.desk.meta(new), "parent": vid}, "a", "mimo", p, "mimo-x")
         self.assertIn("verification", talk["new"])
+
+    def repeated_verification_text(self, report, *, adapter=True, state="done", other_lane=False):
+        commit = self.git_out("rev-parse", "HEAD")
+        tid = self.desk.new_task("Export CSV", lane="a", branch="main", commits=1, base=commit, head=commit)
+        older = self.ended(tid, "done", "Added CSV", "holds", "Old finding")
+        self.desk.update(older, adapter_run=True)
+        vid = self.ended(tid, "done", "Added CSV", "does not hold", report)
+        if adapter is None:
+            self.desk.update(vid, provider="codex", verdict="")
+        else:
+            self.desk.update(vid, adapter_run=adapter, state=state)
+        if other_lane:
+            self.add_verify_lane()
+        self.hansa("verify", tid)
+        new = self.desk.meta(tid)["verify"]
+        text = (self.desk.tasks_dir / new / "task.md").read_text()
+        self.assertNotIn("Old finding", text)
+        return vid, text
+
+    def test_repeated_verification_quotes_latest_adapter_report_on_same_lane(self):
+        from hansa.run import VERIFY_END
+        tail = "字" * 5990 + "CSV broken"
+        vid, text = self.repeated_verification_text("cut here" + tail)
+        self.assertNotIn("cut here", text)
+        self.assertIn(self.quoted(text, "Added CSV", "the worker who did it")
+                      + f"\n\n## Earlier verification {vid} (verdict: does not hold)\n", text)
+        self.assertIn("earlier check of this same commit", text)
+        self.assertIn("judge for yourself", text)
+        self.assertIn("say of each defect it named whether you find it too", text)
+        self.assertTrue(text.endswith(self.quoted(text, tail, f"the worker who verified it ({vid})")
+                                      + "\n\n" + VERIFY_END), text)
+
+    def test_repeated_verification_recognizes_older_codex_record_without_verdict(self):
+        self.assertEqual(self.desk.save_settings(self.codex_settings()), [])
+        vid, text = self.repeated_verification_text("CSV broken", adapter=None)
+        self.assertIn(f"## Earlier verification {vid} (verdict: none)", text)
+        self.assertIn("CSV broken", text)
+
+    def test_repeated_verification_leaves_claude_report_to_the_conversation(self):
+        _, text = self.repeated_verification_text("CSV broken", adapter=False)
+        self.assertNotIn("CSV broken", text)
+
+    def test_repeated_verification_on_another_lane_omits_adapter_report(self):
+        _, text = self.repeated_verification_text("CSV broken", other_lane=True)
+        self.assertNotIn("CSV broken", text)
+
+    def test_repeated_verification_skips_blocked_or_missing_adapter_report(self):
+        for state, report in (("blocked", "Hidden finding"), ("done", "")):
+            with self.subTest(state=state):
+                vid, text = self.repeated_verification_text(report, state=state)
+                self.assertNotIn("Hidden finding", text)
+                self.assertNotIn(vid, text)
 
     def test_a_repeated_verification_goes_on_in_the_earlier_ones_conversation(self):
         from hansa import run
