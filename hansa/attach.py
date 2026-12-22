@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from .desk import _above, _seen
+from .desk import _above, _chain, _forms, _once, _one_look, _seen
 from .pictures import _FLAGS
 
 MAX_FILES = 20
@@ -66,6 +66,64 @@ def read_source(fd: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _read_denied(paths, real, inode):
+    return any(_seen(d) == inode or _above(d, real) for d in paths)
+
+
+@_once
+def _is_link(path: str) -> bool:
+    """A missing name is common on the deny list. Other errors cannot rule out a link."""
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _through_link(path: str) -> bool:
+    """Whether a denial may pass through a symbolic link whose parent is not /."""
+    # Check each component before a later '..' or the final realpath can hide a link.
+    parts = os.fspath(path).split("/")[::-1]
+    folder, hops = "/", 0
+    while parts:
+        step = os.path.normpath(os.path.join(folder, parts.pop()))
+        try:
+            if not _is_link(step):
+                folder = step
+                continue
+            # Workers cannot change /tmp or other links directly in /. Walk their
+            # targets too, falling back to per-file checks on a loop or read error.
+            if folder != "/" or hops == 40:
+                return True
+            hops += 1
+            parts.extend(reversed(os.readlink(step).split("/")))
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+class ScanDenials:
+    """The fixed side of the worker read check for one bench scan."""
+
+    @_one_look
+    def __init__(self, worktree, paths):
+        self.inodes, self.forms, self.changing = set(), set(), []
+        for path in paths:
+            # Even a denial that starts and ends outside the worktree can pass
+            # through a link the worker can redirect between two files.
+            if _through_link(path) or _above(str(worktree), path):
+                self.changing.append(path)
+            else:
+                self.inodes.add(_seen(path))
+                self.forms.update(_seen(form) for form in _forms(path))
+
+    @_one_look
+    def denies(self, real, inode):
+        # As in _above, compare every spelling with the file's entire chain.
+        # This look, including any changing denials, ends with this file.
+        return (inode in self.inodes or not self.forms.isdisjoint(_chain(real))
+                or _read_denied(self.changing, real, inode))
+
+
 def read_problem(desk, path, st, denied=None) -> str:
     """Whether an open source may supply content to workers, by its resolved path and inode."""
     from .run import worker_read_denials
@@ -79,7 +137,11 @@ def read_problem(desk, path, st, denied=None) -> str:
     if denied is None:
         denied = worker_read_denials(desk)
     inode = (st.st_dev, st.st_ino, ())
-    if any(_seen(d) == inode or _above(d, real) for d in denied):
+    if isinstance(denied, ScanDenials):
+        blocked = denied.denies(real, inode)
+    else:
+        blocked = _read_denied(denied, real, inode)
+    if blocked:
         return "is a file workers may not read"
     return ""
 

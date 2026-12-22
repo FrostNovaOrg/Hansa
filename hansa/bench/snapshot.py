@@ -74,11 +74,14 @@ def _names(desk, channel):
 
 def _scan(desk, channel, denied, directories):
     files, total = {}, 0
-    for name in _names(desk, channel):
+    names = _names(desk, channel)
+    worktree = channel.directories[1][0]
+    checks = attach.ScanDenials(worktree, denied)
+    for name in names:
         try:
             with _open(channel, name, directories) as source:
                 st = os.fstat(source.fileno())
-                if attach.read_problem(desk, channel.directories[1][0] / name, st, denied):
+                if attach.read_problem(desk, worktree / name, st, checks):
                     continue
                 total += st.st_size
                 if total > MAX_BYTES:
