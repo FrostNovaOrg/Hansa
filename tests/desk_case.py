@@ -5687,6 +5687,22 @@ else if (ask === "todos") (async () => {
   check(rows().length === 1 && button("newerPage").disabled && button("olderPage").disabled, "empty page broken");
   console.log(JSON.stringify({ok:true}));
 })().catch(e => { console.error(String(e && e.stack || e)); process.exit(1); });
+else if (ask === "opposite-verdict") (async () => {
+  const run = code => vm.runInContext(code, ctx);
+  await run('show("status")');
+  const review = ids["#tab-status"].textContent;
+  await run('openTask("t0001", null)');
+  const box = ids["#task-panel-body"];
+  const verification = descendants(box, "li").find(el => el.attrs["data-task-step"] === "verification");
+  const step = verification.textContent;
+  const muted = descendants(verification, "span").filter(el => el.className === "muted").map(el => el.textContent);
+  const report = descendants(box, "pre").map(el => el.textContent).join("\n");
+  await run('show("tasks")');
+  const tasks = ids["#tab-tasks"].textContent;
+  await run('show("goals")');
+  await descendants(ids["#tab-goals"], "button").find(el => el.attrs["data-goal-focus"] === "g1").click();
+  console.log(JSON.stringify({review, step, muted, report, tasks, goal:ids["#tab-goals"].textContent}));
+})().catch(e => { console.error(e.stack); process.exit(1); });
 else if (ask === "all-tasks") (async () => {
   const run = code => vm.runInContext(code, ctx);
   const check = (ok, why) => { if (!ok) throw new Error(why); };
