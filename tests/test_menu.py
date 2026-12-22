@@ -294,6 +294,14 @@ class MenuTest(unittest.TestCase):
                 self.assertIn(shlex.join(expected), guide[0])
                 self.assertIn("Reach it with: " + shlex.join(expected), said)
 
+    def test_enter_keeps_a_final_semicolon_in_the_session(self):
+        socket = str(self.tmp / "socket")
+        location = {"server": ["-S", socket], "session": "main;"}
+        for inside, command in (("", "attach"), (socket + ",12,0", "switch-client")):
+            with self.subTest(inside=inside), patch.dict(os.environ, {"TMUX": inside}):
+                (argv, _, _), _, _ = self.reach(location)
+                self.assertEqual(argv, [str(self.tmux), "-S", socket, command, "-t", r"main\;"])
+
     def test_any_other_recorded_tmux_entry_is_as_none_in_both_places(self):
         none = self.reach(None)
         self.assertEqual(none[0][0], [])

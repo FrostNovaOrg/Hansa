@@ -3825,8 +3825,36 @@ class CoordinatorUpTest(unittest.TestCase):
                                        (server, "page"), (server, "coordinator"))
         self.check_tmux_starts(bad, bad, (desk, "serve"), (desk, "coordinator"))
 
+    def test_up_ignores_tmux_words_with_nul_or_surrogates(self):
+        from hansa import up
+        desk, server = up.desk_server(self.desk), ["-L", "work"]
+        for char in ("\0", "\ud800", "\udcff"):
+            for bad in ({"server": ["-L", "work" + char], "session": "main"},
+                        {"server": ["-S", "/some" + char + "socket"], "session": "main"},
+                        {"server": server, "session": "main" + char}):
+                with self.subTest(bad=bad):
+                    self.check_tmux_starts(bad, {}, (desk, "serve"), (desk, "coordinator"))
+                    self.check_tmux_starts({"server": server, "session": "page"}, bad,
+                                           (server, "page"), (server, "coordinator"))
+
+    def test_up_treats_a_list_as_no_start_record(self):
+        from hansa import up
+        write_json(self.desk.state_dir / "serve-start.json", ["bad"])
+        write_json(self.desk.state_dir / up.COORDINATOR_START, ["bad"])
+        said, (_, serve, _, coordinator, _) = self.up_in_tmux()
+        self.assertIn("No recorded server start", said)
+        for call, session in ((serve, "serve"), (coordinator, "coordinator")):
+            self.assertEqual(call.args[0][1:7], [*up.desk_server(self.desk), "new-session", "-d", "-s", session])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(up.listed_desk_up(self.desk.root, {"hansa": "/missing/hansa"}))
+        self.assertIn(shlex.join(up.serve_command(self.desk, {"hansa": "/missing/hansa"})), out.getvalue())
+
     def test_up_quotes_tmux_formats(self):
-        for name, quoted in (("x#(echo test)", "x##(echo test)"), ("c#", "c##")):
+        for name, quoted in (("a#[x]", "a#[x]"), ("a##[x]", "a##[x]"), ("notes#[old]", "notes#[old]"),
+                             ("#[#(touch F)]", "#[##(touch F)]"), ("##[#(touch F)]", "##[##(touch F)]"),
+                             ("#(touch F)", "##(touch F)"), ("##(touch F)", "####(touch F)"),
+                             ("#{E:#(touch F)}", "##{E:##(touch F)}"), ("c#", "c##"), ("a##b", "a####b"),
+                             ("x#(echo test)", "x##(echo test)")):
             folder = self.tmp / name
             folder.mkdir()
             rec = {"kind": "notify", "argv": ["claude"], "folder": str(folder),
@@ -3843,6 +3871,24 @@ class CoordinatorUpTest(unittest.TestCase):
                         self.assertEqual(argv[3:7], ["new-session", "-d", "-s", quoted])
                     self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + "/" + quoted)
                     self.assertEqual(create.kwargs["cwd"], str(folder))
+
+    def test_up_quotes_a_final_semicolon_in_session_and_folder(self):
+        folder = self.tmp / "notes;"
+        folder.mkdir()
+        location = {"server": ["-L", "work"], "session": "c#;"}
+        rec = {"kind": "notify", "argv": ["claude"], "folder": str(folder), "tmux": location}
+        for exists in (0, 1):
+            with self.subTest(exists=exists):
+                said, (check, create, _), ok = self.coordinator_up(rec, answers=(exists, "%5\n", "0\n"))
+                self.assertTrue(ok, said)
+                self.assertEqual(check.args[0][-1], r"=c#\;")
+                argv = create.args[0]
+                self.assertEqual(argv[5:7], ["-t", r"=c#\;"] if exists == 0 else ["-s", r"c##\;"])
+                self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + r"/notes\;")
+                self.assertIn(shlex.join(["attach", "-t", r"c#\;"]), said)
+        write_json(self.desk.state_dir / "serve-start.json", {"tmux": location})
+        said, _ = self.up_in_tmux()
+        self.assertIn(shlex.join(["attach-session", "-t", r"=c#\;"]), said)
 
     def test_up_preserves_saved_tmux_locations_instead_of_generating_a_name(self):
         from hansa import up
