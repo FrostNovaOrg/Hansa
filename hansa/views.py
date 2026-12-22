@@ -234,6 +234,11 @@ def failed_check_lines(log: str, tail: list | None, tid: str, option: str = "--c
     return out + ["  its last lines:"] + rest + saved + hints
 
 
+def task_result_label(m: dict) -> str:
+    """The result in a completion post or hansa wait, while the question still needs an answer."""
+    return "asks a question" if awaiting_review(m) and m.get("asks") else m["state"]
+
+
 def as_closed_now(m: dict) -> dict:
     """A verification that had ended when its task closed, recorded before hansa kept such a one as it ended
     (state cancelled, the closed line as its error, and its verdict), as the rule has it now: done, with the
@@ -338,6 +343,18 @@ def _release_verify(tid: str) -> str:
     return f"hansa verify {tid} (release files need a verification that holds before merging)"
 
 
+def _verification_flags(request: dict, *, include_note: bool = False) -> str:
+    """Keep automatic lane and effort selection automatic. An unanswered request still needs its note."""
+    flags = "--verify"
+    for field in ("lane", "effort"):
+        if request.get(field):
+            flags += f" --verify-{field} {shlex.quote(request[field])}"
+    if include_note and (note := request.get("note")):
+        separator = "=" if note.startswith("-") else " "
+        flags += f" --verify-note{separator}{shlex.quote(note)}"
+    return flags
+
+
 def _verification_next(task: dict, v: dict, *, release_held: bool, close_hold: str = "") -> str:
     """Verdict guidance shared by the task, its verification and the completion post."""
     tid, vid = task.get("id") or v.get("parent"), v["id"]
@@ -349,13 +366,8 @@ def _verification_next(task: dict, v: dict, *, release_held: bool, close_hold: s
         return f"{report} (its notes), then {merge}"
     if v.get("verdict") not in UNHELD_VERDICTS:
         return f"{report}, then {close_hold}" if close_hold else f"{report}, then merge or send back {tid}"
-    # Preserve queue-time choices, leaving automatic lane/effort selection automatic.
     # A verification requested by hand has its lane and effort on the verification itself.
-    request = task.get("verify_after") or v
-    flags = "--verify"
-    for field in ("lane", "effort"):
-        if request.get(field):
-            flags += f" --verify-{field} {shlex.quote(request[field])}"
+    flags = _verification_flags(task.get("verify_after") or v)
     step = f'{report}, then hansa retry {tid} "fix what {vid} found: ..." {flags}'
     unheld = v["verdict"] == "does not hold"
     if release_held:
@@ -1441,6 +1453,7 @@ def status(desk: Desk) -> dict:
                      "again": bool((m.get("merge_check") or {}).get("moves")),
                      "where": merge_check_text(desk, m, tasks)} for m in merging],
         "review": [{"id": m["id"], "title": m["title"], "lane": m.get("lane"), "stat": m.get("stat", ""),
+                    "asks": m.get("asks", False),
                     "commits": m.get("commits", 0), "denied": len(m.get("denials", [])), "leaked": m.get("leaked", []),
                     "markers": sorted(m.get("markers") or {}),
                     "check": None if not m.get("check") else m["check"]["ok"],
@@ -1668,7 +1681,8 @@ def status_text(st: dict) -> str:
         out += [f"  {m['id']} {m['lane']}: {m['title']}{merge_hold(m)}\n      {m['where']}" for m in st["merging"]]
     if st["review"]:
         out.append("waiting for review (hansa show <id>):")
-        out += [f"  {m['id']} {m['lane']}: {m['title']} [{m['stat'] or 'no changes'}"
+        out += [f"  {m['id']} {m['lane']}: {m['title']} ["
+                + ("asks a question; " if m.get("asks") else "") + (m["stat"] or "no changes")
                 + ("; check could not run (the machine's problem, not the task's)" if m.get("check_could_not_run")
                    else {True: "; check passed", False: "; check FAILED", None: ""}[m["check"]])
                 + (f"; merge: {waited_text({'note': m['merge_note']})}" if m.get("merge_waited") else
@@ -2211,7 +2225,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
     if options:
         out.append("task options: " + " · ".join(options))
     out += [f"attachment: {a['name']} ({a['size']} bytes)" for a in m.get("attachments", [])]
-    if m.get("verify_after"):
+    if m.get("verify_after") and not m.get("asks"):
         request = m["verify_after"]
         out.append("verification requested: after its check passes (or it has no check), if it has changes"
                    + (f"; lane {request['lane']}" if request.get("lane") else "")
@@ -2602,6 +2616,11 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, cl
     if newest and newest["state"] in UNFINISHED:
         return (f"wait for the verification: {notify.wait_step(desk, newest['task'], heard)} "
                 f"(hansa merge {tid} is held until it ends)")
+    if m.get("asks"):
+        retry = f'hansa retry {tid} "<answer>"'
+        if request := m.get("verify_after"):
+            retry += " " + _verification_flags(request, include_note=True)
+        return retry
     chk = m.get("check") or {}
     verdict = v["verdict"] if v else ""
     if m.get("commits") and (not chk or chk["ok"]) and verdict != "does not hold":

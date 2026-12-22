@@ -52,6 +52,19 @@ the rest. If nothing else is against the change, end with `VERDICT: unsure`.
 # A verdict line: only spaces and the emphasis or code marks *, _ and ` may come before and after "VERDICT:"
 VERDICT = re.compile(r"^[ \t*_`]*VERDICT:[ \t*_`]*(" + "|".join(map(re.escape, VERDICTS)) + r")\b", re.I)
 CODEX_WARNED = "Codex warned: "  # the Codex adapter's line after the answer, one for each warning (codex_warnings)
+QUESTION = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*Question:\*\*|\*\*Question\*\*:|Question:)(.*)", re.I)
+
+
+def report_asks(report: str) -> bool:
+    """Any Question line with a finding outside a fenced block, anywhere in the worker's report."""
+    from .gaps import outside_fences
+    lines = report.splitlines()
+    for line, shown in zip(lines, outside_fences(lines)):
+        if shown and (match := QUESTION.match(line)):
+            text = match[1].strip()
+            if text and not re.fullmatch(r"(?:none|nothing)\.?", text, re.I):
+                return True
+    return False
 
 
 def verdict_of(text: str, warnings: int = 0) -> str:

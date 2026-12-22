@@ -186,6 +186,9 @@ def _next_step(desk: Desk, tid: str) -> str:
         hold = desk.merge_hold(m.get("parent") if m.get("kind") == "verify" else tid)
         refusal = merge_hold_message(*hold)
         nxt = next_step(desk, m, heard=True, close_hold=refusal) or ""
+        if m.get("asks") and nxt.startswith("hansa retry "):
+            # The verification note is part of the command. Don't interpret or rewrite its words as guidance.
+            return f"hansa show {tid} · {nxt}"
         if refusal and refusal in nxt:
             return nxt
         if nxt and m.get("kind") == "verify" and m["state"] == "done":
@@ -203,7 +206,7 @@ def _quoted(desk: Desk, text: str, *, width: int = 200) -> str:
 def task_line(desk: Desk, m: dict) -> str:
     """A task that ended, as it is now, in one line with the next command."""
     tid, st = m["id"], m["state"]
-    from .views import after_ceiling, verdict_history, verdict_note
+    from .views import after_ceiling, task_result_label, verdict_history, verdict_note
     from .run import blocked_line, run_output_hidden
     if run_output_hidden(desk, m):
         return blocked_line(desk, m)
@@ -212,7 +215,7 @@ def task_line(desk: Desk, m: dict) -> str:
         head = (f"{tid}, the verification of {m.get('parent')}, ended: "
                 + (f"verdict: {m['verdict']}{note}{after_ceiling(m)}" if m.get("verdict") else f"{st}, without a verdict"))
     else:
-        head = f"{tid} {st}"
+        head = f"{tid} {task_result_label(m)}"
     head += f": {m.get('title', '')}"
     if m.get("verification_notes"):
         count = len(m["verification_notes"])

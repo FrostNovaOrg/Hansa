@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Read worker sessions, live progress and verifier verdicts. Publish task output with keys removed and keep both ends of large logs. [Run](run.md) re-exports these definitions.
+Read worker sessions, live progress, worker questions and verifier verdicts. Publish task output with keys removed and keep both ends of large logs. [Run](run.md) re-exports names for existing callers.
 
 ## Where to enter
 
@@ -12,8 +12,9 @@ Read worker sessions, live progress and verifier verdicts. Publish task output w
 - `hansa/run_records.py::run_usage` reads the answer's totals or the session record. `hansa/run_records.py::continued_usage` and `hansa/run_records.py::holds_usage` account for the part before a continuation.
 - `hansa/run_records.py::refusal_reasons` reads errors from refused tool calls. `hansa/run_records.py::read_detail` records a reader failure in the desk event log and returns the caller's default.
 
-## Verdicts
+## Questions and verdicts
 
+- `hansa/run_records.py::report_asks` reads unfenced question lines. `hansa/run_results.py::finish` records `asks` for completed work so `hansa/run_checks.py::verification_due` leaves the question for the coordinator.
 - `hansa/run_records.py::VERDICTS` supplies the prompt ending `hansa/run_records.py::VERIFY_END`, the line pattern `hansa/run_records.py::VERDICT` and the groups `hansa/run_records.py::HOLDING_VERDICTS`, `hansa/run_records.py::DEFINITE_VERDICTS` and `hansa/run_records.py::UNHELD_VERDICTS`.
 - `hansa/run_records.py::verdict_of_answer` handles a verifier's answer, tool tail and late replies. `hansa/run_records.py::verdict_of_parts` reads the messages in order. `hansa/run_records.py::verdict_of` handles fences, conflicting verdict lines and trailing `hansa/run_records.py::CODEX_WARNED` lines.
 

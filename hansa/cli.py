@@ -1912,7 +1912,7 @@ def cmd_wait(a):
             continue
         mc = m.get("merge_check_result") or {}
         verdict = f" · verdict: {m['verdict']}" if m.get("kind") == "verify" and m.get("verdict") else ""
-        print(f"{m['id']} {m['state']}: {m['title']}{verdict}  (hansa show {m['id']})"
+        print(f"{m['id']} {views.task_result_label(m)}: {m['title']}{verdict}  (hansa show {m['id']})"
               + (f"\n  its merge: {views.waited_text(mc)}" if m["state"] == "done" and mc.get("waited") else
                  f"\n  its merge check did not pass, so nothing was merged: "
                  + (mc.get("note") or f"the check failed (exit {mc.get('exit')})")
@@ -4512,7 +4512,8 @@ def main(argv=None):
 
     def verify_options(p):
         p.add_argument("--verify", action="store_true", help="queue a verification after the check passes (or "
-                       "there is no check), if the task has changes; never merge it automatically")
+                       "there is no check) if the task has changes. If the worker asks a question, verification "
+                       'waits. Answer with hansa retry ID "<answer>" --verify. Hansa never merges automatically')
         p.add_argument("--verify-lane", metavar="L", help="verify on lane L, as hansa verify --lane L; implies --verify")
         p.add_argument("--verify-effort", metavar="E", choices=[e for e in EFFORTS if e],
                        help="the verification's effort; implies --verify")
