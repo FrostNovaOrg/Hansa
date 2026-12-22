@@ -3747,27 +3747,30 @@ class CoordinatorUpTest(unittest.TestCase):
                  "After the recorded session ends, start the coordinator with hansa coordinator or hansa up to "
                  "refresh the file.")
 
-    def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
+    def up_in_tmux(self):
+        """What hansa up prints and the calls to tmux when both panes start in new sessions."""
         from hansa import up
+        (self.desk.state_dir / "web-port").write_text("8765")
+        with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                unittest.mock.patch.object(notify, "names", return_value=[]), \
+                unittest.mock.patch.object(up.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], rc, out, "") for rc, out in
+                    ((1, ""), (0, "%5\n"), (1, ""), (0, "%6\n"), (0, "0\n"))]) as ran:
+            return self.say("up"), ran.call_args_list
+
+    def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
         names = []
         for parent in ("one", "two"):
             self.desk = Desk(self.tmp / parent / "desk")
             self.desk.state_dir.mkdir(parents=True)
             self.desk.tasks_dir.mkdir()
             write_json(self.desk.settings_path, {})
-            (self.desk.state_dir / "web-port").write_text("8765")
             starts = []
             for _ in range(2):
-                with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
-                        unittest.mock.patch.object(up, "server_state", side_effect=[
-                            {"state": "gone"}, {"state": "up", "pid": 123, "answers": True}]), \
-                        unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
-                        unittest.mock.patch.object(notify, "names", return_value=[]), \
-                        unittest.mock.patch.object(up.subprocess, "run", side_effect=[
-                            subprocess.CompletedProcess([], rc, out, "") for rc, out in
-                            ((1, ""), (0, "%5\n"), (1, ""), (0, "%6\n"), (0, "0\n"))]) as ran:
-                    said = self.say("up")
-                serve_check, serve_create, coordinator_check, coordinator_create, _ = ran.call_args_list
+                said, calls = self.up_in_tmux()
+                serve_check, serve_create, coordinator_check, coordinator_create, _ = calls
                 prefix = serve_check.args[0][:3]
                 self.assertEqual(prefix[:2], ["/tools/tmux", "-L"])
                 for call in (serve_create, coordinator_check, coordinator_create):
@@ -3780,6 +3783,66 @@ class CoordinatorUpTest(unittest.TestCase):
             self.assertEqual(starts[0], starts[1])
             names.append(starts[0])
         self.assertNotEqual(names[0], names[1])
+
+    def check_tmux_starts(self, serve, coordinator, expected_serve, expected_coordinator):
+        """Run hansa up with both records and check the tmux words for each pane, including the session lookup."""
+        from hansa import up
+        write_json(self.desk.state_dir / "serve-start.json", {"tmux": serve})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {"kind": "coordinator", "tmux": coordinator})
+        _, calls = self.up_in_tmux()
+        lookup, start, find, create, look = (c.args[0] for c in calls)
+        for check, made, (server, session) in ((lookup, start, expected_serve), (find, create, expected_coordinator)):
+            prefix = ["/tools/tmux", *server]
+            self.assertEqual(check, [*prefix, "has-session", "-t", "=" + session])
+            self.assertEqual(made[:7], [*prefix, "new-session", "-d", "-s", session])
+        self.assertEqual(look, ["/tools/tmux", *expected_coordinator[0], "display-message", "-p", "-t", "%6",
+                                "#{pane_dead}"])
+
+    def test_up_keeps_tmux_locations(self):
+        label, socket = ["-L", "work"], ["-S", "/some socket"]
+        for first, second in ((label, socket), (socket, label)):
+            with self.subTest(first=first):
+                self.check_tmux_starts({"server": first, "session": "page"}, {"server": second, "session": "main"},
+                                       (first, "page"), (second, "main"))
+
+    def test_up_ignores_bad_serve_tmux(self):
+        from hansa import up
+        desk = up.desk_server(self.desk)
+        for bad in ({"server": ["-f", "/path/x.conf"], "session": "page"}, {"server": ["-L", "work"]}, "words"):
+            with self.subTest(bad=bad):
+                self.check_tmux_starts(bad, {}, (desk, "serve"), (desk, "coordinator"))
+                self.check_tmux_starts(bad, {"server": ["-L", "other"], "session": "main"},
+                                       (desk, "serve"), (["-L", "other"], "main"))
+
+    def test_up_ignores_bad_coordinator_tmux(self):
+        from hansa import up
+        server = ["-S", "/some socket"]
+        desk = up.desk_server(self.desk)
+        bad = {"server": ["-f", "/path/x.conf"], "session": "main"}
+        for entry in (bad, {"server": ["-L", "work"], "session": 42}, {"session": "main"}):
+            with self.subTest(entry=entry):
+                self.check_tmux_starts({"server": server, "session": "page"}, entry,
+                                       (server, "page"), (server, "coordinator"))
+        self.check_tmux_starts(bad, bad, (desk, "serve"), (desk, "coordinator"))
+
+    def test_up_quotes_tmux_formats(self):
+        for name, quoted in (("x#(echo test)", "x##(echo test)"), ("c#", "c##")):
+            folder = self.tmp / name
+            folder.mkdir()
+            rec = {"kind": "notify", "argv": ["claude"], "folder": str(folder),
+                   "tmux": {"server": ["-L", "work"], "session": name}}
+            for exists in (0, 1):
+                with self.subTest(name=name, exists=exists):
+                    said, (check, create, _), ok = self.coordinator_up(rec, answers=(exists, "%5\n", "0\n"))
+                    self.assertTrue(ok, said)
+                    self.assertEqual(check.args[0][-1], "=" + name)
+                    argv = create.args[0]
+                    if exists == 0:
+                        self.assertEqual(argv[3:7], ["new-window", "-d", "-t", "=" + name])
+                    else:
+                        self.assertEqual(argv[3:7], ["new-session", "-d", "-s", quoted])
+                    self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + "/" + quoted)
+                    self.assertEqual(create.kwargs["cwd"], str(folder))
 
     def test_up_preserves_saved_tmux_locations_instead_of_generating_a_name(self):
         from hansa import up

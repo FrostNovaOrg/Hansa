@@ -294,16 +294,18 @@ def new_pane(prefix: list, session: str, window: str, folder: str, pane: str, en
     tmux said: the pane's id on its output. tmux exits 0 without one when it cannot start its server."""
     exists = subprocess.run([*prefix, "has-session", "-t", "=" + session], env=env, cwd=folder,
                             capture_output=True, text=True, timeout=5)
+    # tmux expands formats (including shell commands) in -s and -c, but not in the -t session target.
     create = ["new-window", "-d", "-t", "=" + session, "-n", window] if exists.returncode == 0 else \
-        ["new-session", "-d", "-s", session]
-    return subprocess.run([*prefix, *create, "-P", "-F", "#{pane_id}", "-c", folder, "/bin/sh", "-c", pane], env=env,
-                          cwd=folder, capture_output=True, text=True, timeout=10, check=True)
+        ["new-session", "-d", "-s", session.replace("#", "##")]
+    return subprocess.run([*prefix, *create, "-P", "-F", "#{pane_id}", "-c", folder.replace("#", "##"),
+                           "/bin/sh", "-c", pane], env=env, cwd=folder, capture_output=True, text=True,
+                          timeout=10, check=True)
 
 
 def launch_tmux(desk: Desk, rec: dict, cmd: list, env: dict, tmux: str, log: Path) -> str:
-    saved = rec.get("tmux") or {}
-    server = saved.get("server") or desk_server(desk)
-    session = saved.get("session") or "serve"
+    server, session = recorded_tmux(rec)
+    if not server:
+        server, session = desk_server(desk), "serve"
     prefix = [tmux, *server]
     new_pane(prefix, session, "serve", str(desk.root), pane_command(env, cmd, log), env)
     attach = [*prefix, "attach-session", "-t", "=" + session]
@@ -859,7 +861,7 @@ def interactive(words: list) -> bool:
 
 
 def recorded_tmux(rec: dict) -> tuple[list, str]:
-    """The tmux server and session a coordinator's start record names, for the menu and the printed attach command:
+    """The tmux server and session a start record names, for hansa up, the menu and the printed attach command:
     only the forms record_tmux writes (["-L", NAME] or ["-S", PATH], and a session's name), as tmux takes other words
     too, such as -f and a file of commands to run. ([], "") for anything else, as for a record without them."""
     saved = rec.get("tmux")
@@ -1767,10 +1769,10 @@ def coordinator_up(desk: Desk) -> bool:
     if not plan["kind"]:
         print("No recorded coordinator start, and a new desk; starting hansa coordinator in the desk. The first start "
               "in a folder asks whether to trust it: attach and answer.")
-    saved = rec.get("tmux") if isinstance(rec.get("tmux"), dict) else {}
-    serve = (read_json(desk.state_dir / "serve-start.json", {}) or {}).get("tmux") or {}
-    server = saved.get("server") or (serve.get("server") if isinstance(serve, dict) else None) or desk_server(desk)
-    session = saved.get("session") or "coordinator"
+    server, session = recorded_tmux(rec)
+    if not server:
+        serve_server, _ = recorded_tmux(read_json(desk.state_dir / "serve-start.json", {}) or {})
+        server, session = serve_server or desk_server(desk), "coordinator"
     prefix = [tmux, *server]
     out = desk.state_dir / PANE_OUTPUT
     try:
