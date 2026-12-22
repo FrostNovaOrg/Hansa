@@ -111,14 +111,13 @@ def rows():
 
 def attachment(desk, env):
     rec = up.read_coordinator(desk)
-    saved = rec.get("tmux") or {}
-    server, session = saved.get("server"), saved.get("session")
+    server, session = up.recorded_tmux(rec)
     tmux, tmpdir = up.attachment_tmux(rec)
     if tmpdir:
         env["TMUX_TMPDIR"] = tmpdir
     else:
         env.pop("TMUX_TMPDIR", None)
-    attach = up.attach_command(tmux or "tmux", server, session, env) if server and session else ""
+    attach = up.attach_command(tmux or "tmux", server, session, env) if server else ""
     return tmux, server, session, attach
 
 
@@ -150,7 +149,7 @@ def command(row, key, lang):
     if not row["coordinator"]:
         return [], env, words(lang, "open_desktop" if row.get("desktop") else "session")
     tmux, server, session, attach = attachment(desk, env)
-    if not server or not session:
+    if not server:
         return [], env, words(lang, "in_desktop" if row.get("desktop") else "no_tmux")
     if not tmux:
         return [], env, words(lang, "install_tmux")
