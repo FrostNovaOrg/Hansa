@@ -19,10 +19,10 @@ from tests.bench.test_6 import KEY
 
 
 def desk_at(root) -> Desk:
-    """A desk in this folder, holding what hansa init makes and what makes a folder a desk (Desk.is_desk):
-    settings.json and tasks/."""
+    """A desk with the files and folders Desk.is_desk needs, before .hansa/ is made."""
     desk = Desk(root)
     desk.tasks_dir.mkdir(parents=True, exist_ok=True)
+    desk.lanes_dir.mkdir(exist_ok=True)
     desk.settings_path.write_text("{}\n", encoding="utf-8")
     return desk
 

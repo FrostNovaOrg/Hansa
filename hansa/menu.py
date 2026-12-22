@@ -13,7 +13,7 @@ import time
 import unicodedata
 
 from . import account, notify, release, session_vars, up, views
-from .desk import Desk, listed_desks, program, read_json
+from .desk import Desk, listed_desks, read_json
 from .run import server_state
 from .states import merge_check_running
 
@@ -111,13 +111,13 @@ def rows():
 
 def attachment(desk, env):
     rec = up.read_coordinator(desk)
-    saved, launch = rec.get("tmux") or {}, rec.get("env") or {}
+    saved = rec.get("tmux") or {}
     server, session = saved.get("server"), saved.get("session")
-    if launch.get("TMUX_TMPDIR"):
-        env["TMUX_TMPDIR"] = launch["TMUX_TMPDIR"]
+    tmux, tmpdir = up.attachment_tmux(rec)
+    if tmpdir:
+        env["TMUX_TMPDIR"] = tmpdir
     else:
         env.pop("TMUX_TMPDIR", None)
-    tmux = program("tmux") or program("tmux", env=launch)
     attach = up.attach_command(tmux or "tmux", server, session, env) if server and session else ""
     return tmux, server, session, attach
 

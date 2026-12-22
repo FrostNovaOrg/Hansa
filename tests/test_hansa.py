@@ -3593,6 +3593,136 @@ class UpTest(unittest.TestCase):
         self.assertIn("hansa up", items[0]["line"])
 
 
+class DeskDiscoveryTest(unittest.TestCase):
+    """Claude Code's own settings and task lists can sit above a recorded PATH entry."""
+    runnable = UpTest.runnable
+
+    def setUp(self):
+        UpTest.setUp(self)
+        self.config = self.tmp / ".claude"
+        (self.config / "tasks").mkdir(parents=True)
+        write_json(self.config / "settings.json", {})
+        self.guard = self.config / "rm-guard" / "HASH"
+        self.runnable(self.guard / "rm")
+        tools = self.tmp / "bin"
+        for name in ("claude", "tmux"):
+            self.runnable(tools / name)
+        os.environ["PATH"] = f"{tools}:{os.environ['PATH']}"
+        self.guarded = f"{self.guard}:{os.environ['PATH']}"
+
+    def starts(self, *, server=None, session=None, entrypoint="cli", first="claude"):
+        with unittest.mock.patch.dict(os.environ, server or {}):
+            up.record_start(self.desk, self.options)
+        with unittest.mock.patch.dict(os.environ, session or {}):
+            self.assertEqual(up.record_session(self.desk, {"pid": 4242, "start": "previous boot"},
+                                               [first], str(self.tmp), entrypoint=entrypoint), "")
+
+    def bring_up(self, status, windows):
+        (self.desk.state_dir / "web-port").write_text("9123")
+        made = subprocess.CompletedProcess([], 0, "%5")
+        with unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                unittest.mock.patch.object(notify, "names", return_value=[]), \
+                unittest.mock.patch.object(up, "still_runs", return_value=None), \
+                unittest.mock.patch.object(up, "new_pane", return_value=made) as pane, \
+                unittest.mock.patch.object(up, "pane_ended", return_value=False), \
+                unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
+            try:
+                main(["--desk", str(self.desk.root), "up"])
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        self.assertEqual(code, status, out.getvalue())
+        self.assertEqual([c.args[2] for c in pane.call_args_list], windows, out.getvalue())
+        return out.getvalue()
+
+    def test_up_with_rm_guard_in_the_terminal_session_path(self):
+        for entrypoint in ("cli", ""):
+            with self.subTest(entrypoint=entrypoint):
+                self.starts(session={"PATH": self.guarded}, entrypoint=entrypoint)
+                said = self.bring_up(0, ["serve", "coordinator"])
+                self.assertIn("coordinator started in tmux", said)
+
+    def assert_desktop_recovery(self):
+        said = self.bring_up(1, ["serve"])
+        for words in ("server started", "Claude desktop app", "hansa notify on"):
+            self.assertIn(words, said)
+
+    def test_up_with_rm_guard_in_the_desktop_session_path(self):
+        self.starts(session={"PATH": self.guarded}, entrypoint="claude-desktop", first=CoordinatorUpTest.APP)
+        self.assert_desktop_recovery()
+
+    def test_up_with_another_claude_on_the_desktop_path(self):
+        other = self.runnable(self.tmp / "app" / "claude")
+        self.starts(session={"PATH": f"{self.guard}:{other.parent}"}, entrypoint="claude-desktop")
+        self.assert_desktop_recovery()
+
+    def test_up_with_another_program_as_the_desktop_first_word(self):
+        other = self.runnable(self.tmp / "app" / "other-program")
+        self.starts(session={"PATH": self.guarded}, first=str(other), entrypoint="claude-desktop")
+        self.assert_desktop_recovery()
+
+    def test_up_still_checks_the_server_with_a_desktop_session(self):
+        self.starts(server={"PATH": str(self.desk.root / "bin")}, entrypoint="claude-desktop")
+        self.assertIn("inside a desk's folder", self.bring_up(1, []))
+
+    def test_up_with_rm_guard_in_the_server_path(self):
+        self.starts(server={"PATH": self.guarded})
+        self.assertIn("server started", self.bring_up(0, ["serve", "coordinator"]))
+
+    def test_up_refuses_saved_paths_inside_desks(self):
+        other = init_desk(self.tmp / "other")
+        inner = self.desk.notes_dir / "copy"
+        (inner / "tasks").mkdir(parents=True)
+        (inner / "lanes").mkdir()
+        write_json(inner / "settings.json", {})
+        for root in (self.desk.root, other.root, inner):
+            for key, value in (("PATH", str(root / "bin")), ("PATH", os.path.relpath(root / "bin", self.desk.root)),
+                               ("HANSA_TMUX", str(root / "tmux")), ("CLAUDE_CONFIG_DIR", str(root / "config"))):
+                for record in ("server", "session"):
+                    with self.subTest(record=record, key=key, value=value):
+                        self.starts(**{record: {key: value}})
+                        self.assertIn(f"its {key} names {value}", self.bring_up(1, []))
+
+    def test_up_refuses_other_programs_in_server_and_terminal_records(self):
+        other = self.runnable(self.tmp / "other" / "claude")
+        hansa_path = self.runnable(other.parent / "hansa")
+        for record in ("server", "session"):
+            with self.subTest(record=record):
+                self.starts(**{record: {"PATH": str(other.parent)}})
+                self.assertIn("the claude its environment names", self.bring_up(1, []))
+                self.starts()
+                path = self.desk.state_dir / ("serve-start.json" if record == "server" else up.COORDINATOR_START)
+                write_json(path, {**read_json(path), "hansa": str(hansa_path)})
+                self.assertIn("the hansa it names", self.bring_up(1, []))
+        self.starts(first=str(self.runnable(other.parent / "other-program")))
+        self.assertIn("its session's words name", self.bring_up(1, []))
+
+    def test_no_desk_in_or_below_the_claude_folder(self):
+        for folder in (self.config, self.guard):
+            # A lane's TMPDIR may itself be below a real desk. Walk only as far as this test's HOME.
+            parents = [p for p in folder.resolve().parents if p.is_relative_to(self.tmp.resolve())]
+            with self.subTest(folder=folder), unittest.mock.patch.object(Path, "cwd", return_value=folder), \
+                    unittest.mock.patch.object(Path, "parents", parents), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "no desk here"):
+                main(["concurrency", "2"])
+        self.assertEqual(read_json(self.config / "settings.json"), {})
+
+    def test_explicit_desk_refuses_the_claude_folder(self):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failed:
+            main(["--desk", str(self.config), "concurrency", "2"])
+        for words in ("not a desk", "lanes/", ".hansa/"):
+            self.assertIn(words, str(failed.exception))
+        self.assertEqual(read_json(self.config / "settings.json"), {})
+
+    def test_desk_restored_without_hansa_state(self):
+        original = init_desk(self.tmp / "original")
+        restored = shutil.copytree(original.root, self.tmp / "restored", ignore=shutil.ignore_patterns(".hansa"))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            main(["--desk", str(restored), "lane"])
+        self.assertIn("no lanes yet", out.getvalue())
+
+
 class CoordinatorUpTest(unittest.TestCase):
     """How the coordinator's session is recorded (hansa notify on, notify-launch) and started again (hansa up),
     with the process readers, tmux and exec faked: the tests run with neither tmux nor claude."""
@@ -6193,7 +6323,7 @@ class DeskTest(DeskCase):
                     def is_dir(path):
                         if path == closed / "tasks":
                             raise error
-                        return outer and path == closed.parent / "tasks"
+                        return outer and path in (closed.parent / "tasks", closed.parent / "lanes")
 
                     with unittest.mock.patch.object(Path, "cwd", return_value=child), \
                             unittest.mock.patch.object(Path, "is_file", is_file), \

@@ -858,6 +858,16 @@ def interactive(words: list) -> bool:
     return not any(x in ONE_OFF for x in words[:words.index("--") if "--" in words else len(words)])
 
 
+def attachment_tmux(rec: dict) -> tuple[str, str]:
+    """The tmux program and socket directory for both the menu and the printed attach command.
+    The desktop app starts its own session, so only the caller's environment is used for it."""
+    tmux = program("tmux")
+    if in_desktop(rec):
+        return tmux, os.environ.get("TMUX_TMPDIR", "")
+    launch = rec.get("env") if isinstance(rec.get("env"), dict) else {}
+    return tmux or program("tmux", env=launch), launch.get("TMUX_TMPDIR", "")
+
+
 def running_coordinator(desk: Desk) -> dict:
     """The desk's coordinator's session that runs now, other than this process: the recorded one while its process
     still runs (still_runs), else a session hansa posts to whose process runs. {pid, name, attach}: name as its
@@ -876,9 +886,8 @@ def running_coordinator(desk: Desk) -> dict:
     attach = ""
     if isinstance(server, list) and len(server) == 2 and all(isinstance(x, str) for x in server) \
             and isinstance(session, str) and session:
-        launch = rec.get("env") if isinstance(rec.get("env"), dict) else {}
-        tmux = program("tmux") or program("tmux", env=launch) or "tmux"
-        attach = attach_command(tmux, server, session, {k: v for k, v in launch.items() if k == "TMUX_TMPDIR"})
+        tmux, tmpdir = attachment_tmux(rec)
+        attach = attach_command(tmux or "tmux", server, session, {"TMUX_TMPDIR": tmpdir})
     return {"pid": sess.get("pid"), "name": name, "attach": attach,
             "desktop": notify.same(rec.get("session"), sess) and in_desktop(rec)}
 
@@ -1872,16 +1881,17 @@ def env_inside_desk(desk: Desk, saved_env) -> str:
 
 
 def recorded_start_problem(desk: Desk) -> str:
-    """Why hansa up starts nothing on this desk from its records: '' when the hansa each record names is a hansa
-    installation (installation_problem), its saved variables name nothing inside a desk (env_inside_desk) and the
-    claude each would start is the claude program (claude_problem; for a session hansa notify on recorded, the
-    program its words name too, as notify-launch checks it), else one
-    sentence. serve-start.json and coordinator-start.json lie in the desk's .hansa/, so this is what keeps a
+    """Check only starts hansa can replay. coordinator_up leaves desktop sessions to the app.
+    Return '' when each record names a known hansa installation (installation_problem), its saved variables
+    name nothing inside a desk (env_inside_desk) and it would start an accepted claude (claude_problem).
+    For a session hansa notify on recorded, check its first word too, as notify-launch does. Otherwise return
+    one sentence. serve-start.json and coordinator-start.json lie in the desk's .hansa/, so this is what keeps a
     look-alike desk's records from running a program of their own."""
     serve = read_json(desk.state_dir / "serve-start.json", {}) or {}
     serve = serve if isinstance(serve, dict) else {}
     coord = read_coordinator(desk)
-    coord = coord if coord.get("kind") in ("coordinator", "notify") else {}
+    if in_desktop(coord) or coord.get("kind") not in ("coordinator", "notify"):
+        coord = {}
     for name, rec in (("serve-start.json", serve), (COORDINATOR_START, coord)):
         env = rec["env"] if isinstance(rec.get("env"), dict) else None
         why = installation_problem(rec.get("hansa")) or (
@@ -1903,7 +1913,7 @@ def recorded_start_problem(desk: Desk) -> str:
 
 
 def desk_up(desk: Desk) -> bool:
-    """The desk's startup sequence: the server, then the coordinator's session. Nothing when a record names a
+    """The desk's startup sequence: the server, then the coordinator's session. Nothing when a start we replay names a
     program that is not hansa's or claude (recorded_start_problem)."""
     theirs = account.desk_account(desk.root)
     if theirs:
