@@ -3310,14 +3310,14 @@ class MergeTest(DeskCase):
         self.assertIn("Bash(git checkout:*)", argv)
         self.assertNotIn("Bash(git stash:*)", argv[argv.index("--allowedTools"):])
         self.assertIn("checking another worker's finished task", argv[argv.index("--append-system-prompt") + 1])
-        self.assertIn("Run first", (self.desk.tasks_dir / vid / "task.md").read_text())
+        self.assertIn("2. Then run.", (self.desk.tasks_dir / vid / "task.md").read_text())
         st = views.status(self.desk)
         self.assertEqual([m["id"] for m in st["review"]], [tid])  # the verification is not up for review itself
         self.assertIn(f"verification {vid}: does not hold", views.status_text(st))
         self.assertIn(f"{vid}: does not hold", views.show_text(self.desk, tid))
         shown = views.show_text(self.desk, vid)
         self.assertIn(f"more lines; the whole text: hansa show {vid} --full", shown)
-        self.assertNotIn("Run first", shown)  # hansa's instructions to the worker are not reprinted
+        self.assertNotIn("2. Then run.", shown)  # hansa's instructions to the worker are not reprinted
         self.assertNotIn(f"## Task {tid} as it was given", shown)
         report = (self.desk.tasks_dir / vid / "result.md").read_text().strip()
         only = io.StringIO()
