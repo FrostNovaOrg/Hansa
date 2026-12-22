@@ -23,7 +23,7 @@ from .run_providers import (
     unusable_reason, network_reason, provider_unchanged,
 )
 from .run_records import (
-    verdict_of_answer, config_home, notes_of, last_call, background_left, report_after_notices,
+    verdict_of_answer, report_asks, config_home, notes_of, last_call, background_left, report_after_notices,
     publish, own_session, forked_before, continued_usage, run_usage, add_usage, usage_from_record,
     denial_of, refusal_reasons, read_detail,
 )
@@ -1099,6 +1099,7 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
         state, error = "failed", f"hansa could not commit the work: {not_committed}"
     else:
         state, error = "done", ""
+    asks = state == "done" and meta.get("kind") != "verify" and report_asks(report)
     lane = desk.settings()["lanes"].get(meta.get("lane"), {})
 
     def decide(now_meta):
@@ -1126,6 +1127,8 @@ def finish(desk: Desk, tid: str, returncode) -> dict:
             kept = {"usage": {}, "turns": None, "earlier_runs": [*(now_meta.get("earlier_runs") or []), {
                 "provider": meta.get("provider", ""), "at": now(), **run_numbers(meta, fields),
                 "why": f"stopped: the sandbox could not start ({meta['sandbox_failed']}); the task was held"}]}
+        if final == "done" and asks:
+            kept["asks"] = True
         if meta.get("kind") == "verify" and final != "queued" and fields.get("verdict") == "holds, with notes" \
                 and "verification_notes" not in now_meta:
             kept["verification_notes"] = gaps.collect(desk, now_meta, report, fields["finished"])

@@ -2354,6 +2354,129 @@ class VerifyTest(DeskCase):
         self.assertEqual(run.network_reason({"is_error": True, "result": "API Error: Unable to connect to API: "
                                              "SSL certificate has expired"}, ""), "")
 
+    def question_run(self, report, *, change=False, failed=False, **fields):
+        from hansa import run
+        tid, wt, _ = self.started_run("Update badge")
+        if fields:
+            self.desk.update(tid, **fields)
+        if change:
+            (wt / "badge.txt").write_text("Badge\n")
+        write_json(self.desk.raw_dir(tid) / "run.json", {"subtype": "success", "is_error": failed, "result": report})
+        return run.finish(self.desk, tid, 1 if failed else 0)
+
+    def test_worker_question_near_the_top(self):
+        m = self.question_run("Question: X does not exist; I propose Y.\nFixed the badge.\nChangelog: none")
+        self.assertEqual(m["state"], "done")
+        self.assertIs(m.get("asks"), True)
+
+    def test_worker_question_bullets_and_bold(self):
+        from hansa.run_records import report_asks
+        for label in ("- **Question:**", "* **Question**:", "  - Question:", "**Question:**"):
+            with self.subTest(label=label):
+                self.assertTrue(report_asks(f"Question: none\n{label} Which colour?\nQuestion: nothing."))
+
+    def test_worker_question_empty_or_none(self):
+        from hansa.run_records import report_asks
+        for answer in ("", "  ", "none", "None.", "NOTHING", "nothing."):
+            with self.subTest(answer=answer):
+                self.assertFalse(report_asks(f"Question: {answer}\n- **Question:** {answer}  "))
+        self.assertTrue(report_asks("Question: Nothing matches. Should I add it?"))
+
+    def test_worker_question_ignores_code_and_prose(self):
+        from hansa.run_records import report_asks
+        self.assertFalse(report_asks("Example Question: Which?\n```md\nQuestion: Sample\n```\n~~~~\n"
+                                     "- **Question:** Sample\n~~~\nQuestion: Still fenced"))
+
+    def test_worker_question_after_ceiling_or_failure_is_ignored(self):
+        for options in ({"wrap_up": {"limit_min": 5}}, {"failed": True}):
+            with self.subTest(options=options):
+                m = self.question_run("Question: How far?", **options)
+                self.assertEqual(m["state"], "failed")
+                self.assertFalse(m.get("asks"))
+                if "wrap_up" in options:
+                    self.assertTrue(m["wrap_up"]["wrote"])
+
+    def test_verification_question_is_ignored(self):
+        m = self.question_run("Question: Which?\nVERDICT: unsure", kind="verify")
+        self.assertEqual((m["state"], m["verdict"]), ("done", "unsure"))
+        self.assertFalse(m.get("asks"))
+
+    def test_worker_question_post_offers_an_answer(self):
+        m = self.question_run("Question: Which colour?")
+        [post] = notify.items_for(self.desk, self.events("task_finished"), {})
+        tid = m["id"]
+        self.assertIn(f'{tid} asks a question: Update badge (no changes)', post["line"])
+        self.assertEqual(post["line"].split(" · next: ")[1], f'hansa show {tid} · hansa retry {tid} "<answer>"')
+
+    def test_worker_question_post_keeps_the_requested_verification_on_retry(self):
+        self.add_verify_lane()
+        for flags in (("--verify",), ("--verify-note=--smoke",),
+                      ("--verify-lane", "v1", "--verify-effort", "high",
+                       "--verify-note", "read the report above and check the badge's colour in hansa show")):
+            with self.subTest(flags=flags):
+                tid = self.hansa("add", "Update badge", "--lane", "a", *flags).split()[0]
+                m = self.desk.update(tid, state="done", asks=True)
+                step = notify.task_line(self.desk, m).split(" · next: ")[1]
+                self.assertTrue(step.startswith(f'hansa show {tid} · hansa retry {tid} "<answer>" --verify'))
+                retry = shlex.split(step.split(" · ", 1)[1].replace("<answer>", "Use blue", 1))
+                follow = self.hansa(*retry[1:]).split()[0]
+                self.assertEqual(self.desk.meta(follow)["verify_after"], m["verify_after"])
+                self.assertNotIn("asks a question", self.hansa("wait", tid))
+
+    def test_worker_question_stops_automatic_verification_after_a_passing_check(self):
+        from hansa import run
+        self.hansa("lane", "set", "a", "check", "true")
+        m = self.question_run("Question: Which colour?", change=True, verify_after={"lane": "", "effort": "", "note": ""})
+        tid = m["id"]
+        self.assertEqual(m["phase"], "checking")
+        (self.desk.raw_dir(tid) / "check.exit").write_text("0\n")
+        m = run.finish_check(self.desk, tid)
+        self.assertTrue(m["check"]["ok"])
+        Dispatcher(self.desk).verify_after(tid)
+        self.assertNotIn("verify", self.desk.meta(tid))
+        [post] = self.queue_time_items(tid)
+        self.assertIn("asks a question: Update badge (check passed)", post["line"])
+        self.assertTrue(notify.waits_review(self.desk, tid))
+
+    def test_worker_question_in_status(self):
+        tid = self.desk.new_task("Update badge", lane="a", state="done", asks=True)
+        self.assertIn(f"  {tid} a: Update badge [asks a question; no changes]", self.hansa("status").splitlines())
+
+    def test_worker_question_in_wait_only_while_awaiting_review(self):
+        tid = self.desk.new_task("Update badge", lane="a", state="done", asks=True)
+        self.assertIn(f"{tid} asks a question: Update badge", self.hansa("wait", tid))
+        for state in ("merged", "replaced", "cancelled"):
+            with self.subTest(state=state):
+                m = self.desk.update(tid, state=state)
+                self.assertIn(f"{tid} {state}:", self.hansa("wait", tid))
+                self.assertNotIn("asks a question", notify.task_line(self.desk, m))
+                self.assertNotIn("<answer>", self.hansa("show", tid))
+
+    def test_worker_question_show_does_not_promise_verification(self):
+        m = self.question_run("Question: Which colour?", verify_after={"lane": "", "effort": "", "note": ""})
+        shown = self.hansa("show", m["id"])
+        self.assertIn("Question: Which colour?", shown)
+        self.assertNotIn("verification requested:", shown)
+        self.assertIn(f'hansa retry {m["id"]} "<answer>" --verify', shown)
+
+    def test_worker_question_follows_blockers_and_running_verification(self):
+        tid = self.desk.new_task("Update badge", lane="a", state="done", asks=True)
+        vid = self.desk.new_task("Check badge", lane="a", kind="verify", parent=tid)
+        for fields, words in (({"leaked": ["claude"]}, "without the key"),
+                              ({"markers": {"badge.txt": [1]}}, "settle the markers"),
+                              ({"merge_check_result": {"ok": False, "exit": 1}}, "hansa merge"),
+                              ({"verify": vid}, "wait for the verification")):
+            with self.subTest(fields=fields):
+                step = views.next_step(self.desk, {**self.desk.meta(tid), **fields})
+                self.assertIn(words, step)
+                self.assertNotIn("<answer>", step)
+
+    def test_worker_question_in_verify_help(self):
+        for command in ("add", "retry"):
+            help_text = " ".join(self.hansa("help", command).split())
+            self.assertIn("asks a question", help_text)
+            self.assertIn('hansa retry ID "<answer>" --verify', help_text)
+
     def test_queue_time_verification_missing_folder_keeps_the_task_waiting_for_review(self):
         for automatic in (False, True):
             with self.subTest(automatic=automatic):

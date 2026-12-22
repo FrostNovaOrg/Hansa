@@ -76,7 +76,7 @@ def verification_due(m: dict) -> bool:
     """A queue-time request ready for serve to handle, including after a restart."""
     chk = m.get("check") or {}
     return bool(m.get("verify_after") and m.get("kind") != "verify" and m.get("state") == "done"
-                and m.get("commits") and not m.get("verify") and not m.get("verify_after_error")
+                and m.get("commits") and not m.get("asks") and not m.get("verify") and not m.get("verify_after_error")
                 and (not chk or chk.get("ok")) and not chk.get("could_not_run"))
 
 
