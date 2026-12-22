@@ -3474,6 +3474,9 @@ def cmd_lane(a):
                                   f"{a.like} do not reach it. "
                                   + ("Changed from " + a.like + ":\n" + "\n".join(f"  {x}" for x in changed)
                                      if changed else "Nothing was changed from it.")))
+                if text.strip():
+                    print(f"Lane {a.like}'s standing instructions were copied too; read them with: "
+                          f"hansa lane brief {a.name}")
             others = {n: x for n, x in s["lanes"].items() if n != a.like}
             differs = _differs_from_siblings(a.name, ln, others)
             if differs:

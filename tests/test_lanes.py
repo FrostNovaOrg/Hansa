@@ -382,6 +382,27 @@ class LaneTest(DeskCase):
             main(["lane", "add", "--help"])
         self.assertIn("later changes to LANE do not reach the new lane", " ".join(helped.getvalue().split()))
 
+    def test_lane_add_like_says_that_standing_instructions_were_copied(self):
+        self.hansa("lane", "brief", "a", "Use C++20.")
+        out = self.hansa("lane", "add", "v", "--like", "a")
+        lines = [x for x in out.splitlines() if "standing instructions" in x]
+        self.assertEqual(lines, ["Lane a's standing instructions were copied too; read them with: hansa lane brief v"])
+        self.assertEqual(self.hansa("lane", "brief", "v").strip(), "Use C++20.")  # the command it names shows them
+
+    def test_lane_add_like_says_nothing_of_standing_instructions_when_there_are_none(self):
+        brief = self.desk.lanes_dir / "a" / "brief.md"
+        brief.parent.mkdir(parents=True, exist_ok=True)
+        for name, text in (("v", None), ("w", ""), ("x", " \n")):  # no file, an empty one, a blank one
+            with self.subTest(text=text):
+                if text is None:
+                    brief.unlink(missing_ok=True)
+                else:
+                    brief.write_text(text)
+                out = self.hansa("lane", "add", name, "--like", "a")
+                self.assertIn(f"Lane {name} is a copy of lane a", out)
+                self.assertNotIn("standing instructions", out)
+                self.assertNotIn("hansa lane brief", out)
+
     def test_lane_add_without_like_sets_an_earlier_brief_aside_and_starts_empty(self):
         repo = self.desk.settings()["lanes"]["a"]["repo"]
         self.hansa("lane", "add", "g", "--repo", repo)
