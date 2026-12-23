@@ -1401,11 +1401,16 @@ describes saved starts, port selection and restoring sessions.
 Run `hansa up` in a desk, or name it with `hansa --desk DIR up` or `HANSA_DESK`.
 If the named folder is not a desk, hansa refuses it and starts nothing.
 
-**This account knows a desk if it is on the account's list or its server is
-running.** `hansa init`, `hansa example` and each server start put the desk
-on that list. Links and trailing slashes count as the same folder, as do
-different capitalizations or Unicode spellings when the file system treats
-them as the same.
+**This account knows a desk if it is on the account's list or hansa can
+confirm that the desk's own server is running.** `hansa init`, `hansa example`
+and each server start put the desk on that list. Links and trailing slashes
+count as the same folder, as do different capitalizations or Unicode spellings
+when the file system treats them as the same.
+
+For an unlisted desk, hansa must be able to confirm that the lock on
+`.hansa/serve.lock` is held. The process number in the file is not enough.
+The account must own both the `.hansa` folder and the regular file `serve.lock`.
+Neither can be a symbolic link, and the file must have only one name.
 
 `hansa up`, `hansa ping`, `hansa coordinator` and `hansa bench` (except
 `status` and `off`) require a known desk. A worker's `hansa bench run` sends
@@ -1413,7 +1418,9 @@ its request to the running server's channel without looking up a desk.
 If the server is stopped and the list cannot be read, these commands report
 the problem and start nothing. If the list goes missing or becomes unreadable
 while the server runs, you can still use `hansa ping` and bring the coordinator
-back with `hansa up`. New tasks wait while the list is unreadable.
+back with `hansa up` if hansa can verify the lock as above. If `.hansa` is a
+link and you lose the list, restart the server once by hand with `hansa serve`.
+New tasks wait while the list is unreadable.
 
 **Running `hansa serve` by hand trusts the whole folder and everything in it.**
 Settings, hooks and start records can run commands outside the sandbox.

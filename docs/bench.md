@@ -25,8 +25,10 @@ and epoch if resumed after it is turned on (the Antigravity adapter refuses `--r
 no bench instructions. The Codex adapter's sandbox checks still apply.
 
 Coordinator commands accept global `--desk`: `hansa bench build`, `rebuild`,
-`on`, `off`, `status [--json]`, and `selftest [--json]`. Build, rebuild and selftest
-require exclusive access while disabled; rebuilding changes the generation and invalidates acceptance.
+`on`, `off`, `status [--json]`, and `selftest [--json]`. The commands `selftest`,
+`build`, `rebuild` and `on` require a [known desk](desk.md#starting-the-server-and-the-coordinator-again).
+Build, rebuild and selftest require exclusive access while disabled;
+rebuilding changes the generation and invalidates acceptance.
 `off` records disabled settings even during a hand-in; the broker then cancels and
 stops. Temporary management lock contention delays the broker until a later poll.
 `on` and serve require complete passing acceptance for the current recipe and generation.

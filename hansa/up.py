@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import SESSION, SESSION_PREFIXES, account, notify, session_value, without_session
 from .desk import Desk, _desks_entries, desks_file, desks_list_problem, listed_desks, now, program, read_json, write_json, write_text
-from .run import alive, proc_args, proc_cwd, proc_start, process_table, server_state
+from .run import alive, lock_held, proc_args, proc_cwd, proc_start, process_table, server_state
 
 DEFAULTS = {"host": "127.0.0.1", "port": 8765, "every": 3.0}
 START_ENV = ("PATH", "LANG", "HANSA_CLAUDE", "HANSA_TMUX", "CLAUDE_CONFIG_DIR", "TMPDIR",
@@ -183,8 +183,19 @@ def unknown_desk_problem(desk: Desk) -> str:
     """Only a listed desk or one whose server still runs is known to this account. Check before reading
     settings or start records: either can run commands outside the sandbox, even without a recorded program."""
     entries, problem = _desks_entries()
-    if any(_entry_for(x, desk.root) for x in entries) or server_state(desk)["state"] != "gone":
+    if any(_entry_for(x, desk.root) for x in entries):
         return ""
+    # Without a list entry the folder could point at another server's lock or supply a live pid
+    # for server_state's fallback. Only this account's own held lock can stand in for the entry.
+    try:
+        state = desk.state_dir.lstat()
+        if stat.S_ISDIR(state.st_mode) and state.st_uid == account.uid():
+            lock = (desk.state_dir / "serve.lock").lstat()
+            if stat.S_ISREG(lock.st_mode) and lock.st_uid == state.st_uid and lock.st_nlink == 1 \
+                    and lock_held(desk) is True:
+                return ""
+    except OSError:
+        pass
     if problem:
         return problem
     command = shlex.join(["hansa", "--desk", str(desk.root), "serve"])

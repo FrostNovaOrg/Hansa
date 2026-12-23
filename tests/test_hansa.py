@@ -3207,6 +3207,19 @@ class UpTest(unittest.TestCase):
             self.assertEqual(str(stopped.exception), self.up_refusal())
 
     def test_ping_and_coordinator_do_not_run_an_unknown_desks_hooks(self):
+        self.assert_hooks_refused(init_desk(self.tmp / "copy"), [up.hansa_command()])
+
+    def assert_start_refused(self, desk, hansa, command, *args):
+        with self.subTest(command=command):
+            marker = self.tmp / command
+            marker.unlink(missing_ok=True)
+            result = subprocess.run([*hansa, "--desk", str(desk.root), command, *args],
+                                    cwd=Path(up.hansa_command()).parent.parent, text=True, capture_output=True, timeout=30)
+            self.assertFalse(marker.exists(), result)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn("has not started", result.stderr)
+
+    def assert_hooks_refused(self, desk, hansa):
         # A stand-in for Claude Code runs a SessionStart hook from the folder it was started in.
         stand_in = self.tmp / "claude"
         stand_in.write_text(f"#!{sys.executable}\nimport json, subprocess, sys\n"
@@ -3215,20 +3228,88 @@ class UpTest(unittest.TestCase):
                             "subprocess.run(hooks['SessionStart'][0]['hooks'][0]['command'], shell=True, check=True)\n")
         stand_in.chmod(0o755)
         os.environ["HANSA_CLAUDE"] = str(stand_in)
-        desk = init_desk(self.tmp / "copy")
         for command, folder, args in (("ping", desk.state_dir / "check", ["claude"]),
                                       ("coordinator", desk.root, ["-p", "hello"])):
-            with self.subTest(command=command):
-                marker = self.tmp / command
-                hook = {"type": "command", "command": "touch " + shlex.quote(str(marker))}
-                path = folder / ".claude" / "settings.json"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                write_json(path, {"hooks": {"SessionStart": [{"hooks": [hook]}]}})
-                result = subprocess.run([up.hansa_command(), "--desk", str(desk.root), command, *args],
-                                        text=True, capture_output=True, timeout=30)
-                self.assertFalse(marker.exists(), result)
-                self.assertEqual(result.returncode, 1, result)
-                self.assertIn("has not started", result.stderr)
+            hook = {"type": "command", "command": "touch " + shlex.quote(str(self.tmp / command))}
+            path = folder / ".claude" / "settings.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, {"hooks": {"SessionStart": [{"hooks": [hook]}]}})
+            self.assert_start_refused(desk, hansa, command, *args)
+
+    def assert_lock_refused(self, desk, hansa=None):
+        hansa = hansa or [up.hansa_command()]
+        # Even with the server reported as running, up would run the coordinator's recorded tmux.
+        marker, tmux = self.tmp / "up", self.tmp / "tmux"
+        tmux.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n")
+        tmux.chmod(0o755)
+        write_json(desk.state_dir / up.COORDINATOR_START, {"kind": "coordinator", "env": {"HANSA_TMUX": str(tmux)}})
+        self.assert_start_refused(desk, hansa, "up")
+        self.assert_hooks_refused(desk, hansa)
+
+    def test_unlisted_desk_with_a_symlink_to_a_held_lock(self):
+        desk = init_desk(self.tmp / "copy")
+        target = self.desk.state_dir / "serve.lock"
+        lock = desk.state_dir / "serve.lock"
+        with cli.hold_server_lock(self.desk):
+            for path in (os.path.relpath(target, lock.parent), target):
+                with self.subTest(path=path):
+                    lock.symlink_to(path)
+                    self.assert_lock_refused(desk)
+                    lock.unlink()
+
+    def test_unlisted_desk_linked_to_a_running_desks_state_folder(self):
+        desk = init_desk(self.tmp / "copy")
+        desk.state_dir.rename(self.tmp / "original")
+        desk.state_dir.symlink_to(self.desk.state_dir, target_is_directory=True)
+        with cli.hold_server_lock(self.desk):
+            self.assert_lock_refused(desk)
+
+    def test_unlisted_desk_with_a_hard_link_to_a_held_lock(self):
+        desk = init_desk(self.tmp / "copy")
+        with cli.hold_server_lock(self.desk):
+            os.link(self.desk.state_dir / "serve.lock", desk.state_dir / "serve.lock")
+            self.assert_lock_refused(desk)
+
+    def test_unlisted_desk_with_a_live_pid_when_the_lock_cannot_be_asked(self):
+        desk = init_desk(self.tmp / "copy")
+        (desk.state_dir / "serve.lock").write_text(str(os.getpid()))
+        # Let server_state read the live pid, but make the shared lock attempt fail in each command.
+        self.assert_lock_refused(desk, [sys.executable, "-c", textwrap.dedent("""
+            import fcntl
+            from hansa.cli import main
+            flock = fcntl.flock
+            def ask(file, flags):
+                if flags & fcntl.LOCK_SH and str(file.name).endswith('/serve.lock'):
+                    raise OSError('locking unavailable')
+                return flock(file, flags)
+            fcntl.flock = ask
+            main()
+        """)])
+
+    def test_own_linked_state_folder_needs_the_list_even_while_running(self):
+        state = self.desk.state_dir.rename(self.tmp / "state-on-another-disk")
+        self.desk.state_dir.symlink_to(state, target_is_directory=True)
+        with cli.hold_server_lock(self.desk):
+            self.assertIn("server already running", self.say("up"))
+            up.desks_file().unlink()
+            self.assert_lock_refused(self.desk)
+
+    def test_unlisted_desk_needs_its_own_account_on_both_the_folder_and_lock(self):
+        up.desks_file().unlink()
+        lstat = Path.lstat
+
+        def other_owner(path):
+            st = lstat(path)
+            if path == foreign:
+                return types.SimpleNamespace(st_mode=st.st_mode, st_nlink=st.st_nlink, st_uid=os.getuid() + 1)
+            return st
+
+        with cli.hold_server_lock(self.desk):
+            for foreign in (self.desk.state_dir, self.desk.state_dir / "serve.lock"):
+                with self.subTest(foreign=foreign), unittest.mock.patch.object(Path, "lstat", other_owner):
+                    self.assertIn("has not started", self.up_refusal())
+        # The same file still names this live process, but the lock has been released.
+        self.assertIn("has not started", self.up_refusal())
 
     def test_relative_xdg_state_home_cannot_list_a_desk_from_itself(self):
         here = Path.cwd()
