@@ -79,7 +79,9 @@ under [The principal](who-changes-what.md#the-principal). An entry that would st
 every worker is refused on saving, each with its reason: the home folder,
 the desk, a lane's repository, a folder on the `PATH`, the system's programs
 and libraries (`/usr/lib`, `/etc` and the like), hansa's own folder and its
-output relay's file, Homebrew's `Cellar`, `opt` and `Caskroom`, `~/.config`,
+output relay's file, Homebrew's `Cellar`, `opt` and `Caskroom` under
+`/opt/homebrew` and `/usr/local` (on Linux also under
+`/home/linuxbrew/.linuxbrew`), `~/.config`,
 `~/.local`, `~/.cache` (and `~/Library` on macOS), the temporary folder, the
 desk's worktrees folder or a lane's worktree, or a folder above any of them,
 and `/dev` or anything in it; a file or folder inside one of the others,
@@ -497,8 +499,8 @@ complete list: hansa cannot see what the account's own shell, git or tools name
 in plain folders of the home folder (a conda install, a git hooks folder, a
 file its shell sources), so do not list such a folder.
 
-Where programs are installed: the Homebrew prefix (`/opt/homebrew`,
-`/home/linuxbrew/.linuxbrew`, wherever `brew` is), `/opt/local`, `/opt/X11`,
+Where programs are installed: the Homebrew prefixes (`/opt/homebrew`, on Linux
+also `/home/linuxbrew/.linuxbrew`, and wherever `brew` is found), `/opt/local`, `/opt/X11`,
 `/usr`, `/Applications`, `/Library`, `/nix`, `/snap`, `/var/lib`, and where
 `claude`, `git`, `srt`, `node`, `tmux`, hansa and its python really live: each
 one's install folder, what is inside it and the folders above it; for hansa,
