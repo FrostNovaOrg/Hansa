@@ -2,7 +2,7 @@
 
 ## Responsibility
 
-Installing and bringing a desk up: the installer and the launcher, the package's identity (build, shipped files, dropped session variables), the installation check, the account's list of desks, the saved starts of server and coordinator and their restart (`hansa up`, in tmux or not), the menu, the mod (status line, idle compaction, daily clear, model and effort), and, on Linux, commands as the desk's account. The coordinator's start itself is [cli](cli.md)'s (`cmd_coordinator`); hearing is [notify](notify.md)'s.
+Installer, launcher, build, shipped files, dropped session variables, installation check, desk list, saved server and coordinator starts, restart (`hansa up`, with or without tmux), menu, mod (status line, idle compaction, daily clear, model and effort) and Linux account switching. [cli](cli.md)'s `cmd_coordinator` starts the coordinator. [notify](notify.md) handles hearing.
 
 ## Where to enter
 
@@ -18,7 +18,8 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 
 ## Traps
 
-- A restart checks recorded programs before replay. Desktop sessions skip both replay and checks. Record and replay new options together.
+- `up` and `ping` use records only on listed desks. A first manual `serve` sets the coordinator record aside before listing.
+- Check programs before replay. Desktop sessions skip both. Record and replay new options together.
 - The mod is loaded only into the coordinator's session; workers never get it. Its tests run in Claude Code's kit (`tests/test_mod.py`).
 - A new file under `hansa/` ships only if `shipped` says so.
 - On macOS a desk belongs to whoever runs hansa; the account switch is Linux's alone.
@@ -40,7 +41,7 @@ Installing and bringing a desk up: the installer and the launcher, the package's
 - to change what `hansa up` starts, or `--all` visits: `hansa/up.py::desk_up`, `hansa/up.py::all_desks_up`
 - to change how the server comes back (record, options, log, pane): `hansa/up.py::record_start`, `hansa/up.py::server_up`
 - to change which conversation the coordinator resumes: `hansa/up.py::restart_plan`, `hansa/up.py::conversation_plan`
-- to change what `hansa up` refuses to start: `hansa/up.py::recorded_start_problem`
+- startup checks: `hansa/up.py::desk_listing`, `hansa/cli.py::cmd_serve`, `hansa/up.py::recorded_start_problem`
 - to change what `hansa up` says outside a desk, or its menu: `hansa/up.py::no_desk_text`, `hansa/cli.py::cmd_up`
 - to change what a start records: `hansa/up.py::record_coordinator`, `hansa/up.py::record_session`
 - to change what `hansa notify on` and `hansa explain notify` say: `hansa/up.py::notify_on_line`, `hansa/views.py::explain_text`

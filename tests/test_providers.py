@@ -3946,6 +3946,7 @@ class ProviderTest(DeskCase):
                 self.assertNotIn("rest_ended", self.desk.provider_state()["claude"]["check"])
 
     def test_ping_runs_the_program_the_serve_start_recorded_not_this_shells(self):
+        self.assertEqual(up.list_desk(self.desk), "")
         self.ping_provider()
         failing = self.tmp / "shell-claude"
         failing.write_text("#!/bin/sh\necho 'not logged in'\n")
@@ -3957,16 +3958,28 @@ class ProviderTest(DeskCase):
         self.assertIn(str(self.tmp / "claude"), lines[0])
         self.assertIn(str(failing), lines[0])
 
+    def test_ping_ignores_an_unlisted_desks_recorded_program(self):
+        self.ping_provider()
+        marker, recorded = self.tmp / "ran", self.tmp / "saved-claude"
+        recorded.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n")
+        recorded.chmod(0o755)
+        self.record_start_with(recorded)
+        said = self.hansa("ping", "mimo")
+        self.assertFalse(marker.exists())
+        self.assertEqual(said, "mimo: ok - fake-model\n")
+
     def test_ping_without_a_start_record_uses_this_shells_program_and_says_nothing_else(self):
         self.ping_provider()
         self.assertEqual(self.hansa("ping", "mimo"), "mimo: ok - fake-model\n")
 
     def test_ping_with_a_start_record_of_this_shells_program_says_nothing_else(self):
+        self.assertEqual(up.list_desk(self.desk), "")
         self.ping_provider()
         self.record_start_with(self.tmp / "claude")  # setUp's HANSA_CLAUDE names it too
         self.assertEqual(self.hansa("ping", "mimo"), "mimo: ok - fake-model\n")
 
     def test_ping_with_a_start_record_that_keeps_no_environment_uses_this_shells_program(self):
+        self.assertEqual(up.list_desk(self.desk), "")
         self.ping_provider()
         write_json(self.desk.state_dir / "serve-start.json", {"options": {}})
         self.assertEqual(self.hansa("ping", "mimo"), "mimo: ok - fake-model\n")

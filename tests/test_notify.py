@@ -418,6 +418,7 @@ class NotifyTest(DeskCase):
 
     def test_hansa_serve_says_once_at_start_that_it_runs_in_a_claude_code_session(self):
         import hansa.web as web
+        self.assertEqual(up.list_desk(self.desk), "")
 
         class Once:  # one round, then Ctrl+C
             def __init__(self, desk):

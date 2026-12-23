@@ -690,8 +690,9 @@ class MenuTest(unittest.TestCase):
         terminal.key.side_effect = ["\x1b[B", " ", "\x1b[A", "s", ".", "a", "a", "s", ".", None, "r", "q"]
         with patch.object(menu, "Terminal", return_value=terminal), \
                 patch.object(menu.shutil, "get_terminal_size", return_value=os.terminal_size((200, 24))), \
-                contextlib.redirect_stdout(io.StringIO()):
-            menu.run("en")
+                patch.object(sys.stdin, "isatty", return_value=True), contextlib.redirect_stdout(io.StringIO()) as out:
+            out.isatty = lambda: True
+            self.assertEqual(cli.main(["menu", "--lang", "en"]), 0)
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertEqual(calls, [["--desk", str(d.root), "up"] for d in (self.second, self.first)])
         screens = [call.args[0] for call in terminal.write.call_args_list]

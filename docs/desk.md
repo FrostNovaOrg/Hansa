@@ -1294,8 +1294,10 @@ The visible not-read warning says that while the list holds an entry containing
 `()[]{}*?\`, hansa starts no worker, verifier or coordinator until it is changed here.
 
 `hansa ping [PROVIDER]` sends a tiny request through one provider, or all when
-omitted. From a shell it uses the `claude` program the recorded `hansa serve`
-start used, and says when that differs from the one the shell would find.
+omitted. On a [listed desk](#starting-the-server-and-the-coordinator-again) it
+uses the `claude` program the recorded `hansa serve` start used, and says when
+that differs from the one the shell would find. On an unlisted desk it ignores
+the start record and uses the shell's program.
 Provider diagnostics in `hansa ping`, `hansa status` and `hansa explain provider`
 show control characters as visible escapes.
 
@@ -1397,9 +1399,26 @@ For first startup and the alternative without tmux, follow
 describes saved starts, port selection and restoring sessions.
 
 Run `hansa up` in a desk, or name it with `hansa --desk DIR up` or `HANSA_DESK`.
-If the named folder is not a desk, hansa refuses it and starts nothing; it does
-not fall back to the account's desk list.
-It starts the server as it last ran, then the coordinator's session as it last
+If the named folder is not a desk, hansa refuses it and starts nothing.
+`hansa up` starts only desks on this account's list. `hansa init` and
+`hansa example` put new desks there. A link to a listed folder counts as the
+same desk. A new path, a different machine or `hansa desks --forget` means
+you need to start the server by hand once. Check the list path in the
+message if your shells use different values of `XDG_STATE_HOME`. If the list
+cannot be read, `hansa up` reports why and starts nothing. If an unlisted
+desk's server already runs, it shows the pid and starts nothing else.
+
+**Starting an unlisted desk with `hansa serve` by hand trusts the folder.**
+Its settings and start records can run commands outside the sandbox, including
+the alert command in `settings.json` even on a desk with no start records.
+Only if you know where the desk came from, run `hansa --desk DIR serve` in
+a terminal of your own. An agent's session or a run cannot make this first
+start. Before listing the desk, the server records its own start and renames
+any `.hansa/coordinator-start.json` to `coordinator-start.json.saved` in the
+same folder, adding a number if needed to keep earlier copies. It prints
+the new name. You can then use `hansa up`.
+
+On a listed desk, `hansa up` starts the server as it last ran, then the coordinator's session as it last
 started ([below](#the-coordinators-session)). A running server, including a busy or stuck
 one, is left running and its pid is shown. It does not arrange startup at boot,
 or stop or restart a running server or session.
@@ -1422,9 +1441,9 @@ tmux's own directory is saved by server name (`-L`), so tmux can recreate the
 directory after a reboot; a custom socket keeps its path (`-S`). A manual
 foreground `hansa serve --port N` works as before and updates this record.
 A start that cannot bind the page (a port in use, a mistyped `--host`, a port
-the system refuses) saves nothing, so `hansa up` still starts the server as it
-last ran; it exits with one line giving the host, the port and the system's
-words, and for a port in use, how to pick another.
+the system refuses) leaves the records and the desk list as they were. It
+exits with one line giving the host, the port and the system's words, and for
+a port in use, how to pick another.
 `hansa serve` is the dispatcher and web server that `hansa up` runs.
 The command path keeps links to the installation, so switching such a link
 makes future starts use the new installation.
@@ -1434,8 +1453,7 @@ restart. It skips the [desktop app session's record](#desktop-session)
 because only the app can start that session. It treats session names and
 folders literally (tmux itself replaces `:` and `.` with `_` in session names)
 and ignores a saved tmux location unless it gives a session name and either
-`-L NAME` or `-S PATH`. For the records it checks,
-`hansa up` starts a recorded program only when it is hansa's or claude:
+`-L NAME` or `-S PATH`. In the records it checks,
 the `bin/hansa` that `serve-start.json` or `coordinator-start.json` names must
 be the same file as the running hansa's own, or as one the account's list of
 desks names (only a hansa writes that list, each server start and `hansa init`
@@ -1452,11 +1470,11 @@ the program a session's recorded words name must be that claude, as
 included, and says in one sentence which record names what, for example
 `hansa up started nothing on DESK: in .../serve-start.json, the hansa it names
 (PATH) is not a hansa installation this account runs (this one, PATH, or one on
-the account's list of desks)`. So a record written in a desk's folder (a
-look-alike desk in `notes/`, say) cannot have `hansa up` run a program of its
-own.
+the account's list of desks)`. These checks still apply if someone replaces
+the folder at a listed path. They cannot vouch for every program the saved
+environment or settings can run. Keep only trusted desks at listed paths.
 
-So `hansa up` from cron (an `@reboot` line), over ssh or after the machine
+On a listed desk, `hansa up` from cron (an `@reboot` line), over ssh or after the machine
 restarted starts a claude installed at `~/.local/bin/claude` even when that
 shell's `PATH` lacks the folder: the server and the session run with the saved
 variables. A claude installed anywhere else must be found by the shell that runs
@@ -1554,7 +1572,7 @@ names one. Each is started by its own installation with
 to have `up`, nothing starts there and hansa prints the last server command
 instead. `hansa init` puts the new desk on this account's list, stopped. If the
 list cannot be read or written, init still makes the desk and warns in one line;
-its first server start (`hansa up` in the desk) tries to list it again. With
+its first server start (`hansa serve` by hand in the desk) tries to list it again. With
 `init --user`, listing runs as the desk's account, as a server start does.
 Each desk's runs are kept from the other listed desks and from the list itself
 ([sandbox.md](sandbox.md#what-workers-and-verifiers-may-touch)).
@@ -2199,14 +2217,22 @@ Copy everything (settings, `tasks/`, `events.jsonl`, `asks.json`, `notes/`, `lan
 The [intent records](tasks.md#goals-and-product-decisions) keep goals and decisions,
 including their reasons, replacements and outcomes.
 
+### Bringing the desk to another machine
+
 On the new machine, install the tools, run `hansa doctor`. Logins are per machine: run `claude auth login`. The
 coordinator's conversation stays behind. Changed paths: `hansa lane set` cannot change `repo`; cancel or close the
 lane's tasks, then `hansa lane remove L`, then `hansa lane add L --repo NEW_PATH`, then queue the tasks again
 ([a lane's repository moved or renamed](#a-lanes-repository-moved-or-renamed)); check `write`, `env` and `config_dir`.
 A copied repository needs `git worktree prune`.
 
-`hansa up` starts the server, lists the desk for this account, and says how to start the coordinator. Run `hansa lane try
-L` per lane, then `hansa resume`. Success: `hansa status` and `hansa desks` show your tasks and requests.
+After moving, copying or restoring a desk, even at a new path on the same
+machine, start it only if you trust the folder. Run `hansa --desk DIR serve`
+once by hand in your own terminal to list it for this account. Leave it running
+and use `hansa --desk DIR up` in another terminal for the coordinator. If the
+old coordinator's start record came with the folder, the server keeps it
+[under a new name](#starting-the-server-and-the-coordinator-again).
+Use `hansa up` in the desk for later starts. Run `hansa lane try L` per lane,
+then `hansa resume`. Check that `hansa status` and `hansa desks` show your tasks and requests.
 
 ## Hearing from hansa
 
