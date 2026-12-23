@@ -21,7 +21,7 @@ The bench's settings (`bench` in the settings), its private state under `.hansa/
 
 ## Dependencies
 
-`hansa/bench/archive.py`, `hansa/bench/probes.py` and `hansa/bench/vm.py` import nothing of hansa; `archive` is installed alone in the guest. `manage` and `snapshot` import `desk`; `snapshot` also imports `run` and `attach`. `run` and `cli` import the bench inside functions only; nothing outside the bench imports it at load.
+`hansa/bench/archive.py`, `hansa/bench/probes.py` and `hansa/bench/vm.py` import nothing of hansa; `archive` is installed alone in the guest. `manage` uses the desk checked by `hansa/cli.py::_prepare_start`. `snapshot` imports `desk`, `run` and `attach`. `run` and `cli` import the bench inside functions only; nothing outside the bench imports it at load.
 
 ## Traps
 

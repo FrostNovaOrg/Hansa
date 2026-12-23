@@ -1354,6 +1354,7 @@ class ServerTest(DeskCase):
                     at = now() - stopped
                     with unittest.mock.patch("hansa.desk.now", return_value=at):
                         desk = init_desk(self.tmp / f"restart-{command}-{stopped}", str(self.repo), "a")
+                        self.assertEqual(up.list_desk(desk), "")
                         tid = desk.new_task("Saved just before the stop")
                     with unittest.mock.patch.object(self, "desk", desk):
                         p, sock = self.session()

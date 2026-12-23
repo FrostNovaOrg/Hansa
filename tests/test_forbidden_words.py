@@ -2011,11 +2011,12 @@ class ForbiddenWordsTest(DeskCase):
         self.assertNotIn("b", self.desk.settings()["lanes"])
 
     def test_a_desk_moved_under_a_pattern_character_starts_no_run_and_no_coordinator(self):
-        from hansa import run
+        from hansa import run, up
         moved = (self.tmp / "a[1]").resolve() / "desk"
         moved.parent.mkdir()
         shutil.move(str(self.desk.root), str(moved))
         self.desk = Desk(moved)
+        self.assertEqual(up.list_desk(self.desk), "")
         tid = self.desk.new_task("Add hello.txt")
         m = self.settle(Dispatcher(self.desk), tid)
         self.assertEqual(m["state"], "failed", m)

@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hansa import cli, web
+from hansa import cli, up, web
 from hansa.bench import image, vm
 from hansa.desk import Desk, default_settings, validate
 from tests.bench.test_6 import KEY
@@ -31,7 +31,11 @@ class BenchManagementTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.desk = desk_at(temporary.name)
+        self.desk = desk_at(Path(temporary.name) / "desk")
+        state = patch.dict(os.environ, XDG_STATE_HOME=str(Path(temporary.name) / "state"))
+        state.start()
+        self.addCleanup(state.stop)
+        self.assertEqual(up.list_desk(self.desk), "")
         self.calls, self.fail_action, self.status = [], "", "Stopped"
         # Lima's download, faked: the recipe names IMAGE's bytes; a start without them in the private cache downloads.
         self.cache = Path(temporary.name) / "account-cache"  # the account's own cache folder, never the real one
@@ -105,6 +109,25 @@ class BenchManagementTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             cli.main(["--desk", str(self.desk.root), "bench", action, *args])
         return out.getvalue()
+
+    def test_unknown_desk_cannot_start_its_own_vm_but_can_check_status_and_turn_it_off(self):
+        self.command("build")
+        up.desks_file().unlink()
+        private = self.desk.state_dir / "bench"
+        boot = private / "boot"
+        boot.write_text("#!/bin/sh\ntouch started\n")
+        boot.chmod(0o755)
+
+        def selftest(machine):
+            subprocess.run([str(machine.private / "boot")], cwd=private, check=True)
+            return {"status": "incomplete"}
+
+        with patch("hansa.bench.selftest.run", selftest), self.assertRaises(SystemExit) as refused:
+            self.command("selftest")
+        self.assertFalse((private / "started").exists())
+        self.assertIn("has not started", str(refused.exception))
+        self.assertIn("bench: off", self.command("status"))
+        self.assertIn("bench: off", self.command("off"))
 
     def test_page_preserves_bench(self):
         self.assertFalse(default_settings()["bench"]["enabled"])

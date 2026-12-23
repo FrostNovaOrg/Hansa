@@ -2351,6 +2351,7 @@ class SandboxTest(DeskCase):
         moved = self.tmp / "Work (2024) x" / "desk"
         shutil.move(str(self.desk.root), str(moved))
         self.desk = Desk(moved)
+        self.assertEqual(up.list_desk(self.desk), "")
         tid = self.desk.new_task("Add hello.txt")
         m = self.settle(Dispatcher(self.desk), tid)
         self.assertEqual(m["state"], "failed", m)

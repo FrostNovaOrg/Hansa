@@ -418,6 +418,7 @@ class NotifyTest(DeskCase):
 
     def test_hansa_serve_says_once_at_start_that_it_runs_in_a_claude_code_session(self):
         import hansa.web as web
+        self.assertEqual(up.list_desk(self.desk), "")
 
         class Once:  # one round, then Ctrl+C
             def __init__(self, desk):
@@ -1854,6 +1855,7 @@ class NotifyTest(DeskCase):
     def test_coordinator_refuses_account_state_paths_that_would_leave_the_key_open(self):
         for name, why in (("state[1]", "read as a pattern"), ("state), next", "more than one")):
             with self.subTest(name=name), unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / name)}):
+                self.assertEqual(up.list_desk(self.desk), "")
                 r = self.echo_coordinator()
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(why, r.stderr)
@@ -2172,6 +2174,7 @@ class NotifyTest(DeskCase):
         old = os.umask(0o002)
         try:
             desk = init_desk(self.tmp / "old desk")
+            self.assertEqual(up.list_desk(desk), "")
             desk.root.chmod(0o775)
             with unittest.mock.patch.object(self, "desk", desk):
                 argv, _, said = self.start_with_mod()
@@ -3309,6 +3312,8 @@ class NotifyTest(DeskCase):
         runuser.write_text(runuser.read_text().replace("os.execvp", f"os.environ['HOME'] = {str(owner_home)!r}\nos.execvp"))
         with unittest.mock.patch.dict(os.environ, {"HOME": str(root_home)}):
             os.environ.pop("XDG_STATE_HOME", None)
+            with unittest.mock.patch.dict(os.environ, HOME=str(owner_home)):
+                self.assertEqual(up.list_desk(self.desk), "")
             started = self.coordinator_as_root({})
         rules = json.loads(started["argv"][started["argv"].index("--settings") + 1])["permissions"]["deny"]
         for home in (owner_home, root_home):

@@ -42,7 +42,7 @@ At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `
 - Tests cap the card's size (`test_the_card_is_no_larger_than_its_limit`) and require every topic there. Details go in `docs/` behind `More: hansa help TOPIC`.
 - Topics cannot match or prefix a command, lane subcommand, explain target or their plurals.
 - Only hooks (`hansa/cli.py::HOOK_COMMANDS`) are allowed among hidden commands from Claude Code shells. Add new hidden commands and callers to `HIDDEN_COMMANDS`.
-- As root on a Linux desk owned by an ordinary account, a command reruns as the owner (`hansa/cli.py::_as_desk_account`), root passing a `--file`'s text; except `hansa bench run` and those `main` lists before that call.
+- On Linux, root reruns commands as the desk owner (`hansa/cli.py::_as_desk_account`), passing a `--file`'s text. Exceptions are a worker's `hansa bench run` and those `main` lists before that call.
 
 ## Parts of the file
 

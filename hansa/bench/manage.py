@@ -12,7 +12,6 @@ import subprocess
 import tarfile
 import tempfile
 
-from ..desk import Desk
 from . import image
 from .vm import INSTANCE, VM, LimaCalledProcessError, LimaTimeoutExpired
 
@@ -162,7 +161,7 @@ def build(machine, deadline, desk):
 
 
 def command(a):
-    desk, action = Desk.find(a.desk), a.bench_command
+    desk, action = a.start_desk, a.bench_command
     try:
         if action != "status":
             with (nullcontext() if action == "off" else exclusive(desk)):

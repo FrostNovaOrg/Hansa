@@ -156,6 +156,7 @@ class DeskCase(unittest.TestCase):
                           XDG_STATE_HOME=str(self.tmp / "state"),  # serve never writes the account's real desk list
                           XDG_RUNTIME_DIR=str(self.tmp))  # the inboxes' folder (notify.socket_path), not the account's
         self.desk = init_desk(self.tmp / "desk", str(self.repo), "a")
+        self.assertEqual(up.list_desk(self.desk), "")  # as hansa init does before ping or coordinator
         # free space as the tests set it (self.free, in bytes, or by path: self.free_at), never the machine's: hansa
         # serve starts nothing new under the desk's floor of free space (hansa/disk.py). The volumes' size: self.total
         # (None: not known)
