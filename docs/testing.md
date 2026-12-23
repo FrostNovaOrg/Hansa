@@ -95,6 +95,13 @@ hook has done what the test then reads. Hold such a call with a promise the test
 resolves itself, as `holdClear` in `hansa/mod/tests/register.test.ts` does, and
 look at what happened from the test's body, after awaiting what it waits for.
 
+The kit gives each test 5 seconds of real time. With the status line on (`lined`
+in that file) the mod reads the summary again every 15 seconds of the test's
+clock, and each read costs real milliseconds, more on a loaded machine; the
+clock runs every one of them, moved by `advance` or by `set`. A test with the
+line moves the clock by minutes; one that needs hours starts with `setup`, which
+has no line and no such timer.
+
 ## Bench test clocks and connections
 
 The lifecycle tests replace `selftest.time`, rather than `selftest.time.sleep`:
