@@ -61,7 +61,8 @@ class BenchManagementTest(unittest.TestCase):
 
     def run_command(self, command, **options):
         self.calls.append(command)
-        self.assertTrue(0 < options["timeout"] <= (3600 if "--name=" + vm.INSTANCE in command else 900))
+        long_step = "--name=" + vm.INSTANCE in command or command[-1].endswith("/provision.sh")
+        self.assertTrue(0 < options["timeout"] <= (3600 if long_step else 900))
         if self.fail_action and self.fail_action in command:
             raise subprocess.CalledProcessError(1, command)
         private = Path(options["env"]["HOME"])
@@ -159,20 +160,32 @@ class BenchManagementTest(unittest.TestCase):
             self.assertTrue(web._save_settings(self.desk, {"settings": {**settings, "bench": changed}})["ok"])
         self.assertEqual(self.desk.settings()["bench"], settings["bench"])
 
-    def test_first_build_allows_twenty_minute_download(self):
+    def slow_build(self, action, provision_seconds):
         now, call, run = [0], vm.VM._call, self.run_command
         def timed(machine, *args, **kwargs):
             machine.clock = lambda: now[0]
             return call(machine, *args, **kwargs)
         def download(command, **options):
             if "--name=" + vm.INSTANCE in command:
-                if options["timeout"] < 1200:
-                    raise subprocess.TimeoutExpired(command, options["timeout"])
-                now[0] += 1200
+                seconds = 1200
+            elif command[-1].endswith("/provision.sh"):
+                self.assertEqual(options["timeout"], 2400)
+                seconds = provision_seconds
+            else:
+                seconds = 0
+            if options["timeout"] < seconds:
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            now[0] += seconds
             return run(command, **options)
         with patch.object(vm.VM, "_call", timed), patch.object(self, "run_command", side_effect=download):
-            self.command("build")
-        self.assertEqual((now[0], self.desk.settings()["bench"]["build"]), (1200, "ready"))
+            self.command(action)
+        self.assertEqual((now[0], self.desk.settings()["bench"]["build"]), (1200 + provision_seconds, "ready"))
+
+    def test_first_build_allows_twenty_minute_download(self):
+        self.slow_build("build", 0)
+
+    def test_rebuild_allows_provisioning_the_rest_of_the_hour(self):
+        self.slow_build("rebuild", 1800)
 
     def check_redaction_precedes_stderr_cut(self, action, error):
         key = "fixture-secret-" + "k" * 15
@@ -487,12 +500,12 @@ class BenchManagementTest(unittest.TestCase):
 
     def test_provisioning_timeout_says_it_ran_out_of_time(self):
         shown, failure, status = self.provisioning_fails(
-            self.APT, lambda c: subprocess.TimeoutExpired(c, 899.99))
+            self.APT, lambda c: subprocess.TimeoutExpired(c, 3599.99))
         for text in (shown.removeprefix("hansa bench: "), failure):
             self.assertTrue(text.startswith("The guest's installation (contrib/bench/provision.sh) failed: it ran out "
-                                            "of time after 15 minutes during its step 'install packages"), text)
+                                            "of time after 60 minutes during its step 'install packages"), text)
             self.check_lines(text, "E: Failed to fetch chromium_131.deb  Connection timed out")
-        self.assertIn("ran out of time after 15 minutes", status.split("\n")[0])
+        self.assertIn("ran out of time after 60 minutes", status.split("\n")[0])
 
     def test_provisioning_killed_names_memory_only_from_the_kernels_line(self):
         oom = "[  181.2] Out of memory: Killed process 2211 (apt-get) total-vm:912000kB"
