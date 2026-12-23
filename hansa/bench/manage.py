@@ -152,7 +152,7 @@ def build(machine, deadline, desk):
         stream.seek(0)
         machine._call(admin + ["tar", "-xf", "-", "-C", bundle], deadline, stdin=stream)
     try:
-        machine._call(admin + ["sh", bundle + "/provision.sh"], deadline, merged=True)
+        machine._call(admin + ["sh", bundle + "/provision.sh"], deadline, limit=3600, merged=True)
     except (LimaCalledProcessError, LimaTimeoutExpired) as error:
         raise ProvisionFailed(provision_failure(error)) from error
     key = machine._call(admin + ["cat", "/etc/ssh/ssh_host_ed25519_key.pub"], deadline,

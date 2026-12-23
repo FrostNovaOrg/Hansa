@@ -66,8 +66,9 @@ Provisioning, reset's purge and each gateway slot deletion sync guest writes bef
 the VM can be force-stopped. Reset still force-stops first to kill hand-in survivors.
 Provisioning masks `user@<bench uid>.service`: the bench needs no systemd user
 manager, whose delayed shutdown would otherwise leave processes after SSH logout.
-Build and rebuild allow one hour, including the first cloud-image download; their
-initial Lima start may use that hour. Other calls retain their 900-second cap.
+Build and rebuild allow one hour, including the first cloud-image download.
+The initial Lima start and `provision.sh` can each use whatever time remains
+in that hour. Other calls retain their 900-second cap.
 The downloaded system image is kept between rebuilds in the desk's `.hansa/bench-image/`
 (rebuild makes everything else fresh), and each build checks it by computing its sha512 against
 the recipe's digest; a file that does not match is removed and downloaded again. With no kept
