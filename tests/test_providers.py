@@ -3958,15 +3958,19 @@ class ProviderTest(DeskCase):
         self.assertIn(str(self.tmp / "claude"), lines[0])
         self.assertIn(str(failing), lines[0])
 
-    def test_ping_ignores_an_unlisted_desks_recorded_program(self):
+    def test_ping_uses_the_running_servers_recorded_program_even_without_a_usable_list(self):
         self.ping_provider()
-        marker, recorded = self.tmp / "ran", self.tmp / "saved-claude"
-        recorded.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexit 1\n")
-        recorded.chmod(0o755)
-        self.record_start_with(recorded)
-        said = self.hansa("ping", "mimo")
-        self.assertFalse(marker.exists())
-        self.assertEqual(said, "mimo: ok - fake-model\n")
+        up.desks_file().unlink()
+        self.record_start_with(self.tmp / "claude")
+        os.environ["HANSA_CLAUDE"] = str(self.tmp / "missing")
+        with cli.hold_server_lock(self.desk):
+            for damaged in (False, True):
+                with self.subTest(damaged=damaged):
+                    if damaged:
+                        up.desks_file().write_text("[")
+                    lines = self.hansa("ping", "mimo").splitlines()
+                    self.assertIn(str(self.tmp / "claude"), lines[0])
+                    self.assertEqual(lines[-1], "mimo: ok - fake-model")
 
     def test_ping_without_a_start_record_uses_this_shells_program_and_says_nothing_else(self):
         self.ping_provider()

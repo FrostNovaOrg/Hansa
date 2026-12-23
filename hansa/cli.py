@@ -2407,7 +2407,7 @@ def cmd_cost(a):
 
 
 def cmd_ping(a):
-    desk = Desk.find(a.desk)
+    desk = a.start_desk
     providers = connected_providers(desk.settings())
     names = [a.provider] if a.provider else sorted(providers)
     # the program the recorded hansa serve start runs its workers through, which need not be this shell's
@@ -2473,10 +2473,7 @@ def serve_host(given: str) -> str:
 def cmd_serve(a):
     from .web import start_web
     host = serve_host(a.host)
-    desk = Desk.find(a.desk)
-    listed, problem = up.desk_listing(desk)
-    if not listed and session_or_run():  # before reading settings or dropping the session's identity
-        raise SystemExit(problem or up.first_start_message(desk))
+    desk = a.start_desk
     moved = desk_paths_problem(desk, run_homes(), lane_repos(desk.settings()))
     if moved:  # every run it would start would be refused: say it once, here
         raise SystemExit(f"hansa: hansa serve did not start, as no run may start: {moved}")
@@ -2494,10 +2491,10 @@ def cmd_serve(a):
     alert.sweep_runs(desk)  # the folders of alert runs a stopped or killed server left (none runs now: one server)
     up.sweep_turns(desk)  # the turn records of coordinator's sessions whose process is gone (hansa coordinator-turn)
     try:  # a desk whose coordinator only runs hansa notify on gets hansa's card (and its copy) only here
-        bring_card(desk, refresh=listed)
-    except OSError as e:
-        print(f"hansa serve: the desk's card could not be brought up to date ({e.strerror or e})", file=sys.stderr,
-              flush=True)
+        bring_card(desk)
+    except (OSError, UnicodeError) as e:
+        why = getattr(e, "strerror", None) or e
+        print(f"hansa serve: the desk's card could not be brought up to date ({why})", file=sys.stderr, flush=True)
     recorded = views.recorded_port(desk)
     port = first_port = a.port if a.port is not None else recorded or up.DEFAULTS["port"]
     port_note, held_at = "", None
@@ -2521,7 +2518,7 @@ def cmd_serve(a):
                 raise SystemExit(said + "; perhaps another desk's hansa serve holds that port. Start this desk's server "
                                  "on a free port with hansa serve --port N (hansa web then finds it)")
             raise SystemExit(said + ". Nothing was started or recorded" +
-                             (": hansa up starts the server as before" if listed else "."))
+                             (": hansa up starts the server as before" if a.known_desk else "."))
     # how hansa up brings this server back, and this account's list of desks: only a start that bound the page or
     # found its recorded port held (it runs tasks without the page)
     up.record_start(desk, a)
@@ -2670,7 +2667,7 @@ def cmd_coordinator(a):
         raise SystemExit(f"hansa: {word} changes the new session's permissions, tools or settings, so hansa "
                          f"coordinator takes it only from the principal's own terminal; nothing was started")
     clear, rest = _clear_daily(a.rest)
-    desk = Desk.find(a.desk)
+    desk = a.start_desk
     # a run that ends by itself (-p ...): neither refused beside a running session nor recorded as the session's start
     talk = up.interactive(rest)
     theirs = account.desk_account(desk.root)
@@ -3084,10 +3081,10 @@ def cmd_coordinator_cleared(a):
 
 
 def cmd_coordinator_desk(a):
-    desk = Desk.find(a.desk)
     if not a.mod:
-        print(json.dumps(coordinator_desk(desk, a.by, not a.one_off)))
+        print(json.dumps(coordinator_desk(a.start_desk, a.by, not a.one_off)))
         return
+    desk = Desk.find(a.desk)
     try:  # root's start, recorded by the account
         plugin.record_start(desk, json.loads(a.mod), root=True)
         print(json.dumps({}))
@@ -3095,12 +3092,11 @@ def cmd_coordinator_desk(a):
         print(json.dumps({"mod_unrecorded": f"{type(e).__name__}: {e}"}))
 
 
-def bring_card(desk: Desk, starting: bool = False, *, refresh: bool = True) -> list:
+def bring_card(desk: Desk, starting: bool = False) -> list:
     """The desk's card brought up to hansa's, and the copy hansa notify on wrote for a session outside the desk
     with it (up.refresh_copy; starting: hansa coordinator's start). What the start says of that copy: lines."""
     _bring(desk, CARD.read_text(encoding="utf-8"), desk.root / "CLAUDE.md", "card_refreshed")
-    # On a first serve the coordinator record came with the folder. It cannot tell us where to write a copy.
-    return up.refresh_copy(desk, starting=starting) if refresh else []
+    return up.refresh_copy(desk, starting=starting)
 
 
 def _bring(desk: Desk, new: str, dst: Path, event: str, keep_as: str = "") -> None:
@@ -4505,7 +4501,31 @@ def _as_desk_account(a, argv: list) -> None:
     if getattr(a, "file", None):  # root reads it (the account may not be able to) and hands the text over
         text = _text(a)
         raise SystemExit(account.run(theirs, argv, desk.root, input=text, text=True).returncode)
+    if a.cmd == "serve" and session_or_run():
+        # The owner's hansa checks its own list. Pass only this fact through the switch, which drops session variables.
+        os.environ["HANSA_SERVE_FROM_SESSION"] = "1"
     account.switch(theirs, argv, desk.root)
+
+
+def _prepare_start(a) -> None:
+    """Check the desk before even session accounting can read a start record. Use this same Desk for the
+    command, so a link cannot point it at a different folder after the check."""
+    desk = Desk.find(a.desk, optional=a.cmd == "bench" and a.bench_command == "run")
+    a.start_desk = desk
+    if desk is None:  # bench run outside a desk says it needs a worker channel
+        return
+    if a.cmd == "coordinator" and account.desk_account(desk.root):
+        return  # root delegates the check to the owner's coordinator-desk command
+    if a.cmd != "bench" or a.bench_command not in ("status", "off"):
+        problem = up.unknown_desk_problem(desk)
+        if a.cmd == "serve":
+            a.known_desk = not problem
+            if not (os.environ.pop("HANSA_SERVE_FROM_SESSION", "") or session_or_run()):
+                return  # a manual start trusts the folder
+        if problem:
+            raise SystemExit(problem)
+    if notify.session_here():
+        cost.note_session(desk)
 
 
 def _record_reference(value: str) -> str:
@@ -5174,19 +5194,21 @@ def main(argv=None):
                    "called; then totals by what started them. No message text")
     p.epilog = see_more("cost-figures")
     p = add("ping", cmd_ping, "send one tiny request through a provider (or all)")
-    p.description += (". On a listed desk it uses the claude program recorded by hansa serve and says when that "
-                      "differs from this shell's. Without a listed desk or a recorded program it uses this shell's.")
+    p.description += (". The desk must be listed or its server running. It uses the claude program recorded by "
+                      "hansa serve and says when that differs from this shell's. Without a recorded program it "
+                      "uses this shell's.")
     p.add_argument("provider", nargs="?")
     p = add("menu", cmd_menu, "the principal's screen: choose, start and enter this account's desks")
     p.add_argument("--lang", choices=("zh", "en"), help="screen language (default: the shell's locale)")
     p = add("up", cmd_up, "start this desk's server and the coordinator's session again as they last ran; outside "
             "a desk in a terminal, open the principal's menu")
-    p.description += (". Only desks on this account's list can start this way. For a moved or restored desk you "
+    p.description += (". The desk must be on this account's list or its server running. For a moved or restored desk you "
                       "trust, run hansa serve once in a terminal of your own.")
     p.add_argument("--all", action="store_true", help="outside a desk: start every listed desk without the menu")
     p.epilog = see_more("bringing-up")
     p = add("serve", cmd_serve, "run the dispatcher and the web page in the foreground (what hansa up starts)")
-    p.description += (". Starting an unlisted desk trusts its folder and adds it to this account's list. "
+    p.description += (". Starting a desk trusts the whole folder, including its settings and start records, "
+                      "and adds it to this account's list. "
                       "Only do this in a terminal of your own if you know where it comes from.")
     p.add_argument("--host", default=up.DEFAULTS["host"], help="this machine's own address (default 127.0.0.1); "
                    "another one only as outside:ADDRESS, where the page only shows")
@@ -5255,11 +5277,13 @@ def main(argv=None):
     if a.cmd == "coordinator" and ("--help" in rest or "-h" in rest):  # hansa's help, not claude's
         sub.choices["coordinator"].print_help()
         return 0
-    if a.cmd == "bench" and a.bench_command == "run":
-        from .bench.channel import command
-        return command(a) or 0  # workers cannot discover/read a desk, including session accounting
     if a.cmd == "bench":
-        from .bench.manage import command
+        if a.bench_command == "run":
+            from .bench.channel import command
+            if os.environ.get("HANSA_TASK") or os.environ.get("HANSA_BENCH_DIR"):
+                return command(a) or 0  # workers submit to their server without discovering or reading a desk
+        else:
+            from .bench.manage import command
         a.fn = command
     if not getattr(a, "fn", None):
         from . import menu
@@ -5279,12 +5303,11 @@ def main(argv=None):
     if a.cmd not in ("coordinator", "coordinator-turn", "init", "notify", "notify-follow", "up", "desks", "menu",
                      "doctor", "example"):
         _as_desk_account(a, argv)
-    if a.cmd not in ("init", "desks", "menu", "doctor", "example", "coordinator-turn") and notify.session_here():  # run in the coordinator's session: hansa cost counts it by its id
+    if a.cmd in ("ping", "coordinator", "serve", "bench") or (a.cmd == "coordinator-desk" and not a.mod):
+        _prepare_start(a)
+    elif a.cmd not in ("init", "up", "desks", "menu", "doctor", "example", "coordinator-turn") and notify.session_here():
         try:
-            desk = Desk.find(a.desk)
-            # note_session reads the coordinator's start. Don't read it ahead of the startup checks.
-            if a.cmd not in ("up", "serve") or up.desk_listing(desk)[0]:
-                cost.note_session(desk)
+            cost.note_session(Desk.find(a.desk))
         except SystemExit:  # no desk: the command says so itself
             pass
     try:

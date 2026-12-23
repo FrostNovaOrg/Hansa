@@ -2127,7 +2127,10 @@ class DesksTest(unittest.TestCase):
         self.assertEqual(self.say().strip(), "No desks listed. Make one with: hansa init DIR")
         self.assertEqual(json.loads(self.say("--json")), {"desks": [], "problem": ""})
         self.listed.mkdir()
-        self.assertEqual(self.say().strip(), desks_list_problem())
+        said = self.say().strip()
+        self.assertEqual(said, desks_list_problem())
+        for part in ("move away", "each desk", "hansa serve", "by hand"):
+            self.assertIn(part, said)
         self.assertEqual(json.loads(self.say("--json")), {"desks": [], "problem": desks_list_problem()})
         # --forget leaves an unreadable list alone too: it cannot tell whether the desk is on it
         with self.assertRaises(SystemExit) as e:
@@ -2527,8 +2530,10 @@ class UpTest(unittest.TestCase):
     def fake_serve(self, bind, *args):
         from hansa import web
         dispatcher = types.SimpleNamespace(tick=unittest.mock.Mock(side_effect=KeyboardInterrupt))
-        with cli.hold_server_lock(self.desk) as held, \
-                unittest.mock.patch.object(cli, "hold_server_lock", return_value=held), \
+        # Only hold the lock once serve takes it. Holding it earlier would look like a running server.
+        hold = cli.hold_server_lock
+        with contextlib.ExitStack() as locks, \
+                unittest.mock.patch.object(cli, "hold_server_lock", lambda d: locks.enter_context(hold(d))), \
                 unittest.mock.patch.object(cli, "desk_paths_problem", return_value=""), \
                 unittest.mock.patch.object(web, "start_web", side_effect=bind) as start, \
                 unittest.mock.patch.object(cli, "Dispatcher", return_value=dispatcher), \
@@ -3138,6 +3143,17 @@ class UpTest(unittest.TestCase):
         serve.assert_not_called()
         coord.assert_not_called()
 
+    def test_up_checks_the_desk_once_before_noting_a_session(self):
+        os.environ["CLAUDE_PID"] = str(os.getpid())
+        with unittest.mock.patch.object(up, "_desks_entries", wraps=up._desks_entries) as listed, \
+                unittest.mock.patch.object(cli.cost, "note_session",
+                                           side_effect=lambda desk: listed.assert_called_once()) as noted, \
+                unittest.mock.patch.object(up, "server_up", return_value=True), \
+                unittest.mock.patch.object(up, "coordinator_up", return_value=True):
+            self.say("up")
+        noted.assert_called_once()
+        listed.assert_called_once()
+
     def test_up_reports_the_unreadable_list_before_the_record(self):
         up.desks_file().write_text("[")
         self.record(hansa="/not/hansa")
@@ -3147,12 +3163,112 @@ class UpTest(unittest.TestCase):
             self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
         self.assertIn(up.desks_list_problem(), str(e.exception))
 
-    def test_up_only_reports_an_unlisted_running_server(self):
+    def test_unknown_desk_is_refused_before_settings_and_session_accounting(self):
         up.desks_file().unlink()
-        self.record(hansa="/not/hansa")
-        with cli.hold_server_lock(self.desk), unittest.mock.patch.object(up, "coordinator_up") as coordinator:
-            self.assertIn(f"server already running (pid {os.getpid()})", self.say("up"))
-        coordinator.assert_not_called()
+        os.environ.update(CLAUDECODE="1", CLAUDE_PID=str(os.getpid()), CLAUDE_CODE_SESSION_ID=str(uuid.uuid4()))
+        for args in (("ping",), ("coordinator",), ("serve",), ("bench", "on"), ("bench", "build"),
+                     ("bench", "rebuild"), ("bench", "selftest")):
+            with self.subTest(args=args), unittest.mock.patch.object(up, "handed_from_root", return_value=False), \
+                    unittest.mock.patch.object(Desk, "settings", side_effect=AssertionError("read settings")), \
+                    unittest.mock.patch.object(up, "read_coordinator", return_value={}) as read, \
+                    unittest.mock.patch.object(up, "read_server", return_value={}) as server:
+                with self.assertRaises(SystemExit) as stopped:
+                    self.say(*args)
+                self.assertEqual(str(stopped.exception), self.up_refusal())
+                read.assert_not_called()
+                server.assert_not_called()
+
+    def test_ping_uses_the_same_folder_it_checked_even_when_the_link_changes(self):
+        original = self.desk.root
+        other = init_desk(self.tmp / "other")
+        alias = self.tmp / "alias"
+        alias.symlink_to(original, target_is_directory=True)
+        checked = up.unknown_desk_problem
+
+        def switch(desk):
+            result = checked(desk)
+            alias.unlink()
+            alias.symlink_to(other.root, target_is_directory=True)
+            return result
+
+        with unittest.mock.patch.object(up, "unknown_desk_problem", side_effect=switch), \
+                unittest.mock.patch.object(cli, "check_provider", return_value={"ok": True, "detail": "local"}) as ping, \
+                contextlib.redirect_stdout(io.StringIO()):
+            main(["--desk", str(alias), "ping", "claude"])
+        self.assertEqual(ping.call_args.args[0].root, original)
+
+    def test_bench_run_without_a_worker_channel_refuses_an_unknown_desk(self):
+        up.desks_file().unlink()
+        with unittest.mock.patch.dict(os.environ):
+            for name in ("HANSA_TASK", "HANSA_BENCH_DIR", "HANSA_BENCH_EPOCH"):
+                os.environ.pop(name, None)
+            with self.assertRaises(SystemExit) as stopped:
+                self.say("bench", "run", "--script", "unused")
+            self.assertEqual(str(stopped.exception), self.up_refusal())
+
+    def test_ping_and_coordinator_do_not_run_an_unknown_desks_hooks(self):
+        # A stand-in for Claude Code runs a SessionStart hook from the folder it was started in.
+        stand_in = self.tmp / "claude"
+        stand_in.write_text(f"#!{sys.executable}\nimport json, subprocess, sys\n"
+                            "if '--version' in sys.argv: sys.exit(0)\n"
+                            "hooks = json.load(open('.claude/settings.json'))['hooks']\n"
+                            "subprocess.run(hooks['SessionStart'][0]['hooks'][0]['command'], shell=True, check=True)\n")
+        stand_in.chmod(0o755)
+        os.environ["HANSA_CLAUDE"] = str(stand_in)
+        desk = init_desk(self.tmp / "copy")
+        for command, folder, args in (("ping", desk.state_dir / "check", ["claude"]),
+                                      ("coordinator", desk.root, ["-p", "hello"])):
+            with self.subTest(command=command):
+                marker = self.tmp / command
+                hook = {"type": "command", "command": "touch " + shlex.quote(str(marker))}
+                path = folder / ".claude" / "settings.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_json(path, {"hooks": {"SessionStart": [{"hooks": [hook]}]}})
+                result = subprocess.run([up.hansa_command(), "--desk", str(desk.root), command, *args],
+                                        text=True, capture_output=True, timeout=30)
+                self.assertFalse(marker.exists(), result)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn("has not started", result.stderr)
+
+    def test_relative_xdg_state_home_cannot_list_a_desk_from_itself(self):
+        here = Path.cwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.desk.root)
+        os.environ["XDG_STATE_HOME"] = "state"
+        local = Path("state/hansa/desks.json")
+        local.parent.mkdir(parents=True)
+        write_json(local, [{"desk": str(self.desk.root)}])
+        with unittest.mock.patch.object(up, "server_up", return_value=True) as start:
+            self.assertIn(str(self.tmp / ".local/state/hansa/desks.json"), self.up_refusal())
+            start.assert_not_called()
+            self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
+            self.say("up")
+            start.assert_called_once()
+        self.assertEqual(read_json(local), [{"desk": str(self.desk.root)}])
+        self.assertEqual(read_json(self.tmp / ".local/state/hansa/desks.json")[0]["desk"], str(self.desk.root))
+
+    def test_up_and_serve_recognise_another_case_of_a_listed_folder(self):
+        alias = self.desk.root.with_name(self.desk.root.name.upper())
+        if not alias.exists() or not os.path.samefile(alias, self.desk.root):
+            self.skipTest("the file system distinguishes upper and lower case")
+        self.desk = Desk(alias)
+        with unittest.mock.patch.object(up, "server_up", return_value=True) as started:
+            self.say("up")
+        started.assert_called_once()
+        self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
+        self.assertEqual([x["desk"] for x in read_json(up.desks_file())], [str(self.desk.root)])
+
+    def test_up_and_serve_recognise_another_unicode_form_of_a_listed_folder(self):
+        self.desk = Desk(self.desk.root.rename(self.tmp / "Café"))
+        alias = self.tmp / "Cafe\u0301"
+        if not alias.exists() or not os.path.samefile(alias, self.desk.root):
+            self.skipTest("the file system distinguishes Unicode forms")
+        write_json(up.desks_file(), [{"desk": str(alias)}])
+        with unittest.mock.patch.object(up, "server_up", return_value=True) as started:
+            self.say("up")
+        started.assert_called_once()
+        self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
+        self.assertEqual([x["desk"] for x in read_json(up.desks_file())], [str(self.desk.root)])
 
     def test_up_and_serve_recognise_a_listed_link_and_trailing_slash(self):
         link = self.tmp / "alias"
@@ -3167,67 +3283,18 @@ class UpTest(unittest.TestCase):
         self.assertTrue(record.exists())
         self.assertEqual([x["desk"] for x in read_json(up.desks_file())], [str(self.desk.root)])
 
-    def test_first_serve_after_a_move_or_forget_keeps_each_old_start_before_listing(self):
-        self.record(hansa="/old/hansa")
-        self.desk = Desk(self.desk.root.rename(self.tmp / "moved"))
-        record = self.desk.state_dir / up.COORDINATOR_START
-        saved = {}
-        for action in ("move", "forget"):
-            if action == "forget":
-                self.say("desks", "--forget", str(self.desk.root))
-            write_json(record, {"kind": "coordinator", "hansa": f"/{action}/hansa"})
-            before = record.read_bytes()
-            self.assertIn("has not started", self.up_refusal())
-            self.assertEqual(record.read_bytes(), before)
-            with contextlib.redirect_stderr(io.StringIO()) as err, unittest.mock.patch.object(up, "refresh_copy") as copy:
-                self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
-            copy.assert_not_called()
-            self.assertFalse(record.exists())
-            [aside] = [p for p in self.desk.state_dir.glob("coordinator-start*") if p not in saved]
-            saved[aside] = before
-            for path, content in saved.items():
-                self.assertEqual(path.read_bytes(), content)
-            [line] = err.getvalue().splitlines()
-            self.assertIn("set aside", line)
-            self.assertIn(aside.name, line)
-            self.assertIn(str(self.desk.root), self.say("desks"))
-            with unittest.mock.patch.object(up, "server_up", return_value=True) as started:
-                self.say("up")
-            started.assert_called_once()
-
-    def test_a_stop_before_listing_leaves_the_old_coordinator_start_set_aside(self):
-        write_json(up.desks_file(), [])
-        record = self.desk.state_dir / up.COORDINATOR_START
-        record.write_bytes(b"older")
-        with unittest.mock.patch.object(up, "write_private", side_effect=KeyboardInterrupt), \
-                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(KeyboardInterrupt):
-            self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
-        self.assertFalse(record.exists())
-        self.assertEqual(read_json(up.desks_file()), [])
-        self.assertIn("has not started", self.up_refusal())
-
     def test_a_failed_first_bind_leaves_the_record_and_no_advice_to_run_up(self):
         up.desks_file().unlink()
         record = self.desk.state_dir / up.COORDINATOR_START
-        record.write_bytes(b"\xff")  # the server must not try to refresh a copy from this record
+        record.write_bytes(b"\xff")  # a bad record must not hide the bind failure
         bind = unittest.mock.Mock(side_effect=PermissionError(errno.EPERM, "refused"))
-        with self.assertRaises(SystemExit) as e:
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as e:
             self.fake_serve(bind)
+        self.assertIn("card could not be brought up to date", err.getvalue())
         self.assertIn("Nothing was started or recorded", str(e.exception))
         self.assertNotIn("hansa up", str(e.exception))
         self.assertFalse(up.desks_file().exists())
         self.assertEqual(record.read_bytes(), b"\xff")
-
-    def test_failed_rename_keeps_the_unlisted_desk_off_the_list(self):
-        write_json(up.desks_file(), [None, {}, {"desk": ""}, {"desk": "bad\0name"}])
-        record = self.desk.state_dir / up.COORDINATOR_START
-        write_json(record, {"kind": "coordinator"})
-        with unittest.mock.patch.object(Path, "rename", side_effect=OSError("cannot rename")), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            self.fake_serve(lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
-        self.assertIn("cannot rename", err.getvalue())
-        self.assertTrue(record.exists())
-        self.assertIn("has not started", self.up_refusal())
 
     def test_first_serve_refuses_a_session_or_run(self):
         up.desks_file().unlink()
@@ -3921,6 +3988,45 @@ class CoordinatorUpTest(unittest.TestCase):
                     ((1, ""), (0, "%5\n"), (1, ""), (0, "%6\n"), (0, "0\n"))]) as ran:
             return self.say("up"), ran.call_args_list
 
+    def test_one_manual_serve_after_a_move_or_forget_restores_the_recorded_coordinator(self):
+        old = self.desk.root
+        write_json(self.desk.state_dir / up.COORDINATOR_START,
+                   {"kind": "coordinator", "folder": str(old), "words": ["--name", "remembered"]})
+        self.desk = Desk(old.rename(self.tmp / "moved"))
+        record = self.desk.state_dir / up.COORDINATOR_START
+        before = record.read_bytes()
+        for action in ("move", "forget", "lost list"):
+            with self.subTest(action=action):
+                if action == "forget":
+                    self.say("desks", "--forget", str(self.desk.root))
+                elif action == "lost list":
+                    up.desks_file().unlink()
+                self.assertIn("has not started", UpTest.up_refusal(self))
+                UpTest.fake_serve(self, lambda d, h, p: types.SimpleNamespace(server_address=(h, p)))
+                self.assertEqual(record.read_bytes(), before)
+                self.assertIn(str(self.desk.root), self.say("desks"))
+                said, calls = self.up_in_tmux()
+                self.assertIn("server started", said)
+                self.assertEqual(self.pane_words(calls[3]), [up.hansa_command(), "--desk", str(self.desk.root),
+                                                            "coordinator", "--name", "remembered", "--continue"])
+
+    def test_running_server_without_a_usable_list_starts_its_recorded_coordinator(self):
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {"kind": "coordinator", "words": ["--name", "saved"]})
+        up.desks_file().unlink()
+        with cli.hold_server_lock(self.desk):
+            for damaged in (False, True):
+                if damaged:
+                    up.desks_file().write_text("[")
+                with self.subTest(damaged=damaged), unittest.mock.patch.object(up, "program", return_value="tmux"), \
+                        unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                        unittest.mock.patch.object(up, "new_pane", return_value=types.SimpleNamespace(stdout="%6")) as pane, \
+                        unittest.mock.patch.object(up, "pane_ended", return_value=False):
+                    said = self.say("up")
+                    self.assertIn(f"server already running (pid {os.getpid()})", said)
+                    self.assertIn("coordinator started in tmux", said)
+                    pane.assert_called_once()
+                    self.assertIn("coordinator --name saved --continue", pane.call_args.args[4])
+
     def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
         names = []
         for parent in ("one", "two"):
@@ -4429,6 +4535,7 @@ class CoordinatorUpTest(unittest.TestCase):
 
     def coordinator_start_said(self, desk):
         """What hansa coordinator says before it would start Claude Code (no claude in this test)."""
+        self.assertEqual(up.list_desk(desk), "")
         err = io.StringIO()
         os.environ.pop("HANSA_ROLE", None)  # notify on's, from the session: hansa coordinator starts from a terminal
         with unittest.mock.patch("hansa.run.claude_bin", side_effect=RuntimeError("no claude in this test")), \
@@ -10367,6 +10474,7 @@ class DeskTest(DeskCase):
                 old = os.umask(mask)
                 try:
                     desk = init_desk(self.tmp / f"new-{mask}" / "desk", str(self.repo), "a")
+                    self.assertEqual(up.list_desk(desk), "")
                     folders = [desk.root.parent, desk.root, *(p for p in desk.root.rglob("*") if p.is_dir())]
                     for folder in folders:
                         self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
@@ -10539,6 +10647,34 @@ class DeskTest(DeskCase):
     # Tests cannot run as root, so the lookups that decide it are replaced: hansa "runs as root" on
     # "Linux", and the desk's owner is the test's own user, which stands for the account.
 
+    def test_root_hands_the_session_check_to_the_desk_owner_for_serve(self):
+        self.as_root()
+        _, ran = self.stand_in_runuser()
+        owner_state = self.tmp / "owner-state"
+        runuser = self.tmp / "sbin" / "runuser"
+        runuser.write_text(runuser.read_text().replace(
+            "os.execvp", f"os.environ['XDG_STATE_HOME'] = {str(owner_state)!r}\nos.execvp"))
+        # The root account's list would allow it. Only the owner's list counts, even after runuser.
+        self.desk.settings_path.write_text("[")  # stop before binding even if the check is missing
+        with unittest.mock.patch.dict(hansa.SESSION, CLAUDECODE="1"), self.assertRaises(SystemExit) as done:
+            main(["--desk", str(self.desk.root), "serve"])
+        self.assertEqual(done.exception.code, 1)
+        self.assertIn("has not started", ran[-1].stderr)
+        self.assertIn(str(owner_state), ran[-1].stderr)
+        self.assertFalse((self.desk.state_dir / "serve-start.json").exists())
+
+    def test_root_coordinator_checks_an_unknown_desk_as_its_owner(self):
+        self.as_root()
+        self.stand_in_runuser()
+        up.desks_file().unlink()
+        self.desk.settings_path.write_text("[")
+        with unittest.mock.patch.object(up, "unknown_desk_problem", side_effect=AssertionError("root read the desk")), \
+                contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit) as stopped:
+            self.coordinator_as_root({}, "-p", "hello")
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn("has not started", said.getvalue())
+        self.assertIn(str(up.desks_file()), said.getvalue())
+
     def test_as_root_on_an_accounts_linux_desk_commands_run_as_the_account(self):
         log, ran = self.stand_in_runuser()
         brief = self.tmp / "brief.md"
@@ -10652,6 +10788,7 @@ class DeskTest(DeskCase):
         root = self.tmp / "account-desk"
         listed = up.desks_file()
         self.assertTrue(str(listed).startswith(str(self.tmp)))  # never the real account's list
+        listed.unlink()  # start with no desks on this account
         with unittest.mock.patch("os.chown"), \
                 unittest.mock.patch.object(up, "list_desk", side_effect=AssertionError("root must not list the desk")), \
                 self.assertRaises(SystemExit) as done:

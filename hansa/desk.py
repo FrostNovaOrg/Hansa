@@ -3490,7 +3490,11 @@ def lane_repos(s: dict) -> list:
 def desks_file(*, env=None) -> Path:
     """The account's list of desks: init and each server start list the desk, and hansa up starts them."""
     env = os.environ if env is None else env
-    return Path(env.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hansa" / "desks.json"
+    # A relative state home would let the current folder supply its own list of trusted desks.
+    state = Path(env.get("XDG_STATE_HOME") or "")
+    if not state.is_absolute():
+        state = Path.home() / ".local" / "state"
+    return state / "hansa" / "desks.json"
 
 
 def server_desks_file(desk: Desk) -> Path | None:
@@ -3590,7 +3594,8 @@ def _desks_entries(*, listed: Path | None = None) -> tuple:
         why = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
     return [], (f"hansa cannot read the account's list of desks, {f} ({why}), so it cannot tell which other "
                 "desks to hide from runs: no run starts until that file can be read as a JSON list (fix its "
-                "permissions or what it holds, or move away what stands in its place)")
+                "permissions or what it holds, or move away what stands in its place). "
+                "If you move it away, start each desk once with hansa serve by hand.")
 
 
 def desks_list_problem() -> str:

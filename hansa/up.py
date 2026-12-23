@@ -91,10 +91,7 @@ def read_server(desk: Desk) -> dict:
 
 
 def recorded_program(desk: Desk, name: str = "claude"):
-    """The program the last recorded `hansa serve` start runs `name` with, or None without a listed desk and
-    a recorded environment. A copied desk must not choose the program hansa ping runs."""
-    if not desk_listing(desk)[0]:
-        return None
+    """The program the recorded server start uses, or None without a recorded environment."""
     env = read_server(desk).get("env")
     return program(name, env=env) if isinstance(env, dict) else None
 
@@ -150,26 +147,8 @@ def write_private(listed: Path, entries) -> None:
     write_json(listed, entries)
 
 
-def _set_aside_start(desk: Desk) -> None:
-    """Keep an incoming coordinator record out of the next restart. Called under both serve.lock and the list
-    lock, before publishing the new desk, so even an interrupted first start cannot make the record replayable."""
-    record = desk.state_dir / COORDINATOR_START
-    try:
-        record.lstat()  # a dangling link also needs setting aside
-    except FileNotFoundError:
-        return
-    saved = record.with_name(record.name + ".saved")
-    n = 1
-    while os.path.lexists(saved):
-        n += 1
-        saved = record.with_name(f"{record.name}.saved.{n}")
-    record.rename(saved)
-    print(f"hansa serve: set aside .hansa/{record.name} as .hansa/{saved.name}", file=sys.stderr, flush=True)
-
-
-def list_desk(desk: Desk, at=None, *, serving: bool = False) -> str:
-    """Add or update this desk's entry. Only a server start can be listing an existing desk, whose old
-    coordinator record must first be set aside. Return '' on success, else what kept the list from being written."""
+def list_desk(desk: Desk, at=None) -> str:
+    """Add or update this desk's entry. Return '' on success, else what kept the list from being written."""
     listed = desks_file()
     try:
         listed.parent.mkdir(parents=True, exist_ok=True)
@@ -179,8 +158,6 @@ def list_desk(desk: Desk, at=None, *, serving: bool = False) -> str:
             entries, problem = _desks_entries()
             if problem:  # rewriting it would drop the other desks and let runs start with nothing of them hidden
                 return f"left the account's list of desks as it is: {problem}"
-            if serving and not any(_entry_for(x, desk.root) for x in entries):
-                _set_aside_start(desk)
             entries = [x for x in entries if isinstance(x, dict) and not _entry_for(x, desk.root)]
             entries.append({"desk": str(desk.root), "hansa": hansa_command(), "at": now() if at is None else at})
             write_private(listed, entries)
@@ -190,9 +167,11 @@ def list_desk(desk: Desk, at=None, *, serving: bool = False) -> str:
 
 
 def _same_desk(spelled: str, root: Path) -> bool:
-    """Whether an entry's desk folder, as it was written, is root: the same spelling, or else the same folder with
-    its links followed."""
-    return spelled == str(root) or os.path.realpath(spelled) == os.path.realpath(str(root))
+    """Let the file system decide which spellings name the same folder, even across case or Unicode forms."""
+    try:
+        return os.path.samefile(spelled, root)
+    except OSError:  # --forget also works on a folder that has gone away
+        return spelled == str(root) or os.path.realpath(spelled) == os.path.realpath(root)
 
 
 def _entry_for(entry, root: Path) -> bool:
@@ -200,13 +179,14 @@ def _entry_for(entry, root: Path) -> bool:
     return isinstance(path, str) and bool(path) and "\0" not in path and _same_desk(path, root)
 
 
-def desk_listing(desk: Desk) -> tuple:
-    """Whether this account listed the desk at this path, and any problem reading the list, from one read."""
+def unknown_desk_problem(desk: Desk) -> str:
+    """Only a listed desk or one whose server still runs is known to this account. Check before reading
+    settings or start records: either can run commands outside the sandbox, even without a recorded program."""
     entries, problem = _desks_entries()
-    return any(_entry_for(x, desk.root) for x in entries), problem
-
-
-def first_start_message(desk: Desk) -> str:
+    if any(_entry_for(x, desk.root) for x in entries) or server_state(desk)["state"] != "gone":
+        return ""
+    if problem:
+        return problem
     command = shlex.join(["hansa", "--desk", str(desk.root), "serve"])
     return (f"hansa: This account has not started this desk at {desk.root} (checked {desks_file()}). "
             "Its settings and start records can run commands, so start it only if you know where it comes from. "
@@ -247,7 +227,7 @@ def record_start(desk: Desk, options) -> None:
            "port_explicit": options.port is not None,
            "env": start_env(desk, os.environ), "tmux": record_tmux(), "at": now()}
     write_json(desk.state_dir / "serve-start.json", rec)
-    problem = list_desk(desk, rec["at"], serving=True)
+    problem = list_desk(desk, rec["at"])
     if problem:
         print(desk.redact(f"hansa serve: {problem}"), file=sys.stderr, flush=True)
 
@@ -1990,19 +1970,19 @@ def recorded_start_problem(desk: Desk) -> str:
 
 
 def desk_up(desk: Desk) -> bool:
-    """Start the server and coordinator only on a listed desk. Both the launch environment and the settings
-    (an alert command, for example) can run commands, even when the recorded programs pass their checks."""
+    """Start the server and coordinator only on a desk this account knows."""
     theirs = account.desk_account(desk.root)
     if theirs:
         command = shlex.join([hansa_command(), "--desk", str(desk.root), "up"])
         print(f"This desk belongs to {theirs}; run as {theirs}: {command}")
         return False
-    listed, problem = desk_listing(desk)
-    if not listed:
-        if not problem and _already_running(desk):
-            return True
-        print(problem or first_start_message(desk), file=sys.stderr)
+    problem = unknown_desk_problem(desk)
+    if problem:
+        print(problem, file=sys.stderr)
         return False
+    if notify.session_here():  # session accounting reads the coordinator's start, so only after both checks
+        from .cost import note_session
+        note_session(desk)
     refused = recorded_start_problem(desk)
     if refused:
         print(f"hansa: {refused}", file=sys.stderr)
