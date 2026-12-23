@@ -879,7 +879,10 @@ const QUIET = { desk: 'shop/desk', language: 'en', page: 'http://127.0.0.1:8765/
   memory_low: false, api_errors_since: null, push_failed: [], no_channel: false, releases: 0, todos: 0, running: 0,
   queued: 0, review: 0, failed_24h: 0, usd_24h: 3.4 }
 
-// A session with the line: the summary written at `written` (ms; null: none), as the test gives it
+// A session with the line: the summary written at `written` (ms; null: none), as the test gives it. The line is read
+// again every 15 seconds of the test's clock, and each time costs real milliseconds, more on a busy machine: 2 hours
+// are 480 of them, which can pass the kit's limit of 5 real seconds for a test. So a test with the line moves the
+// clock by minutes; one that needs hours uses setup, with no line
 async function lined($, on, summary: Record<string, unknown> | null, { env = {} as Record<string, string>,
   written = undefined as number | undefined, tokens = { value: 150_000 }, clear = undefined as string | undefined,
   now = NOW } = {}) {
@@ -1067,9 +1070,9 @@ test('what the summary may hold beyond its fields is never shown', async ($, on)
 
 test('a session hansa coordinator started: the line, and idle compaction and the daily clear as before', async ($, on) => {
   const tokens = { value: 450_000 }
-  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3) })
+  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3, 59) })
   expect(last()).toContain('idle')
-  await until(clock, 0, 4, 10)
+  await until(clock, 0, 4, 1) // in the window, which opened after the session started
   await turn($, 't1')
   await clock.advance(5 * MIN)
   expect(calls.clears.length).toBe(1)
@@ -1084,10 +1087,10 @@ test('a session the launcher started: the line, and idle compaction at idle_at, 
   const tokens = { value: 400_000 } // idle_at itself
   // a window in its environment all the same, and what the page held at the start (which the launcher hands over
   // for the page's model and effort): the launcher's session never clears
-  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3),
+  const { clock, calls, last } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3, 59),
     env: { ...LAUNCHED, ...BEGAN } })
   expect(last()).toContain('idle')
-  await until(clock, 0, 4, 10)
+  await until(clock, 0, 4, 1) // in the window, which opened after the session started
   await turn($, 't1')
   // The coordinator's session waits for its clear here, inside the window (the test above): this one compacts at a
   // minute idle, as one with no window does
@@ -1096,15 +1099,17 @@ test('a session the launcher started: the line, and idle compaction at idle_at, 
   await clock.advance(1)
   expect(calls.compact).toBe(1)
   expect(calls.logs.join('\n')).toContain('compacted while idle')
-  await clock.advance(60 * MIN)
+  await clock.advance(10 * MIN) // past the 5 minutes a clear would take; an hour and more: the next test
   expect(calls.clears).toEqual([])
   expect(calls.compact).toBe(1)
-  expect(last()).toContain('hansa shop/desk') // still shown (the summary, from 03:00, is stale by now)
+  expect(last()).toContain('hansa shop/desk') // still shown (the summary, from 03:59, is stale by now)
 })
 
 test('a session the launcher started: below idle_at it does not compact, nor clear, however long idle', async ($, on) => {
   const tokens = { value: 399_999 }
-  const { clock, calls } = await lined($, on, {}, { tokens, clear: '04-09', now: local(0, 3), env: LAUNCHED })
+  // hours on the clock, so no line (see lined); the tests before and after this one have it
+  const { clock, calls } = setup(on, tokens, {}, { now: local(0, 3), clear: '04-09', env: { ...LAUNCHED, ...BEGAN } })
+  await $.session.start(STARTED)
   await until(clock, 0, 4, 10)
   await turn($, 't1')
   await clock.advance(120 * MIN)
@@ -1113,6 +1118,8 @@ test('a session the launcher started: below idle_at it does not compact, nor cle
   tokens.value = 400_000 // the next turn brings it to idle_at: then it does
   await turn($, 't2')
   await clock.advance(MIN)
+  expect(calls.compact).toBe(1)
+  await clock.advance(60 * MIN) // and after the compact: once, and no clear
   expect(calls.compact).toBe(1)
   expect(calls.clears).toEqual([])
 })
