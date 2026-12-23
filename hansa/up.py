@@ -85,11 +85,15 @@ def start_env(desk: Desk, env) -> dict:
             and not any(key in v for key in keys)}
 
 
+def read_server(desk: Desk) -> dict:
+    rec = read_json(desk.state_dir / "serve-start.json", {})
+    return rec if isinstance(rec, dict) else {}
+
+
 def recorded_program(desk: Desk, name: str = "claude"):
     """The program the last recorded `hansa serve` start runs `name` with, or None when no start is recorded or its
     record keeps no environment (an older start's, say)."""
-    rec = read_json(desk.state_dir / "serve-start.json", {})
-    env = rec.get("env") if isinstance(rec, dict) else None
+    env = read_server(desk).get("env")
     return program(name, env=env) if isinstance(env, dict) else None
 
 
@@ -289,27 +293,48 @@ def pane_output(out: Path, lines: int = 12) -> list:
     return [x.rstrip() for x in text.splitlines() if x.strip()][-lines:]
 
 
+def tmux_argument(word: str, *, formats: bool = False) -> str:
+    """tmux takes a final ; as a command separator even in a single argument. In -s and -c (not -t) it also
+    expands formats, including shell commands. It copies a run of hashes before [ unchanged."""
+    if formats:
+        word = re.sub(r"#+\[?", lambda m: m[0] if m[0].endswith("[") else m[0] * 2, word)
+    return word[:-1] + r"\;" if word.endswith(";") else word
+
+
 def new_pane(prefix: list, session: str, window: str, folder: str, pane: str, env: dict):
     """A detached pane running `pane` in folder: a window in the session when it exists, else the session. What
     tmux said: the pane's id on its output. tmux exits 0 without one when it cannot start its server."""
-    exists = subprocess.run([*prefix, "has-session", "-t", "=" + session], env=env, cwd=folder,
+    target = "=" + tmux_argument(session)
+    exists = subprocess.run([*prefix, "has-session", "-t", target], env=env, cwd=folder,
                             capture_output=True, text=True, timeout=5)
-    create = ["new-window", "-d", "-t", "=" + session, "-n", window] if exists.returncode == 0 else \
-        ["new-session", "-d", "-s", session]
-    return subprocess.run([*prefix, *create, "-P", "-F", "#{pane_id}", "-c", folder, "/bin/sh", "-c", pane], env=env,
-                          cwd=folder, capture_output=True, text=True, timeout=10, check=True)
+    create = ["new-window", "-d", "-t", target, "-n", window] if exists.returncode == 0 else \
+        ["new-session", "-d", "-s", tmux_argument(session, formats=True)]
+    return subprocess.run([*prefix, *create, "-P", "-F", "#{pane_id}", "-c", tmux_argument(folder, formats=True),
+                           "/bin/sh", "-c", pane], env=env, cwd=folder, capture_output=True, text=True,
+                          timeout=10, check=True)
+
+
+def tmux_command(words: list) -> str:
+    """One terminal line to paste into a shell or split again for the menu."""
+    from .views import plain
+    quoted = []
+    for word in words:
+        text = shlex.quote(plain(word, width=None))
+        # shlex leaves simple exact targets like =serve bare, which zsh expands as program paths.
+        quoted.append(f"'{text}'" if text.startswith("=") else text)
+    return " ".join(quoted)
 
 
 def launch_tmux(desk: Desk, rec: dict, cmd: list, env: dict, tmux: str, log: Path) -> str:
-    saved = rec.get("tmux") or {}
-    server = saved.get("server") or desk_server(desk)
-    session = saved.get("session") or "serve"
+    server, session = recorded_tmux(rec)
+    if not server:
+        server, session = desk_server(desk), "serve"
     prefix = [tmux, *server]
     new_pane(prefix, session, "serve", str(desk.root), pane_command(env, cmd, log), env)
-    attach = [*prefix, "attach-session", "-t", "=" + session]
+    attach = [*prefix, "attach-session", "-t", "=" + tmux_argument(session)]
     if env.get("TMUX_TMPDIR") and server[0] == "-L":
         attach = ["env", "TMUX_TMPDIR=" + env["TMUX_TMPDIR"], *attach]
-    return shlex.join(attach)
+    return tmux_command(attach)
 
 
 def server_up(desk: Desk) -> bool:
@@ -317,7 +342,7 @@ def server_up(desk: Desk) -> bool:
     if st["state"] != "gone":
         print(f"server already running (pid {st['pid']})")
         return True
-    rec = read_json(desk.state_dir / "serve-start.json", {}) or {}
+    rec = read_server(desk)
     if not rec:
         print("No recorded server start; using the defaults and this shell's launch settings.")
     cmd = serve_command(desk, rec)
@@ -859,14 +884,14 @@ def interactive(words: list) -> bool:
 
 
 def recorded_tmux(rec: dict) -> tuple[list, str]:
-    """The tmux server and session a coordinator's start record names, for the menu and the printed attach command:
+    """The tmux server and session a start record names, for hansa up, the menu and the printed attach command:
     only the forms record_tmux writes (["-L", NAME] or ["-S", PATH], and a session's name), as tmux takes other words
     too, such as -f and a file of commands to run. ([], "") for anything else, as for a record without them."""
     saved = rec.get("tmux")
     saved = saved if isinstance(saved, dict) else {}
     server, session = saved.get("server"), saved.get("session")
-    if isinstance(server, list) and len(server) == 2 and all(isinstance(x, str) and x for x in server) \
-            and server[0] in ("-L", "-S") and isinstance(session, str) and session:
+    if isinstance(server, list) and len(server) == 2 and server[0] in ("-L", "-S") \
+            and all(isinstance(x, str) and x and not re.search(r"[\0\ud800-\udfff]", x) for x in (server[1], session)):
         return server, session
     return [], ""
 
@@ -1709,10 +1734,10 @@ def coordinator_line(desk: Desk) -> str:
 
 def attach_command(tmux: str, server: list, session: str, env: dict) -> str:
     name = os.path.basename(tmux) if shutil.which(os.path.basename(tmux)) == tmux else tmux
-    attach = [name, *([] if server == ["-L", "default"] else server), "attach", "-t", session]
+    attach = [name, *([] if server == ["-L", "default"] else server), "attach", "-t", "=" + tmux_argument(session)]
     if env.get("TMUX_TMPDIR") and server[0] == "-L":
         attach = ["env", "TMUX_TMPDIR=" + env["TMUX_TMPDIR"], *attach]
-    return shlex.join(attach)
+    return tmux_command(attach)
 
 
 def pane_ended(prefix: list, pane: str, env: dict) -> bool:
@@ -1767,10 +1792,10 @@ def coordinator_up(desk: Desk) -> bool:
     if not plan["kind"]:
         print("No recorded coordinator start, and a new desk; starting hansa coordinator in the desk. The first start "
               "in a folder asks whether to trust it: attach and answer.")
-    saved = rec.get("tmux") if isinstance(rec.get("tmux"), dict) else {}
-    serve = (read_json(desk.state_dir / "serve-start.json", {}) or {}).get("tmux") or {}
-    server = saved.get("server") or (serve.get("server") if isinstance(serve, dict) else None) or desk_server(desk)
-    session = saved.get("session") or "coordinator"
+    server, session = recorded_tmux(rec)
+    if not server:
+        serve_server, _ = recorded_tmux(read_server(desk))
+        server, session = serve_server or desk_server(desk), "coordinator"
     prefix = [tmux, *server]
     out = desk.state_dir / PANE_OUTPUT
     try:
@@ -1899,8 +1924,7 @@ def recorded_start_problem(desk: Desk) -> str:
     For a session hansa notify on recorded, check its first word too, as notify-launch does. Otherwise return
     one sentence. serve-start.json and coordinator-start.json lie in the desk's .hansa/, so this is what keeps a
     look-alike desk's records from running a program of their own."""
-    serve = read_json(desk.state_dir / "serve-start.json", {}) or {}
-    serve = serve if isinstance(serve, dict) else {}
+    serve = read_server(desk)
     coord = read_coordinator(desk)
     if in_desktop(coord) or coord.get("kind") not in ("coordinator", "notify"):
         coord = {}
@@ -1959,7 +1983,7 @@ def installation_up(command: str) -> bool:
 
 def listed_problem(desk: Desk, rec: dict) -> str:
     """What hansa prints for a listed desk whose saved installation cannot start it."""
-    last = {**(read_json(desk.state_dir / "serve-start.json", {}) or {}), "hansa": rec.get("hansa", "")}
+    last = {**read_server(desk), "hansa": rec.get("hansa", "")}
     return ("Its hansa is missing or too old for up; nothing started.\n"
             "Last server command: " + shlex.join(serve_command(desk, last)))
 
@@ -1968,7 +1992,7 @@ def listed_desk_up(root, rec: dict, *, stream: bool = False) -> bool:
     """One listed desk, by its own installation. The principal's menu streams its output untouched."""
     print(f"Desk {root}:", flush=True)
     desk = Desk(root)
-    last = read_json(desk.state_dir / "serve-start.json", {}) or {}
+    last = read_server(desk)
     last["hansa"] = rec.get("hansa", "")
     command = rec.get("hansa") or ""
     try:

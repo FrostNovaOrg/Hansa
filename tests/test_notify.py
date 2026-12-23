@@ -2007,7 +2007,7 @@ class NotifyTest(DeskCase):
         said = str(e.exception.code)
         self.assertIn(f"the desk's coordinator already runs: pid {first.pid} (shop)", said)
         self.assertIn("Nothing was started", said)
-        self.assertIn("-L hansa-shop attach -t coordinator", said)
+        self.assertIn("-L hansa-shop attach -t '=coordinator'", said)
         self.assertEqual(start.read_bytes(), kept)  # nothing recorded of the refused start
         self.assertFalse((self.desk.state_dir / "coordinator.json").exists())
         # a session not in tmux, which hansa posts to without a start record naming it

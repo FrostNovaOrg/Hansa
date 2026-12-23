@@ -158,7 +158,7 @@ def command(row, key, lang):
                   Path(env.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}" / server[1])
         if socket.resolve() != Path(os.environ["TMUX"].rsplit(",", 2)[0]).resolve():
             return [], env, words(lang, "leave_tmux") + attach
-        return [tmux, *server, "switch-client", "-t", session], env, ""
+        return [tmux, *server, "switch-client", "-t", "=" + up.tmux_argument(session)], env, ""
     return shlex.split(attach), env, words(lang, "detach")
 
 

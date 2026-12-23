@@ -3003,7 +3003,7 @@ class UpTest(unittest.TestCase):
                              ["/usr/bin/tee", "-a", str(self.desk.state_dir / "serve.log")])
             self.assertIn("started (pid 123)", said)
             self.assertIn("port 9123", said)
-            self.assertIn("/tools/tmux -L saved-server attach-session -t =saved-session", said)
+            self.assertIn("/tools/tmux -L saved-server attach-session -t '=saved-session'", said)
 
     def test_up_without_record_uses_defaults_and_a_safe_tmux_name(self):
         from hansa import up
@@ -3747,39 +3747,177 @@ class CoordinatorUpTest(unittest.TestCase):
                  "After the recorded session ends, start the coordinator with hansa coordinator or hansa up to "
                  "refresh the file.")
 
-    def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
+    def up_in_tmux(self):
+        """What hansa up prints and the calls to tmux when both panes start in new sessions."""
         from hansa import up
+        (self.desk.state_dir / "web-port").write_text("8765")
+        with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
+                unittest.mock.patch.object(up, "server_state", side_effect=[self.gone, self.running]), \
+                unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
+                unittest.mock.patch.object(notify, "names", return_value=[]), \
+                unittest.mock.patch.object(up.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], rc, out, "") for rc, out in
+                    ((1, ""), (0, "%5\n"), (1, ""), (0, "%6\n"), (0, "0\n"))]) as ran:
+            return self.say("up"), ran.call_args_list
+
+    def test_up_separates_new_desks_and_prints_their_own_attach_commands(self):
         names = []
         for parent in ("one", "two"):
             self.desk = Desk(self.tmp / parent / "desk")
             self.desk.state_dir.mkdir(parents=True)
             self.desk.tasks_dir.mkdir()
             write_json(self.desk.settings_path, {})
-            (self.desk.state_dir / "web-port").write_text("8765")
             starts = []
             for _ in range(2):
-                with unittest.mock.patch.object(up, "program", return_value="/tools/tmux"), \
-                        unittest.mock.patch.object(up, "server_state", side_effect=[
-                            {"state": "gone"}, {"state": "up", "pid": 123, "answers": True}]), \
-                        unittest.mock.patch.object(up, "COORDINATOR_WAIT", 0), \
-                        unittest.mock.patch.object(notify, "names", return_value=[]), \
-                        unittest.mock.patch.object(up.subprocess, "run", side_effect=[
-                            subprocess.CompletedProcess([], rc, out, "") for rc, out in
-                            ((1, ""), (0, "%5\n"), (1, ""), (0, "%6\n"), (0, "0\n"))]) as ran:
-                    said = self.say("up")
-                serve_check, serve_create, coordinator_check, coordinator_create, _ = ran.call_args_list
+                said, calls = self.up_in_tmux()
+                serve_check, serve_create, coordinator_check, coordinator_create, _ = calls
                 prefix = serve_check.args[0][:3]
                 self.assertEqual(prefix[:2], ["/tools/tmux", "-L"])
                 for call in (serve_create, coordinator_check, coordinator_create):
                     self.assertEqual(call.args[0][:3], prefix)
                 self.assertEqual(serve_create.args[0][6], "serve")
                 self.assertEqual(coordinator_create.args[0][6], "coordinator")
-                self.assertIn(shlex.join([*prefix, "attach-session", "-t", "=serve"]), said)
-                self.assertIn(shlex.join([*prefix, "attach", "-t", "coordinator"]), said)
+                self.assertIn(shlex.join(prefix) + " attach-session -t '=serve'", said)
+                self.assertIn(shlex.join(prefix) + " attach -t '=coordinator'", said)
                 starts.append(prefix[2])
             self.assertEqual(starts[0], starts[1])
             names.append(starts[0])
         self.assertNotEqual(names[0], names[1])
+
+    def test_up_watch_and_attach_paste_into_zsh(self):
+        if not shutil.which("zsh"):
+            self.skipTest("zsh is not installed")
+        said, _ = self.up_in_tmux()
+        for label, session in (("watch", "serve"), ("attach", "coordinator")):
+            with self.subTest(label=label):
+                command = next(line for line in said.splitlines() if line.startswith(label + ": "))
+                script = "print -r -- " + command.split(": ", 1)[1]
+                result = subprocess.run(["zsh", "-f", "-c", script],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split()[-2:], ["-t", "=" + session])
+
+    def test_up_prints_tmux_commands_without_terminal_controls(self):
+        for server, env in ((["-S", "/some\r\n\x1b[2Ksocket"], {}),
+                            (["-L", "work"], {"TMUX_TMPDIR": "/saved\r\n\x1b[2Ktmp"})):
+            with self.subTest(server=server):
+                name = "x" * 220 + "\r\n\x1b[2Kattach: echo other"
+                rec = {"tmux": {"server": server, "session": name}, "env": env}
+                write_json(self.desk.state_dir / "serve-start.json", rec)
+                write_json(self.desk.state_dir / up.COORDINATOR_START, dict(rec, kind="coordinator"))
+                said, _ = self.up_in_tmux()
+                self.assertNotRegex(said, r"[\r\x1b]")
+                for label in ("watch", "attach"):
+                    command = next(line for line in said.splitlines() if line.startswith(label + ": "))
+                    words = shlex.split(command.split(": ", 1)[1])
+                    self.assertEqual(words[-1], "=" + "x" * 220 + r"\r\nattach: echo other")
+                    self.assertIn(r"/some\r\nsocket" if not env else r"TMUX_TMPDIR=/saved\r\ntmp", words)
+
+    def check_tmux_starts(self, serve, coordinator, expected_serve, expected_coordinator):
+        """Run hansa up with both records and check the tmux words for each pane, including the session lookup."""
+        from hansa import up
+        write_json(self.desk.state_dir / "serve-start.json", {"tmux": serve})
+        write_json(self.desk.state_dir / up.COORDINATOR_START, {"kind": "coordinator", "tmux": coordinator})
+        _, calls = self.up_in_tmux()
+        lookup, start, find, create, look = (c.args[0] for c in calls)
+        for check, made, (server, session) in ((lookup, start, expected_serve), (find, create, expected_coordinator)):
+            prefix = ["/tools/tmux", *server]
+            self.assertEqual(check, [*prefix, "has-session", "-t", "=" + session])
+            self.assertEqual(made[:7], [*prefix, "new-session", "-d", "-s", session])
+        self.assertEqual(look, ["/tools/tmux", *expected_coordinator[0], "display-message", "-p", "-t", "%6",
+                                "#{pane_dead}"])
+
+    def test_up_keeps_tmux_locations(self):
+        label, socket = ["-L", "work"], ["-S", "/some socket"]
+        for first, second in ((label, socket), (socket, label)):
+            with self.subTest(first=first):
+                self.check_tmux_starts({"server": first, "session": "page"}, {"server": second, "session": "main"},
+                                       (first, "page"), (second, "main"))
+
+    def test_up_ignores_bad_serve_tmux(self):
+        from hansa import up
+        desk = up.desk_server(self.desk)
+        for bad in ({"server": ["-f", "/path/x.conf"], "session": "page"}, {"server": ["-L", "work"]}, "words"):
+            with self.subTest(bad=bad):
+                self.check_tmux_starts(bad, {}, (desk, "serve"), (desk, "coordinator"))
+                self.check_tmux_starts(bad, {"server": ["-L", "other"], "session": "main"},
+                                       (desk, "serve"), (["-L", "other"], "main"))
+
+    def test_up_ignores_bad_coordinator_tmux(self):
+        from hansa import up
+        server = ["-S", "/some socket"]
+        desk = up.desk_server(self.desk)
+        bad = {"server": ["-f", "/path/x.conf"], "session": "main"}
+        for entry in (bad, {"server": ["-L", "work"], "session": 42}, {"session": "main"}):
+            with self.subTest(entry=entry):
+                self.check_tmux_starts({"server": server, "session": "page"}, entry,
+                                       (server, "page"), (server, "coordinator"))
+        self.check_tmux_starts(bad, bad, (desk, "serve"), (desk, "coordinator"))
+
+    def test_up_ignores_tmux_words_with_nul_or_surrogates(self):
+        from hansa import up
+        desk, server = up.desk_server(self.desk), ["-L", "work"]
+        for char in ("\0", "\ud800", "\udcff"):
+            for bad in ({"server": ["-L", "work" + char], "session": "main"},
+                        {"server": ["-S", "/some" + char + "socket"], "session": "main"},
+                        {"server": server, "session": "main" + char}):
+                with self.subTest(bad=bad):
+                    self.check_tmux_starts(bad, {}, (desk, "serve"), (desk, "coordinator"))
+                    self.check_tmux_starts({"server": server, "session": "page"}, bad,
+                                           (server, "page"), (server, "coordinator"))
+
+    def test_up_treats_a_list_as_no_start_record(self):
+        from hansa import up
+        write_json(self.desk.state_dir / "serve-start.json", ["bad"])
+        write_json(self.desk.state_dir / up.COORDINATOR_START, ["bad"])
+        said, (_, serve, _, coordinator, _) = self.up_in_tmux()
+        self.assertIn("No recorded server start", said)
+        for call, session in ((serve, "serve"), (coordinator, "coordinator")):
+            self.assertEqual(call.args[0][1:7], [*up.desk_server(self.desk), "new-session", "-d", "-s", session])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(up.listed_desk_up(self.desk.root, {"hansa": "/missing/hansa"}))
+        self.assertIn(shlex.join(up.serve_command(self.desk, {"hansa": "/missing/hansa"})), out.getvalue())
+
+    def test_up_quotes_tmux_formats(self):
+        for name, quoted in (("a#[x]", "a#[x]"), ("a##[x]", "a##[x]"), ("notes#[old]", "notes#[old]"),
+                             ("#[#(touch F)]", "#[##(touch F)]"), ("##[#(touch F)]", "##[##(touch F)]"),
+                             ("#(touch F)", "##(touch F)"), ("##(touch F)", "####(touch F)"),
+                             ("#{E:#(touch F)}", "##{E:##(touch F)}"), ("c#", "c##"), ("a##b", "a####b"),
+                             ("x#(echo test)", "x##(echo test)")):
+            folder = self.tmp / name
+            folder.mkdir()
+            rec = {"kind": "notify", "argv": ["claude"], "folder": str(folder),
+                   "tmux": {"server": ["-L", "work"], "session": name}}
+            for exists in (0, 1):
+                with self.subTest(name=name, exists=exists):
+                    said, (check, create, _), ok = self.coordinator_up(rec, answers=(exists, "%5\n", "0\n"))
+                    self.assertTrue(ok, said)
+                    self.assertEqual(check.args[0][-1], "=" + name)
+                    argv = create.args[0]
+                    if exists == 0:
+                        self.assertEqual(argv[3:7], ["new-window", "-d", "-t", "=" + name])
+                    else:
+                        self.assertEqual(argv[3:7], ["new-session", "-d", "-s", quoted])
+                    self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + "/" + quoted)
+                    self.assertEqual(create.kwargs["cwd"], str(folder))
+
+    def test_up_quotes_a_final_semicolon_in_session_and_folder(self):
+        folder = self.tmp / "notes;"
+        folder.mkdir()
+        location = {"server": ["-L", "work"], "session": "c#;"}
+        rec = {"kind": "notify", "argv": ["claude"], "folder": str(folder), "tmux": location}
+        for exists in (0, 1):
+            with self.subTest(exists=exists):
+                said, (check, create, _), ok = self.coordinator_up(rec, answers=(exists, "%5\n", "0\n"))
+                self.assertTrue(ok, said)
+                self.assertEqual(check.args[0][-1], r"=c#\;")
+                argv = create.args[0]
+                self.assertEqual(argv[5:7], ["-t", r"=c#\;"] if exists == 0 else ["-s", r"c##\;"])
+                self.assertEqual(argv[argv.index("-c") + 1], str(self.tmp).replace("#", "##") + r"/notes\;")
+                self.assertIn(shlex.join(["attach", "-t", r"=c#\;"]), said)
+        write_json(self.desk.state_dir / "serve-start.json", {"tmux": location})
+        said, _ = self.up_in_tmux()
+        self.assertIn(shlex.join(["attach-session", "-t", r"=c#\;"]), said)
 
     def test_up_preserves_saved_tmux_locations_instead_of_generating_a_name(self):
         from hansa import up
@@ -3793,7 +3931,7 @@ class CoordinatorUpTest(unittest.TestCase):
             said, calls, ok = self.coordinator_up(rec)
         self.assertTrue(ok)
         self.assertEqual(calls[0].args[0][:3], ["/tools/tmux", "-L", "hansa-desk"])
-        self.assertIn("-L hansa-desk attach -t 'saved session'", said)
+        self.assertIn("-L hansa-desk attach -t '=saved session'", said)
 
     def own_folder(self):
         folder = self.tmp / "own folder"
@@ -4494,9 +4632,9 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(look.args[0], ["/tools/tmux", "-L", "work", "display-message", "-p", "-t", "%5",
                                         "#{pane_dead}"])
         self.assertIn("coordinator started in tmux", said)
-        self.assertIn("attach: /tools/tmux -L work attach -t main", said)
+        self.assertIn("attach: /tools/tmux -L work attach -t '=main'", said)
         self.assertEqual(up.attach_command("/tools/tmux", ["-L", "default"], "main", {}),
-                         "/tools/tmux attach -t main")  # tmux's default server
+                         "/tools/tmux attach -t '=main'")  # tmux's default server
 
     def test_up_starts_a_notify_on_record_through_the_launcher_in_its_folder(self):
         from hansa import up
@@ -4514,7 +4652,7 @@ class CoordinatorUpTest(unittest.TestCase):
         self.assertEqual(create.args[0][create.args[0].index("-c") + 1], str(folder))
         self.assertEqual(self.pane_words(create), ["/saved/bin/hansa", "--desk", str(self.desk.root), "notify-launch",
                                                    "claude", "--name", "desk b", "--continue"])
-        self.assertIn(shlex.join([*up.desk_server(self.desk), "attach", "-t", "coordinator"]), said)
+        self.assertIn(shlex.join(up.desk_server(self.desk)) + " attach -t '=coordinator'", said)
         # the pane ended: the start failed, and the command to run by hand
         said, _, ok = self.coordinator_up(answers=(1, "%5\n", "ended"))
         self.assertFalse(ok)

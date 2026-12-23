@@ -1431,7 +1431,10 @@ makes future starts use the new installation.
 
 `hansa up` checks the server's record and the record of a session it can
 restart. It skips the [desktop app session's record](#desktop-session)
-because only the app can start that session. For the records it checks,
+because only the app can start that session. It treats session names and
+folders literally (tmux itself replaces `:` and `.` with `_` in session names)
+and ignores a saved tmux location unless it gives a session name and either
+`-L NAME` or `-S PATH`. For the records it checks,
 `hansa up` starts a recorded program only when it is hansa's or claude:
 the `bin/hansa` that `serve-start.json` or `coordinator-start.json` names must
 be the same file as the running hansa's own, or as one the account's list of
@@ -1861,8 +1864,8 @@ coordinator as before and run `hansa notify on` in it, or start it with
 three seconds and prints that the session started, a `conversation:` line
 saying whether it resumed the coordinator's own conversation (and its id),
 started a new one (and why), or continued the folder's most recent one, and
-the attach command (`tmux -L NAME attach -t SESSION`, or `tmux attach -t
-SESSION` for tmux's default server). Only a pane tmux says is there and not
+the attach command (`tmux -L NAME attach -t '=SESSION'`, or `tmux attach -t
+'=SESSION'` for tmux's default server). Only a pane tmux says is there and not
 dead counts as running: for a pane that ended and closed, tmux answers with
 nothing and exits 0. Only a start that ends at once leaves a file: when the
 pane's command ends within a minute of its start, the pane writes its last
