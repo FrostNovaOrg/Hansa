@@ -21,6 +21,11 @@ Upgrading needs a few things done:
   naming a copy of the adapter kept elsewhere must point it at the shipped one, or better change the provider
   to the kind Codex, and start `hansa serve` again before the next `hansa up`
   ([Codex](docs/codex.md#desks-set-up-the-old-way), [the desk guide](docs/desk.md#starting-the-server-and-the-coordinator-again)).
+- A desk that was moved, copied or restored to a folder that is not on the account's list of desks, or that is
+  missing from the list (after `hansa desks --forget`, say), needs one `hansa serve` by hand in your own terminal
+  before `hansa up` works there. That trusts the whole folder, so do it only if you know where the folder came
+  from. A desk whose server this account started before is on the list already and needs nothing
+  ([Bringing the desk to another machine](docs/desk.md#bringing-the-desk-to-another-machine)).
 - A coordinator's session started before the upgrade keeps its old permission rules until `hansa coordinator`
   starts it again.
 - A recorded command (one recorded with `hansa notify on`) that names no `--model` or `--effort` of its own now
@@ -242,6 +247,8 @@ Upgrading needs a few things done:
 - Workers and verifiers are kept from the account's shell startup files.
 - Settings lists the places hansa always keeps from workers and marks which exist on this machine,
   beside the box for what else workers may not read.
+- On macOS hansa no longer looks for Linuxbrew under `/home`, which made `hansa explain`, `hansa status` and
+  settings checks slow and kept two system services busy.
 - A lane's write list refuses lane repositories of other desks on the account's list.
 - On Linux, leftover processes are stopped and listed by `hansa show` even when the kernel cut a process name
   inside a multi-byte character, which previously left the process running and logged a decoding error.
@@ -278,6 +285,7 @@ Upgrading needs a few things done:
   The command reports a failed download in one plain sentence.
 - If installing the guest goes wrong, `hansa bench rebuild` and `hansa bench status` name the step,
   say whether it failed, ran out of time or was killed, and show its last 20 lines.
+  The installation may use whatever is left of the hour a build or rebuild has, instead of at most 15 minutes.
 - Copying a worktree to the bench takes a second or two instead of most of a minute on a repository of 300 files.
 - The bench reads a bounded number of requests from each worker (64 in an epoch, the limit reported once),
   scans up to 4,096 entries per poll, and lets runs that ended go on while a poll runs. A reset has its own
@@ -732,6 +740,16 @@ Upgrading needs a few things done:
   start for `hansa up`. Simultaneous `hansa up` calls wait for the first start, then report the server running.
 - hansa no longer takes Claude Code's own folder, `~/.claude`, for a desk. `hansa up` therefore no longer refuses to
   start a desk whose recorded `PATH` names a folder in it.
+- **`hansa up`, `hansa ping`, `hansa coordinator` and `hansa bench` (except `status` and `off`) start nothing on a
+  desk this account does not know**: one that is neither on the account's list of desks nor has its own server
+  running. The refusal gives the `hansa serve` command that makes the first start. A person runs it in a terminal,
+  which trusts the whole folder, its settings and start records included; from a Claude Code session or a run
+  hansa refuses it
+  ([Starting the server and the coordinator again](docs/desk.md#starting-the-server-and-the-coordinator-again)).
+- A desk named in another upper or lower case, or another Unicode form, counts as the same desk on the account's
+  list where the file system says so.
+- An `XDG_STATE_HOME` that is not a full path is ignored when hansa looks for the account's list of desks:
+  the list is then the one under `~/.local/state`.
 - From a Claude Code session or a run, hansa never takes a folder inside a desk as a desk of its own.
   `hansa up` starts only a hansa this account runs, and only the claude its shell finds, the one at
   `~/.local/bin/claude` or hansa's own Codex adapter; for any other claude it says to set `PATH` or `HANSA_CLAUDE`
@@ -750,8 +768,11 @@ Upgrading needs a few things done:
 - For a coordinator session in the Claude desktop app, `hansa up` replaces the tmux restart attempt with a message
   naming the app and telling you to reopen the session there. It still starts the desk's server, whatever `PATH`
   or program the app's session recorded.
-- Enter in the menu and the attach command `hansa coordinator` prints ignore a recorded tmux entry in a form hansa
-  does not write.
+- `hansa up`, Enter in the menu and the attach command `hansa coordinator` prints ignore a recorded tmux entry in a
+  form hansa does not write. `hansa up` takes a start record that is not a JSON object as no record.
+- `hansa up` brings sessions back under their recorded tmux names and in their folders even when these hold
+  characters tmux treats specially, such as `#` or a final `;`. The tmux commands hansa prints work when pasted
+  into zsh and name the exact session, not another whose name begins the same.
 - When the coordinator fails to start, `hansa up` reports its last output and the command to run by hand;
   a failed resume also gives the command for a new conversation. Only starts ending within their first minute
   leave the pane's last screen on disk.
