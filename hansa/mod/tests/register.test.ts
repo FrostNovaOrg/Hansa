@@ -1124,6 +1124,26 @@ test('a session the launcher started: below idle_at it does not compact, nor cle
   expect(calls.clears).toEqual([])
 })
 
+test('a session the launcher started, with the line: at 399,999 a minute idle does not compact, nor clear', async ($, on) => {
+  const tokens = { value: 399_999 }
+  // all that hansa up's launcher hands over: the summary's path too, and no window
+  const { clock, calls, last } = await lined($, on, {}, { tokens,
+    env: { ...LAUNCHED, ...BEGAN, HANSA_MOD_HOME: '/Users/x' } })
+  expect(last()).toContain('idle') // the line is on
+  await turn($, 't1')
+  await clock.advance(MIN + 5_000)
+  expect(calls.compact).toBe(0)
+  expect(calls.clears).toEqual([])
+})
+
+// Old already when the session starts, so the clock need not run for hours with the line on (see lined)
+for (const hours of [1, 5]) {
+  test(`a session the launcher started, the summary ${hours} h old: the line still shows the desk, and that it is old`, async ($, on) => {
+    const { last } = await lined($, on, {}, { written: NOW - hours * 60 * MIN - 1, env: { ...LAUNCHED, ...BEGAN } })
+    expect(last()).toBe(`hansa shop/desk · Opus 5.5 max · hansa serve not running (no update for ${hours * 60} min)`)
+  })
+}
+
 test('a session the launcher started reads idle_at from the desk\'s settings file at each decision', async ($, on) => {
   const tokens = { value: 450_000 }
   const { clock, calls, set } = await lined($, on, {}, { tokens, env: LAUNCHED })
