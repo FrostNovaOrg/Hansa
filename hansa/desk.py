@@ -2967,8 +2967,10 @@ TOOL_HOMES = {"go": "Go's default GOPATH, whose pkg/mod is the module cache the 
               "anaconda": "a conda install, whose programs the user's shell runs",
               "micromamba": "a conda install, whose programs the user's shell runs",
               "sdk": "where Go keeps the Go versions it downloads, which the user's own builds run"}
+# On macOS even a missing name under /home calls the automounter. Leave Linuxbrew out of both fixed lists.
+LINUXBREW = () if sys.platform == "darwin" else ("/home/linuxbrew/.linuxbrew",)
 # Outside it, the places programs are installed, whole: what is there runs outside the sandbox sooner or later
-INSTALL_TOPS = ("/opt/homebrew", "/home/linuxbrew/.linuxbrew", "/opt/local", "/opt/X11", "/usr", "/Applications",
+INSTALL_TOPS = ("/opt/homebrew", *LINUXBREW, "/opt/local", "/opt/X11", "/usr", "/Applications",
                 "/Library", "/nix", "/snap", "/var/lib")
 
 
@@ -3162,12 +3164,12 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
 DENY_LIST_WHY = (f"what workers may not read must be a list of up to {MAX_DENY} full paths, one per line")
 DENY_AT = "workers cannot be kept from reading "
 # Folders no entry of workers_may_not_read may be or be above (deny_split): the system's programs and libraries,
-# which every command runs on. One that does not exist on this system costs nothing; what is below them may be listed
+# which every command runs on. What is below them may be listed.
 SYSTEM_FOLDERS = SYSTEM_STARTS + ("/bin", "/sbin", "/lib32", "/libx32", "/usr/bin", "/usr/sbin", "/usr/lib32",
                                   "/usr/local/bin", "/usr/share", "/proc", "/nix/store", "/opt/homebrew/bin",
                                   "/opt/homebrew/lib", "/System/Library", "/Library/Developer/CommandLineTools")
 # the folders Homebrew's program links (bin, opt) lead into: a single formula's folder in them may be listed
-BREW_FOLDERS = tuple(f"{top}/{d}" for top in ("/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew")
+BREW_FOLDERS = tuple(f"{top}/{d}" for top in ("/opt/homebrew", "/usr/local", *LINUXBREW)
                      for d in ("Cellar", "opt", "Caskroom"))
 # and the folders in the home folder where tools keep their settings and caches (~/Library too, on macOS)
 HOME_TOOL_FOLDERS = (".config", ".local", ".cache")

@@ -3035,6 +3035,55 @@ class SandboxTest(DeskCase):
             self.assertEqual(write_problems(["/tmp/cache", str(home / "work" / "cache")]), [])
             self.assertEqual(len(write_problems(["/"])), 1)
 
+    @unittest.skipUnless(sys.platform == "darwin", "on Linux the account, checkout and tools may be under /home")
+    def test_macos_checks_settings_and_explains_a_lane_without_looking_under_home(self):
+        s = self.desk.settings()
+        s["lanes"]["a"]["write"] = [str(self.tmp / "cache")]
+        s["workers_may_not_read"] = [str(self.tmp / "private")]
+        write_json(self.desk.settings_path, s)
+        looks = []
+
+        def watch(fn):
+            def look(path, *args, **kwargs):
+                if not isinstance(path, int) and os.fsdecode(path).startswith(("/home/", "/System/Volumes/Data/home/")):
+                    looks.append(str(path))
+                return fn(path, *args, **kwargs)
+            return look
+
+        with contextlib.ExitStack() as patches:
+            for source in (os, Path):  # older pathlib keeps its own references to the system calls
+                for name in ("stat", "lstat", "readlink"):
+                    patches.enter_context(unittest.mock.patch.object(source, name, watch(getattr(source, name))))
+            self.assertEqual(validate(s, self.desk.root), [])
+            self.assertIn(str(self.tmp / "cache"), self.hansa("explain", "lane", "a"))
+            self.assertEqual(len(looks), 0, looks[:3])
+            # Paths people list themselves still go through the ordinary checks.
+            path = "/home/linuxbrew/.linuxbrew/Cellar"
+            write_problems([path])
+            self.assertIn(path, looks)
+            looks.clear()
+            self.assertEqual(hansa.desk.deny_split([path]), ([path], []))
+            self.assertIn(path, looks)
+
+    def test_linuxbrew_install_and_program_folders_are_protected(self):
+        from hansa import desk
+        top = "/home/linuxbrew/.linuxbrew"
+        folders = [f"{top}/{d}" for d in ("Cellar", "opt", "Caskroom")]
+        with as_home(self.tmp, PATH="/usr/bin:/bin", HOMEBREW_PREFIX=""), contextlib.ExitStack() as patches:
+            if sys.platform == "darwin":
+                # Use the Linux lists and a /home that does not resolve into /System.
+                patches.enter_context(unittest.mock.patch.object(desk, "INSTALL_TOPS", (*desk.INSTALL_TOPS, top)))
+                patches.enter_context(unittest.mock.patch.object(desk, "BREW_FOLDERS", (*desk.BREW_FOLDERS, *folders)))
+                resolve = desk.resolved
+                patches.enter_context(unittest.mock.patch.object(desk, "resolved",
+                                                                 lambda p: p if p.startswith("/home/") else resolve(p)))
+            self.refused_and_left_out(f"{top}/share", f"it would open {top}, where programs are installed")
+            kept, problems = desk.deny_split(folders)
+            self.assertEqual(kept, [])
+            self.assertEqual(len(problems), len(folders))
+            for path, why in zip(folders, problems):
+                self.assertIn(f"it is {path}, where Homebrew's programs are", why)
+
     def test_a_lanes_write_list_opens_no_place_programs_are_installed(self):
         home = (self.tmp / "home").resolve()
         home.mkdir()
@@ -3049,7 +3098,7 @@ class SandboxTest(DeskCase):
         bad = {prefix / "Library" / "Homebrew": prefix, prefix / "share" / "zsh" / "site-functions": prefix,
                prefix / "var" / "cache": prefix, prefix / "Homebrew": prefix, self.tmp.resolve() / "lshare" / "zsh": prefix,
                "/opt/homebrew/Library/Homebrew": "/opt/homebrew", "/opt/homebrew/share/zsh/site-functions": "/opt/homebrew",
-               "/opt/homebrew/Caskroom": "/opt/homebrew", "/home/linuxbrew/.linuxbrew/share": "/home/linuxbrew/.linuxbrew",
+               "/opt/homebrew/Caskroom": "/opt/homebrew",
                "/Applications/Xcode.app/Contents/Developer/usr/bin/git": "/Applications",
                "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources":
                    "/Applications",
@@ -3060,8 +3109,6 @@ class SandboxTest(DeskCase):
                "/opt/X11": "/opt/X11", "/opt/X11/lib": "/opt/X11", "/opt/X11/share/cache": "/opt/X11"}
         with as_home(home, PATH=f"{prefix / 'bin'}:/usr/bin:/bin"), self.left_out_together():
             for x, top in bad.items():
-                if sys.platform == "darwin" and str(x).startswith("/home/"):  # there /home is the system's own
-                    top = self.refused_and_left_out(x, "") and "/usr"
                 told = self.refused_and_left_out(x, "it would open " if top != "/usr" else "")
                 if top not in ("/Applications", "/Library", "/usr") or "/usr/local/share" in str(x):  # else a nearer fence may say it
                     self.assertIn(f"it would open {top}, {where}", told)
