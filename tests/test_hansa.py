@@ -19021,14 +19021,58 @@ class AlertHTTPTest(unittest.TestCase):
 
     def child_helper(self, folder, source):
         helper = Path(folder) / "fake_alert_helper.py"
-        helper.write_text("import importlib.util, io, json, os, sys, threading, time\n"
+        helper.write_text("import functools, importlib.util, io, json, os, sys, threading, time\n"
                           "from pathlib import Path\n"
                           f"spec = importlib.util.spec_from_file_location('transport', {alert_http.__file__!r})\n"
                           "transport = importlib.util.module_from_spec(spec)\n"
                           "spec.loader.exec_module(transport)\n" + textwrap.dedent(source), encoding="utf-8")
         return unittest.mock.patch.object(alert_http, "_HELPER", helper)
 
+    class ChildClock:
+        """Stands in for alert_http's time module: still until start(), then real time.
+
+        A deadline then counts from the moment the child has shown that it runs,
+        however long a busy machine needs to start its Python.
+        """
+        ORIGIN = 100.0
+        PATIENCE = 60  # only bounds a child that never starts; the assertions then say so
+
+        def __init__(self):
+            self.started = None
+
+        def monotonic(self):
+            return self.ORIGIN + (0 if self.started is None else time.monotonic() - self.started)
+
+        def start(self):
+            self.started = time.monotonic()
+
     def test_deadline_kills_hanging_child_group_and_preserves_parallel_completed_result(self):
+        clock = self.ChildClock()
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            """Start the clock once the child has reported the completed request.
+
+            The child needs its stdin for that, so the wait sits in the first
+            communicate; the timeout send gave is then used unchanged.
+            """
+            proc = real_popen(*args, **kwargs)
+            communicate = proc.communicate
+
+            def first(input=None, timeout=None):
+                proc.communicate = communicate
+                limit, output = time.monotonic() + clock.PATIENCE, b""
+                while b'"sent"' not in output and time.monotonic() < limit:
+                    try:
+                        return communicate(input, timeout=0.05)  # the child ended by itself
+                    except subprocess.TimeoutExpired as error:
+                        input, output = None, error.output or b""  # a resumed call takes no input
+                clock.start()
+                return communicate(timeout=timeout)
+
+            proc.communicate = first
+            return proc
+
         with tempfile.TemporaryDirectory() as folder:
             started = Path(folder) / "started"
             source = f'''
@@ -19046,15 +19090,19 @@ class AlertHTTPTest(unittest.TestCase):
                         assert ready.wait(10), "slow request never started"
                         return Reply()
                 transport._make_opener = Opener
+                # The deadline in the payload is on the test's clock, which still stands.
+                transport._send_one = functools.partial(transport._send_one, clock=lambda: {clock.ORIGIN})
                 transport._main()
             '''
             requests = [dict(self.request, url="https://push.example.test/slow"), self.request]
             with self.child_helper(folder, source), \
                     unittest.mock.patch.object(alert_http.os, "killpg", wraps=os.killpg) as kill, \
-                    unittest.mock.patch.object(alert_http.subprocess, "Popen", wraps=subprocess.Popen) as popen:
-                before = time.monotonic()
+                    unittest.mock.patch.object(alert_http, "time", clock), \
+                    unittest.mock.patch.object(alert_http.subprocess, "Popen", side_effect=spawn) as popen:
+                before = clock.monotonic()
                 results = alert_http.send(requests, deadline_s=2)
-                elapsed = time.monotonic() - before
+                elapsed = clock.monotonic() - before
+            self.assertGreater(elapsed, 1.9, "the child must get the whole deadline")
             self.assertLess(elapsed, 4, "deadline exceeded its two-second cleanup allowance")
             self.assertTrue(started.exists(), "the fake must actually enter its hanging open")
             pid = int(started.read_text())
@@ -19072,14 +19120,29 @@ class AlertHTTPTest(unittest.TestCase):
                 self.assertNotIn(secret, json.dumps(argv) + json.dumps(results))
 
     def test_deadline_includes_stdin_transfer_to_a_child_that_never_reads(self):
+        clock = self.ChildClock()
+        real_popen = subprocess.Popen
         with tempfile.TemporaryDirectory() as folder:
             marker = Path(folder) / "started"
+
+            def spawn(*args, **kwargs):
+                """Hand the child to send, and start the clock, once it runs; the transfer comes after."""
+                proc = real_popen(*args, **kwargs)
+                limit = time.monotonic() + clock.PATIENCE
+                while not marker.exists() and proc.poll() is None and time.monotonic() < limit:
+                    time.sleep(0.01)
+                clock.start()
+                return proc
+
             source = f"Path({str(marker)!r}).write_text('ready')\ntime.sleep(60)\n"
-            with self.child_helper(folder, source):
-                before = time.monotonic()
+            with self.child_helper(folder, source), \
+                    unittest.mock.patch.object(alert_http, "time", clock), \
+                    unittest.mock.patch.object(alert_http.subprocess, "Popen", side_effect=spawn):
+                before = clock.monotonic()
                 results = alert_http.send([dict(self.request, json={"text": "x" * 500000})], deadline_s=2)
-                elapsed = time.monotonic() - before
+                elapsed = clock.monotonic() - before
             self.assertTrue(marker.exists())
+            self.assertGreater(elapsed, 1.9, "the child must get the whole deadline")
             self.assertLess(elapsed, 4)
             self.assertEqual(results, [self.result("deadline", tries=0)])
 
