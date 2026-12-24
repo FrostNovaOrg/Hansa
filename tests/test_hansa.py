@@ -19789,6 +19789,7 @@ class ParallelRunnerTest(unittest.TestCase):
     def test_a_run_uses_the_git_behind_apples_launcher_and_no_other_program_beside_it(self):
         from tests import run_parallel
         from tests.kit import keep_system_git
+        before = os.environ["PATH"]
         real = self.tmp / "developer" / "git"
         real.parent.mkdir()
         for name in ("git", "python3"):
@@ -19810,10 +19811,14 @@ class ParallelRunnerTest(unittest.TestCase):
                     if changed:
                         self.assertEqual(os.listdir(folder), ["git"])
                         self.assertTrue(os.path.samefile(Path(folder) / "git", real))
-                        keep_system_git(self)  # as a test that starts the real srt
+                        case = unittest.TestCase()  # as a test that starts the real srt; its cleanups run in here
+                        keep_system_git(case)
                         self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
+                        case.doCleanups()
+                        self.assertEqual(os.environ["PATH"], f"{folder}:/usr/bin:/bin")
                 self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
                 self.assertFalse(changed and os.path.exists(folder))
+        self.assertEqual(os.environ["PATH"], before)
 
     def test_2_success_and_skip_exit_zero(self):
         self.module('''
