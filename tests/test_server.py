@@ -2930,7 +2930,8 @@ class BrokenTaskRecordTest(DeskCase):
         self.assertEqual(row["waiting_code"], "task_record")
         self.assertIn(file, row["waiting"])
         self.assertIn(file, self.hansa("show", waits))
-        for held, says in (("all", "nothing new starts"), ("lane a", "nothing starts in lane a"), ("", "holds no lane")):
+        for held, says in (("all", "nothing new starts"), ("lane a", "nothing starts in lane a"), ("", "holds no lane"),
+                           ("all", "no verification is queued"), ("", "tasks that follow it")):
             _, post, _, desk_wide, _ = notify._item(self.desk, {"event": "task_record_broken", "task": tid, "held": held})
             self.assertIn(file, post)
             self.assertIn("Repair the file", post)
@@ -2940,6 +2941,30 @@ class BrokenTaskRecordTest(DeskCase):
             self.hansa("show", tid)
         self.assertIn(file, str(e.exception))
         self.assertIn("lane a", self.hansa("explain", "lane", "a"))
+
+    def test_only_tasks_that_follow_the_broken_one_miss_their_notice_or_verification(self):
+        broken, failed = (self.desk.new_task(x, lane="a", state="failed") for x in ("Breaks", "Failed"))
+        target = {"repo": str(self.repo.resolve()), "base": "main"}
+        follows, other = (self.desk.new_task("Follows", lane="a", after=[x], after_target=target) for x in (broken, failed))
+        d = Dispatcher(self.desk)
+        d.tasks()  # the server's copy: it holds no lane
+        done = self.desk.new_task("Verify me", lane="a", state="done", commits=1,
+                                  verify_after={"lane": "", "effort": "", "note": ""})
+        good = self.record(broken).read_bytes()
+        self.record(broken).write_bytes(b"{")
+        told = lambda: [e["task"] for e in self.events("task_after_held")]
+        with self.starts():
+            with unittest.mock.patch.object(Dispatcher, "verify_after") as verify:
+                Dispatcher(self.desk).tick()  # without a copy: any of them may name it
+                self.assertEqual((told(), verify.call_args_list), ([], []))
+                d.tick()
+                verify.assert_called_once_with(done)
+            self.assertEqual(told(), [other])
+            self.assertIn(f"waiting for {broken}", self.hansa("show", follows))
+            self.record(broken).write_bytes(good)
+            self.desk.update(done, verify_after=None)
+            d.tick()
+        self.assertEqual(told(), [other, follows])
 
     def test_views_of_other_tasks_survive_any_related_broken_record(self):
         work = self.desk.new_task("Work", lane="a", state="done", commits=1, finished=now())

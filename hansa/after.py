@@ -118,6 +118,8 @@ def pending(m: dict, tasks: list) -> list:
                 "blocked": "is blocked (its provider's safety check stopped it; the principal decides what happens to it)",
                 "missing": "task or retry record is missing", "replaced": "replacement is missing",
                 "elsewhere": "merged into another repository or base branch"}.get(state, ""))
+        if latest in getattr(tasks, "broken", ()):  # there, but its record is broken: waited for, not missing
+            why = ""
         out.append({"task": tid, "latest": latest, "state": state, "why": why, "held": bool(why)})
     return out
 

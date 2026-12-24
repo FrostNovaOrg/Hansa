@@ -1022,7 +1022,7 @@ class Dispatcher:
             self.lanes_waiting()
         for m in self.tasks():
             with serve_step():
-                if self.tasks().broken:  # it may be the verification, or the task waited for
+                if self.broken_holds()[1]:  # one never read here: it may be this task's verification or retry
                     continue
                 if verification_due(m):
                     self.verify_after(m["id"])

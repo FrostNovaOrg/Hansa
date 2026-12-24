@@ -2065,7 +2065,10 @@ crash of the machine or an edit by hand) may belong to a task that still runs.
 Until it is repaired, `hansa serve` starts nothing in the lane the task held by
 the last good copy of the record this server read. When it has no such copy, as
 after a restart, it starts nothing new on the desk: no task, verification, try,
-merge check or release. Other work that already runs goes on. The broken task's
+merge check or release. Until then it also queues no verification by itself
+(`--verify`) and gives no notice about tasks queued with `--after`, on the whole
+desk. With a copy, only tasks that follow the broken one wait, without a notice;
+the others go on. Other work that already runs goes on. The broken task's
 own end, time limit and cancellation wait for its record.
 
 `hansa status` and one post to the coordinator name the file (event
