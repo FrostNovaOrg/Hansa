@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import account, gaps
 from .desk import (
-    Desk, LANE_MERGE_BATCH, LANE_TIMEOUT_MIN, merge_hold_message, merge_message, message_fallback, now, provider_entry,
+    BrokenTaskRecord, Desk, LANE_MERGE_BATCH, LANE_TIMEOUT_MIN, merge_hold_message, merge_message, message_fallback, now, provider_entry,
     read_json, release_files_by_lane, release_files_in, write_bytes, write_json,
 )
 from .run_processes import (
@@ -1060,7 +1060,10 @@ def recover_merge_batches(desk: Desk, tasks: list) -> None:
             mc = m.get("merge_check") or {}
             if m["state"] != "merging" or mc.get("phase") != "batched":
                 continue
-            leader = desk.meta(mc["leader"])
+            try:
+                leader = desk.meta(mc["leader"])
+            except BrokenTaskRecord:  # its check may still run: the member stays in its batch until that is known
+                continue
             lmc = leader.get("merge_check") or {}
             if leader["state"] != "merging" or m["id"] not in lmc.get("members", []):
                 desk.update(m["id"], merge_check={"phase": "queued", "queued": mc.get("queued"),

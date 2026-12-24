@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import account, after, build, gaps, installed, installed_text, pictures, project_files, session_vars, without_session
-from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
+from .desk import (DENY_AT, HANSA_IDENTITY, HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, DeskRecordError, event_log_lock, event_record, desk_paths_problem, pattern_path_problem, run_homes, no_read_parts, stop_text, other_envs, Desk, account_home, claude_home, connected_providers, key_name, provider_entry, home_secrets, identity_problem,
                    DEFAULT_COOL_MINUTES, LANE_MERGE_BATCH,
                    refused_rule, argv_rules_problem, path_rule_problem, pattern_chars, kept_from_workers, desks_file, desks_list_problem, other_desks, holding_desks_parts, path_spellings, deny_split, lane_repos, _above, now, merge_message, message_fallback, parse_identity, claude_bin,
                    WRITE_FILE, copy_file, read_json, release_files_by_lane, release_files_in, resolved, task_message, update_message, work_lane_problem, write_bytes, write_json, write_text, write_problems, old_codex_provider)
@@ -279,10 +279,12 @@ class Dispatcher:
         self.memory_error = None  # a failed available-memory reading, recorded once per change
         self.bench_error = None  # the latest failed bench poll, reported once per change
         self.read = None  # (desk.writes, the tasks) as this round last read them; None at the start of a round
-        self.task_records = {}  # folder name -> (path, stamp, private record) from the last scan
+        self.task_records = {}  # folder name -> (path, stamp, private record): each task's last good record
+        self.told_broken = {}  # broken task record -> what its event said is held (tell_broken)
 
     def _round_task(self, previous: dict, name: str) -> dict | None:
-        """Read like read_json, keeping a private copy only for files past the same-tick write window."""
+        """The task's record, with a private copy kept: reused only for files past the same-tick write window, and
+        else for what a record that breaks held (broken_holds). None when it is gone."""
         saved = previous.get(name)
         try:
             if saved is not None:
@@ -296,12 +298,16 @@ class Dispatcher:
                 cutoff = time.time_ns() - 2_000_000_000
                 st = os.fstat(f.fileno())
                 record = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except FileNotFoundError:
             return None
+        except json.JSONDecodeError:
+            record = None
         if not isinstance(record, dict):
-            return None
-        if max(st.st_mtime_ns, st.st_ctime_ns) <= cutoff:
-            self.task_records[name] = path, _task_stamp(st), _copy_record(record)
+            if saved is not None:
+                self.task_records[name] = saved
+            raise DeskRecordError(path)
+        settled = max(st.st_mtime_ns, st.st_ctime_ns) <= cutoff
+        self.task_records[name] = path, _task_stamp(st) if settled else None, _copy_record(record)
         return record
 
     def tasks(self) -> list:
@@ -314,6 +320,29 @@ class Dispatcher:
             read = functools.partial(self._round_task, previous)
             self.read = (self.desk.writes, self.desk.tasks(read_record=read))
         return self.read[1]
+
+    def broken_holds(self) -> tuple:
+        """For the broken task records: the last good copies of those that hold a lane, and the ids of those that may
+        hold any. A copy of a task that holds none is believed unless this server has started the task since."""
+        holding, unknown = [], []
+        for tid in self.tasks().broken:
+            copy = self.task_records[tid][2] if tid in self.task_records else None
+            if copy is not None and lane_occupied(copy):
+                holding.append(copy)
+            elif copy is None or tid in self.procs or tid in self.merge_procs:
+                unknown.append(tid)
+        return holding, unknown
+
+    def tell_broken(self) -> None:
+        """One event for each broken task record, and another when what it holds back changes."""
+        holding, unknown = self.broken_holds()
+        lanes = {m["id"]: occupied_lane(m) for m in holding}
+        now_held = {tid: "all" if tid in unknown else lanes.get(tid, "") and f"lane {lanes[tid]}"
+                    for tid in self.tasks().broken}
+        for tid, held in now_held.items():
+            if self.told_broken.get(tid) != held:
+                self.desk.event("task_record_broken", task=tid, held=held)
+        self.told_broken = now_held
 
     def recover_ends(self) -> None:
         """Repair the save/event gap once at startup, using the log's pre-startup time. Read a byte-bounded
@@ -593,7 +622,7 @@ class Dispatcher:
         recover_merge_batches(desk, self.tasks())
         for tid, proc in list(self.merge_procs.items()):
             with serve_step():
-                if has_ended(proc):
+                if tid not in self.tasks().broken and has_ended(proc):
                     stop(proc.pid, "", proc)
                     if desk.meta(tid)["state"] != "merging":
                         del self.merge_procs[tid]
@@ -661,11 +690,12 @@ class Dispatcher:
             return
         from .release import holds_repo, releases
         tasks = self.tasks()
-        busy = busy_lanes(desk, tasks)
-        free = s["concurrency"] - slots_taken(tasks)
+        holding = [*tasks, *self.broken_holds()[0]]
+        busy = busy_lanes(desk, holding)
+        free = s["concurrency"] - slots_taken(holding)
         # one merge check at a time per repository and base branch, in the order the merges were asked: one
         # that ran beside another would be checked on a base that the other's merge then moves
-        held = {merge_target(s, m.get("lane")) for m in tasks if merge_check_running(m)}
+        held = {merge_target(s, m.get("lane")) for m in holding if merge_check_running(m)}
         # and none, nor a merge, where a release runs: it sends out the commit the principal saw (one that runs
         # from a fixed checkout of that commit holds nothing)
         releasing = {r.get("repo") for r in releases(desk) if holds_repo(r)}
@@ -753,7 +783,7 @@ class Dispatcher:
                                              lambda fields: write_try(desk, ln, {**t, **fields}), {"timed_out": True})
                         finally:
                             stop(t.get("pid"), t.get("pid_start", ""), proc)
-                if t.get("phase") != "queued" or not starting:
+                if t.get("phase") != "queued" or not starting or ln in map(occupied_lane, self.broken_holds()[0]):
                     continue
                 if ln not in s["lanes"]:
                     end_try(desk, ln, {"ok": False, "steps": {}, "note": f"lane {ln} is no longer in settings"})
@@ -935,7 +965,10 @@ class Dispatcher:
         memory_low = False
         with serve_step():
             memory_low = self.memory(s)
-        low = bool(low or memory_low or desks_list_problem())  # an unreadable list of desks holds new runs too
+        with serve_step():
+            self.tell_broken()
+        # an unreadable list of desks holds new runs too, and so does a broken task record that may hold any lane
+        low = bool(low or memory_low or desks_list_problem() or self.broken_holds()[1])
         with serve_step():
             self.probe_providers(s, quota_allowed=not low)
         with serve_step():
@@ -961,7 +994,7 @@ class Dispatcher:
             self.record(self.tasks())
         for tid, proc in list(self.procs.items()):
             with serve_step():
-                if has_ended(proc):
+                if tid not in self.tasks().broken and has_ended(proc):  # a broken record's end waits for its repair
                     if desk.meta(tid).get("pid") != proc.pid:  # its end was saved before a later write failed
                         del self.procs[tid]
                         continue
@@ -989,6 +1022,8 @@ class Dispatcher:
             self.lanes_waiting()
         for m in self.tasks():
             with serve_step():
+                if self.tasks().broken:  # it may be the verification, or the task waited for
+                    continue
                 if verification_due(m):
                     self.verify_after(m["id"])
                 if m["state"] == "queued" and any(dep["held"] and [dep["task"], dep["latest"]]
@@ -1022,7 +1057,8 @@ class Dispatcher:
         from .release import tick as releases
         seen = []  # the releases as the releases' round last read them: the summary below counts them
         with serve_step():  # before merge checks: a yes waits for none only queued
-            releases(desk, s, self.release_procs, starting=not low, tasks=self.tasks, pending=self.pending_stops,
+            releases(desk, s, self.release_procs, starting=not low, pending=self.pending_stops,
+                     tasks=lambda: [*self.tasks(), *self.broken_holds()[0]],
                      watch_procs=self.release_watch_procs, seen=seen)
         with serve_step():
             self.merge_checks(s, starting=not low)
@@ -1031,9 +1067,10 @@ class Dispatcher:
         with serve_step():  # what the status line of the coordinator's session shows (plugin.summary)
             from . import plugin
             plugin.write_summary(desk, s, self.tasks(), seen[1] if seen and seen[0] == desk.writes else None)
-        if desk.paused() or low:  # disk or memory under its floor: existing work goes on
+        holding, unknown = self.broken_holds()  # again: a record may have broken since the round began
+        if desk.paused() or low or unknown:  # disk or memory under its floor: existing work goes on
             return
-        tasks = self.tasks()
+        tasks = [*self.tasks(), *holding]
         free = s["concurrency"] - slots_taken(tasks)
         busy = busy_lanes(desk, tasks)
         waits = {}  # this round's answer of start_waits, by lane

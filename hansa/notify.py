@@ -391,6 +391,12 @@ def _item(desk: Desk, e: dict, me=None):
             if label and paren and detail.startswith(old):
                 line = f"{head}{label}{at} (reason {_quoted(desk, why)}){detail[len(old):]}"
         return ("provider", e.get("provider")), line, None, True, None
+    if kind == "task_record_broken":
+        held = e.get("held")
+        return (("record", tid), desk.broken_text([str(tid)]) + ". Until then " + (
+            "nothing new starts, as hansa serve cannot tell which lane it holds" if held == "all" else
+            f"nothing starts in {held}" if held else "its own work waits; it holds no lane, so other tasks go on"),
+            None, True, None)
     if kind == "disk_low":
         return ("disk",), (f"free space is under the floor ({e.get('floor') or 0:g} GB): "
                            + "; ".join(e.get("volumes") or []) + f": hansa serve starts {disk.STARTS} until "
