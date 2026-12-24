@@ -20,7 +20,8 @@ def _changes(old, new, path=()):
     if old == new and type(old) is type(new):
         return
     # env is one lane setting, as are lists. Named lanes, providers and targets are maps of settings.
-    if (not path or path[-1] != "env") and (isinstance(old, dict) or old is MISSING) and (
+    lane_env = len(path) == 3 and path[0] == "lanes" and path[-1] == "env"
+    if not lane_env and (isinstance(old, dict) or old is MISSING) and (
             isinstance(new, dict) or new is MISSING):
         before, after = ({} if old is MISSING else old), ({} if new is MISSING else new)
         if before or after:

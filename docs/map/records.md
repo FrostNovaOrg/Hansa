@@ -10,7 +10,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 - `hansa/gaps.py::collect` and `hansa/gaps.py::mark` keep findings and their marks. `hansa/gaps.py::add` saves the note and its initial `later` mark together under the desk lock. `hansa/gaps.py::settle_queued` follows fix tasks through retries and settles marks at merge, close, cancellation and server recovery.
 - `hansa/notes.py::archive`: moving a section out of a note.
 - `hansa/cost.py::report`, `hansa/cost.py::task_runs`, `hansa/cost.py::scan` and `hansa/cost.py::price_for`: what `hansa cost` and the page's cost add up.
-- `hansa/prices.py::read` returns usable prices, a file problem and skipped model names or validation problems. `hansa/prices.py::change` checks the expected prices under the lock before replacing the table. Both use `hansa/desk.py::price_problems` for entries.
+- `hansa/prices.py::read_table` returns usable prices, a file problem and skipped models with reasons. `hansa/prices.py::read` lists just the skipped names or reasons alongside the usable prices and file problem. `hansa/prices.py::change` checks expected prices under the lock before replacing the table. Both reads and writes use `hansa/desk.py::price_problems`.
 - `hansa/after.py::validate` and `hansa/after.py::pending`: dependencies at `hansa add`, and what a task still waits for. `hansa/after.py::retry_roots` walks readable parent records for a merge hold.
 - `hansa/rests.py::start_rest`, `hansa/rests.py::end_rest` and `hansa/rests.py::record`: a provider's rest, here and account-wide.
 
@@ -28,7 +28,7 @@ The desk's records beside the tasks themselves. `hansa/goals.py`: goals and prod
 - A replacement validates every decision under the desk lock before appending its entry. Replay accepts a single id or a list in `replaces`.
 - Cost must not count a run twice: a run's numbers move to its attempt record when the task is queued again. A new source of usage needs the same rule.
 - A price change preserves skipped entries unless it names them. A skipped entry has no usable price for the comparison.
-- `hansa/cost.py::PriceTables` reads the account once per report. `hansa/cost.py::_lookup` tries exact and undated names in the desk before either in the account. Only a missing desk `prices` key adds built-ins last. Cache prices default to multiples of the input price.
+- `hansa/cost.py::PriceTables` reads the account once per report. `hansa/cost.py::_lookup` tries exact and undated names in the desk before either in the account. Only a missing desk `prices` key adds built-ins last. `hansa/desk.py::Desk.save_settings` keeps that key absent while prices match the defaults. Cache prices default to multiples of the input price.
 - A rest is identified across desks by hashes only; a missing account file must leave the desk's own state working.
 - `--after` must never let a task drift to another repository or base.
 

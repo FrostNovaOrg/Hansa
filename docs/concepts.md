@@ -168,6 +168,10 @@ of what workers may not read, hansa records who added them and when; those
 details do not count as a second setting change. Saves that change nothing,
 refused saves, and dry validation add no history.
 
+Only the desk that saves an account price records the principal's changes, one
+per field under `account_prices.MODEL.FIELD`. These entries follow the account
+write and remain even if saving the desk's own settings then fails.
+
 All settings writers record changes: the page, `hansa init`, `hansa example`,
 `hansa lane add/set/remove/target/brief`, `hansa hide`, `hansa concurrency`,
 `hansa disk-floor`, and `hansa memory-floor`. This records changes made through
