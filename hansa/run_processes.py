@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from . import account
-from .desk import Desk, now, read_json, write_json
+from .desk import BrokenTaskRecord, Desk, now, read_json, write_json
 
 # Set the child's score before srt can hide /proc; its children inherit it. A shell wrapper
 # is safe when serve has threads (preexec_fn is not), and a refused write must not stop a run.
@@ -869,15 +869,15 @@ SERVE_ERRORS = contextvars.ContextVar("serve_errors", default=None)
 
 @contextlib.contextmanager
 def serve_step():
-    """A write failure holds back only this operation; serve reports it after the rest of the round.
+    """A write failure or a broken task record holds back only this operation; serve reports it after the round.
     Outside a serve round, callers still get the error immediately."""
     try:
         yield
-    except OSError as e:
+    except (OSError, BrokenTaskRecord) as e:
         errors = SERVE_ERRORS.get()
         if errors is None:
             raise
-        errors.append(e)
+        errors.append(e if isinstance(e, OSError) else OSError(str(e)))  # a SystemExit would end the server
 
 
 def save_stopped(pending: dict, key, run: dict, save, fields=None) -> None:

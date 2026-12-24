@@ -8,7 +8,7 @@ Run the server round, recover interrupted dispatch, manage bench access and reco
 
 The dispatcher tracks processes, pending stops, probes and bench hand-ins across rounds. It reads the desk's task records and event log to recover earlier starts and ends. Server records keep the running code, locale and session environment.
 
-`hansa/run.py::Dispatcher.tasks` calls `hansa/desk.py::Desk.tasks` to scan task folders each round and after local writes. Only the dispatcher keeps records across scans. `hansa/run.py::Dispatcher._round_task` compares the path's metadata with the open file's saved metadata and copies unchanged records for the round. Recent writes, failed reads and removed folders leave no entry. Reads under the desk lock bypass both the round's list and the saved records.
+`hansa/run.py::Dispatcher.tasks` calls `hansa/desk.py::Desk.tasks` to scan task folders each round and after local writes. Only the dispatcher keeps records across scans. `hansa/run.py::Dispatcher._round_task` compares the path's metadata with the open file's saved metadata and copies unchanged records for the round. Records written too recently are kept but read again; removed folders leave no entry. A record that is no JSON object keeps its last good copy, from which `hansa/run.py::Dispatcher.broken_holds` tells the lane its run may still hold; without a copy nothing new starts. Reads under the desk lock bypass both the round's list and the saved records.
 
 ## Dependencies
 

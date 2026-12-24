@@ -3964,7 +3964,11 @@ def _lane_remove(desk: Desk, a, s: dict, new: dict) -> None:
         raise SystemExit("hansa: --keep puts what the worktree holds on a new branch and --discard drops it; choose "
                          "one. Nothing was changed")
     what = f"lane {name}" if known else f"lane {name}, which is gone,"
-    tasks = [m for m in desk.tasks() if task_uses_lane(m, name)]
+    tasks = desk.tasks()
+    if tasks.broken:
+        raise SystemExit(f"hansa: {what} may still hold a task's work, so nothing was changed: "
+                         + desk.broken_text(tasks.broken))
+    tasks = [m for m in tasks if task_uses_lane(m, name)]
     busy = [m["id"] for m in tasks if m["state"] in IN_PROGRESS]
     if busy:
         raise SystemExit(f"hansa: {what} still has {', '.join(busy)} queued or running; nothing was "

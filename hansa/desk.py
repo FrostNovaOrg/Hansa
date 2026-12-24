@@ -845,6 +845,35 @@ def read_desk_record(path: Path, shape: type, default=None):
     return record
 
 
+class BrokenTaskRecord(SystemExit):
+    """A task's record is there but is no JSON object. Commands end with this; a server round goes on (serve_step)."""
+
+
+class TaskList(list):
+    """The task records read, and `broken`: the ids of those there but no JSON object, whose runs may still go on."""
+    broken = ()
+
+
+def read_task_object(path: Path):
+    """A task's record; None when it is gone, DeskRecordError when it is no JSON object. What keeps the file from
+    being read at all (OSError, or bytes that are not UTF-8) comes as it is."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except json.JSONDecodeError:
+        record = None
+    if not isinstance(record, dict):
+        raise DeskRecordError(path)
+    return record
+
+
+def read_related(path: Path) -> dict:
+    """The record of a task another one names, for what is only said of it: {} when it is gone or broken."""
+    m = read_json(path)
+    return m if isinstance(m, dict) else {}
+
+
 def read_task_record(path: Path):
     """Read a task in a merge hold's chain, distinguishing missing from damaged records."""
     m = read_desk_record(path, dict)
@@ -4330,8 +4359,11 @@ class Desk:
                 before = old["lanes"].get(name)
                 if isinstance(ln, dict) and before and ln.get("base", "main") != before.get("base", "main"):
                     # Started work must keep its destination and the lane its merge check holds.
-                    held = [m["id"] for m in self.tasks() if task_uses_lane(m, name)
+                    tasks = self.tasks()
+                    held = [m["id"] for m in tasks if task_uses_lane(m, name)
                             and (m["state"] in STARTED or awaiting_review(m))]
+                    if tasks.broken:  # any of them may be of this lane
+                        problems.append(f"lane {name}: cannot change base: {self.broken_text(tasks.broken)}")
                     if held:
                         problems.append(f"lane {name}: cannot change base while {', '.join(held)} is running, merging "
                                         "or finished and waiting for review; merge or close them first (hansa merge / "
@@ -4764,7 +4796,7 @@ class Desk:
             from . import after, goals
             after.validate(self, opts)
             if opts.get("parent"):
-                parent = read_json(self.tasks_dir / opts["parent"] / "meta.json", {}) or {}
+                parent = read_related(self.tasks_dir / opts["parent"] / "meta.json")
                 opts["goal"] = parent.get("goal", "")
             elif opts.get("goal"):
                 goals.goal(self, opts["goal"], open_only=True)
@@ -4812,10 +4844,20 @@ class Desk:
         return self.tasks_dir / tid / "meta.json"
 
     def meta(self, tid: str) -> dict:
-        m = read_json(self._meta_path(tid))
-        if not isinstance(m, dict):
+        path = self._meta_path(tid)
+        try:
+            m = read_task_object(path)
+        except DeskRecordError:
+            raise BrokenTaskRecord(f"hansa: {self.broken_text([tid])}") from None
+        if m is None:
             self._no_task(tid)
         return m
+
+    def broken_text(self, ids) -> str:
+        """What to do about task records that are no JSON objects; '' for none."""
+        files = ", ".join(self.display_text(str(self.tasks_dir / x / "meta.json"), width=None) for x in ids)
+        return files and (f"broken task record: {files} cannot be read as a JSON object. Repair the file or put back a "
+                          "good copy (one from before the task started only once its worker has ended); hansa serve then goes on from what it says, without a restart")
 
     def merge_task(self, tid: str) -> dict:
         """A named task must be readable to merge it or link a to-do to it."""
@@ -4863,17 +4905,20 @@ class Desk:
 
     def tasks(self, *, strict: bool = False, read_record=None) -> list:
         """List task folders in order. Only the dispatcher supplies a reader for each folder name."""
-        if not self.tasks_dir.is_dir():
-            return []
-        out = []
-        for name in sorted(self._task_folders()):
-            if read_record is not None and not strict:
-                m = read_record(name)
-            else:
-                path = self.tasks_dir / name / "meta.json"
-                m = read_desk_record(path, dict) if strict else read_json(path)
-            if isinstance(m, dict):
+        out, broken = TaskList(), []
+        for name in sorted(self._task_folders()) if self.tasks_dir.is_dir() else []:
+            path = self.tasks_dir / name / "meta.json"
+            try:
+                m = (read_desk_record(path, dict) if strict else read_record(name) if read_record is not None
+                     else read_task_object(path))
+            except DeskRecordError:
+                if strict:
+                    raise
+                broken.append(name)
+                continue
+            if m is not None:
                 out.append(m)
+        out.broken = broken
         return out
 
     # -- provider state, asks, web token ------------------------------------

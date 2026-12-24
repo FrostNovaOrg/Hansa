@@ -882,13 +882,14 @@ def waiting_looks(desk: Desk, s: dict, tasks: list | None = None, server: dict |
             "resource": resource, "server": server, "held": sandbox_held(desk),
             "lane_wait": {occupied_lane(x): x for x in tasks if x.get("lane_wait_since")},
             "not_looking": not_looking(desk, server), "desks": desks_list_problem(),
+            "broken": desk.broken_text(getattr(tasks, "broken", ())),
             "problems": {p: provider_problem(desk, s, p) for ln in s["lanes"].values() for p in ln.get("providers", [])},
             "provider_state": desk.provider_state()}
 
 
 # The codes waiting_detail gives (waiting_code), in the order it tries them; docs/desk.md's tables and the page's
 # waitReasons hold these names, and a test ties them together.
-WAITING_CODES = ("after", "paused", "desks_list", "disk", "memory", "no_work_lanes", "no_lanes", "slot", "ready",
+WAITING_CODES = ("after", "paused", "desks_list", "disk", "memory", "no_work_lanes", "no_lanes", "slot", "task_record", "ready",
                  "lanes")
 # a lane's reason in a `lanes` code's reasons
 WAITING_LANE_CODES = ("missing_lane", "after_lane", "merge_lane", "verify_lane", "start", "sandbox", "busy",
@@ -967,6 +968,8 @@ def waiting_detail(desk: Desk, s: dict, m: dict, busy: set, looks: dict | None =
             if running >= s["concurrency"]:
                 return result("slot", f"waits for a free slot ({running} of {s['concurrency']} running; hansa concurrency)",
                               running=running, concurrency=s["concurrency"])
+            if lk.get("broken"):  # only hansa serve may know which lane it holds
+                return result("task_record", f"waits if this lane is, or may be, held by a {lk['broken']}")
             why_not = lk["not_looking"]
             text = (f"ready for lane {ln} on {ready[0]}, but {why_not}" if why_not else
                     f"ready for lane {ln} on {ready[0]}; starts when `hansa serve` next looks (within seconds)")

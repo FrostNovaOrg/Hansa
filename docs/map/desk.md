@@ -29,7 +29,7 @@ Loads only `states`, `outside` and the package. Other imports stay in functions.
 ## Parts of the file
 
 - `NAME` to `TARGET_FIELDS`: names, limits, provider kinds, home secrets, env rules, settings, lane and target fields.
-- `now` to `read_task_record`: file I/O, event locks and appends, strict reads (`DeskRecordError`).
+- `now` to `read_task_record`: file I/O, event locks and appends, strict reads, `BrokenTaskRecord`.
 - `_is_int` to `is_host`: `validate` and its checks.
 - `_folds` to `_builtin_above`: filesystem aliases and how the disk sees a path.
 - `server_home_overlap` to `antigravity_problems`: adapter program and home paths.

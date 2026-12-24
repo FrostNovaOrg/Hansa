@@ -14,4 +14,4 @@ Identify processes across server restarts, stop work a run left behind, record L
 ## Server liveness
 
 - `hansa/run_processes.py::beat` records round progress and `hansa/run_processes.py::pulse` records that the server process answers. `hansa/run_processes.py::server_state` reads both records and the lock held by `hansa/cli.py::hold_server_lock`. `hansa/run_processes.py::ROUND_QUIET` and `hansa/run_processes.py::STUCK_AFTER` set the thresholds for a busy or stuck server.
-- `hansa/run_processes.py::serve_step` collects write errors for a server round in `hansa/run_processes.py::SERVE_ERRORS`.
+- `hansa/run_processes.py::serve_step` collects write errors and broken task records for a server round in `hansa/run_processes.py::SERVE_ERRORS`.

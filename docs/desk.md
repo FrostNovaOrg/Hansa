@@ -743,6 +743,7 @@ same English sentence. Codes and values are:
 | `no_work_lanes` | none |
 | `no_lanes` | none |
 | `slot` | `running`, `concurrency`, or none |
+| `task_record` | none; `waiting` names the broken task record that may hold the lane |
 | `ready` | `lane`, `provider`, `server` (up, busy, gone or stuck), `seconds` since the last round |
 | `lanes` | `reasons`: ordered `{code, values, text}` objects, with each English clause in `text` |
 
@@ -830,7 +831,7 @@ carry `task`:
   wrote it), `task_not_started`, `task_after_held`, `start_held`, `paused`,
   `resumed`, `ask`, `ask_closed`, `key_set`, `key_removed`, `settings_saved`
   (by whom, and which settings), `provider_checked`, `srt_tried` (the sandbox
-  tried as the server starts), `disk_low`, `disk_ok`.
+  tried as the server starts), `disk_low`, `disk_ok`, `task_record_broken`.
 
 Other kinds are folded into one line, “N other records”, after the sentences;
 opened, it shows them with their raw event name and `key=value` text, and stays
@@ -2058,6 +2059,30 @@ settings file still uses the defaults, as when creating a desk. These checks
 keep hansa from acting on incomplete settings and remain necessary while
 settings are stored in this file.
 
+### Repairing a task's record
+
+A `tasks/<id>/meta.json` that is there but holds no JSON object (a full disk, a
+crash of the machine or an edit by hand) may belong to a task that still runs.
+Until it is repaired, `hansa serve` starts nothing in the lane the task held by
+the last good copy of the record this server read. When it has no such copy, as
+after a restart, it starts nothing new on the desk: no task, verification, try,
+merge check or release. Until then it also queues no verification by itself
+(`--verify`) and gives no notice about tasks queued with `--after`, on the whole
+desk. With a copy, only tasks that follow the broken one wait, without a notice;
+the others go on. Other work that already runs goes on. The broken task's
+own end, time limit and cancellation wait for its record.
+
+`hansa status` and one post to the coordinator name the file (event
+`task_record_broken`). Commands on that task, `hansa lane remove` and a change of
+a lane's base refuse; other tasks and lanes stay readable. Repair the JSON or
+put back a good copy from your own backup: the next round goes on from what it
+says, without a restart. A copy from before the task started says `queued`, and
+hansa would start the task again in the worktree where its worker may still
+write: put such a copy back only once that worker has ended. A record that is missing altogether counts as no task,
+so move a task's folder away only once you know that nothing of it still runs.
+A file the server cannot read at all (its permissions, say, or bytes that are
+not UTF-8) stops each round until it can be read.
+
 ### Where a desk's files are
 
 The desk's files are under its directory; see the top of [`hansa/desk.py`](../hansa/desk.py).
@@ -2066,7 +2091,7 @@ The account's desk list lives outside it, as described [above](#starting-the-ser
 
 Each round of `hansa serve` lists the task folders and checks each `meta.json`.
 The dispatcher reuses a record only if the file's device, inode, size, modification
-time and change time still match. It keeps no record read within two seconds of
+time and change time still match. It reuses no record read within two seconds of
 a change, since the file's clock may give two writes the same time. Changes made
 from the command line or the page appear in the next round. Both read task
 records from disk, as do decisions made under the desk lock.

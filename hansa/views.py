@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, prices, release, up
-from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
+from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, read_related, BrokenTaskRecord, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message, run_homes,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, DEFINITE_VERDICTS, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
@@ -274,6 +274,14 @@ def verdict_note(row: dict, task: str | None = None) -> str:
     return f" ({'; '.join(parts)})" if parts else ""
 
 
+def _related(desk: Desk, tid: str) -> dict:
+    """Another task's record for a view of this one, which a broken record there must not stop."""
+    try:
+        return desk.meta(tid)
+    except BrokenTaskRecord:
+        return {"id": tid, "state": "unreadable"}
+
+
 def verification(desk: Desk, m: dict, *, latest: bool = False, history: dict | None = None):
     """The standing verification, with the newest attempt alongside it; latest=True for run/cancel guards."""
     vid = m.get("verify")
@@ -283,8 +291,8 @@ def verification(desk: Desk, m: dict, *, latest: bool = False, history: dict | N
         v = as_closed_now(v)
         return {"task": v["id"], "state": v["state"], "verdict": v.get("verdict", ""), "lane": v.get("lane", ""),
                 **({"after_ceiling": after_ceiling(v)} if after_ceiling(v) else {})}
-    newest = row(desk.meta(vid))
-    if latest:
+    newest = row(desk.meta(vid) if latest else _related(desk, vid))
+    if latest or newest["state"] == "unreadable":
         return newest
     v = row(standing_verification(desk, m))
     if history:
@@ -448,7 +456,7 @@ def merge_check_text(desk: Desk, m: dict, tasks: list | None = None, sentence: b
     base = desk.settings()["lanes"].get(m.get("lane"), {}).get("base") or "main"
     if len(mc.get("members", [])) > 1:
         owner = mc["leader"]
-        running = desk.meta(owner).get("merge_check") or {}
+        running = _related(desk, owner).get("merge_check") or {}
         return (f"merge check running on lane {lane}: checked with {', '.join(x for x in mc['members'] if x != m['id'])}; "
                 f"{owner}'s check runs on {str(running.get('commit', ''))[:10]}; "
                 f"output: hansa show {owner} --merge-check-log ({desk.tasks_dir / owner / 'merge-check.log'})")
@@ -1394,6 +1402,7 @@ def status(desk: Desk) -> dict:
         "merge_targets": [why for n, ln in sorted(s["lanes"].items()) if (why := merge_targets_problem(n, ln))],
         "shared_writes": shared_writes(desk.root, s),  # write-list folders another listed desk's lanes write too
         "desks_stop": desks_list_problem(),  # the account's list of desks cannot be read: no run starts
+        "broken_records": desk.broken_text(tasks.broken),  # task records that are no JSON objects
         # entries of what workers may not read that stop every run, and those left out of runs (desk.no_read_parts)
         "no_read_stop": stop_text(no_read[2]), "no_read_left_out": no_read[1],
         "concurrency": s["concurrency"],
@@ -1619,6 +1628,8 @@ def status_text(st: dict) -> str:
     out += [f"WARNING: {x}" for x in st.get("shared_writes") or []]
     out += [f"STOPPED: {st['no_read_stop']}"] if st.get("no_read_stop") else []
     out += [f"STOPPED: {st['desks_stop']}"] if st.get("desks_stop") else []
+    out += [f"STOPPED: {st['broken_records']}. Until then nothing starts in the lane it holds, and nothing new at all "
+            "while hansa serve cannot tell which lane that is"] if st.get("broken_records") else []
     out += [f"what workers may not read, entry left out: {x.removeprefix(DENY_AT)}"
             for x in st.get("no_read_left_out") or []]
     out += [page_text(st["page"])] if st.get("page") else []
@@ -1650,7 +1661,8 @@ def status_text(st: dict) -> str:
     for ln in lanes:
         out.append(f"  {ln['name']:<{wn}}  {' > '.join(ln['providers']):<{wp}}  "
                    + (ln["task"] or ("held by a try (hansa lane try)" + tries.get(ln["name"], "") if ln.get("trying") else
-                                     "UNABLE TO RUN" if {"work", "start"} & set(ln.get("held") or {}) else "free"))
+                                     "UNABLE TO RUN" if {"work", "start"} & set(ln.get("held") or {}) else
+                                     "free, or held by the broken task record" if st.get("broken_records") else "free"))
                    + (f" · waiting: {ln['waiting']}" if ln.get("waiting") else "")
                    + (f" · merge lane for lanes {', '.join(ln['merge_for']) or '(none yet)'}; takes no work"
                       if ln.get("merge_lane") else "")
@@ -2104,7 +2116,7 @@ def blocked_show_text(desk: Desk, m: dict, page_messages=None, *, next_step=None
 def verification_blocked_line(desk: Desk, m: dict) -> str:
     """For a task whose latest verification is blocked (run.block): that it is, and its to-do; nothing of it."""
     from .run import blocked_held, blocked_outcome
-    v = desk.meta(m["verify"]) if m.get("verify") else {}
+    v = _related(desk, m["verify"]) if m.get("verify") else {}
     if not v.get("blocked"):
         return ""
     todo = (v.get("blocked") or {}).get("todo")
@@ -2201,7 +2213,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                if verifying else STATES.get(m["state"], ""))
     verified_task = None
     if verifying:
-        verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
+        verified_task = read_related(desk.tasks_dir / str(m.get("parent")) / "meta.json")
         own = verified_task.get("lane") or ""
         on = "runs" if m["state"] in UNFINISHED else "ran"
         meaning += (f"; it {on} on lane {m.get('lane') or 'any'}"
@@ -2543,7 +2555,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, cl
     if verifying:
         if state == "done":
             if verified_task is None:
-                verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
+                verified_task = read_related(desk.tasks_dir / str(m.get("parent")) / "meta.json")
             release_held = False
             if m.get("verdict") in UNHELD_VERDICTS:
                 standing = standing_verification(desk, verified_task) or {}
@@ -2578,7 +2590,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, cl
     if state != "done":
         return None
 
-    held_by = desk.meta(m["verify"]) if m.get("verify") else {}
+    held_by = _related(desk, m["verify"]) if m.get("verify") else {}
     if held_by.get("state") == "blocked" and blocked_held(desk, held_by):
         return blocked_next(desk, held_by) + f" (hansa merge {tid} and hansa verify {tid} wait for it)"
     if m.get("leaked"):

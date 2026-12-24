@@ -617,6 +617,7 @@ const T = ZH ? {
     }).join("；"),
     after_lane:v => `工作线 ${v.lane} 不在依赖任务的仓库和基础分支 ${v.base}（${v.repo}）上`,
     desks_list:(v, render, text) => `无法读取账户的工作台列表，新任务暂不开始：${text}`,
+    task_record:(v, render, text) => `有任务记录损坏，这条工作线可能被它占用，修复前暂不开始：${text}`,
     disk:v => `磁盘空间低于下限，暂停新任务：${v.volumes.map(x => `${x.mount}${x.places?.length ? "（" + x.places.map(p => messageText(p)).join("、") + "）" : ""} 可用 ${x.free}，下限 ${x.floor}，恢复需 ${x.again}${x.total ? "，总容量 " + x.total : ""}`).join("；")}`,
     memory:v => `可用内存 ${v.available} 低于下限 ${v.floor}，暂停新任务，等待恢复到 ${v.again}`,
     ready:v => `工作线 ${v.lane} 和服务商 ${v.provider} 已就绪；` + (v.server === "gone" ? "后台未运行，请运行 hansa up"
@@ -800,7 +801,8 @@ const T = ZH ? {
     provider_checked:e => `服务商 ${e.provider || "—"} 已检查：${e.ok ? "可用" : "失败"}${e.detail ? `（${e.detail}）` : ""}`,
     srt_tried:e => `后台启动时试了沙箱（srt）：${e.ran ? "能运行" : !e.found ? "没找到" : "没能运行"}${!e.ran && e.said ? `：${e.said}` : ""}`,
     disk_low:e => `磁盘空间不足：${(Array.isArray(e.volumes) ? e.volumes : []).join("；") || "—"}`,
-    disk_ok:() => "磁盘空间已回到下限以上"
+    disk_ok:() => "磁盘空间已回到下限以上",
+    task_record_broken:() => "任务记录损坏，读不出来；修复 meta.json 后自动继续"
   },
   tokensNoPrice:"token 没价目", keyInChange:"改动中包含密钥，不能合并", markersInChange:"改动里留着冲突标记，不能合并",
   mcBatch:(members, owner) => `与 ${members.join(", ")} 一起检查；运行 ${owner} 的合并检查`,
@@ -875,6 +877,7 @@ const T = ZH ? {
     after:(v, render, text) => text,
     after_lane:(v, render, text) => text,
     desks_list:(v, render, text) => text,
+    task_record:(v, render, text) => text,
     disk:v => `Free disk space is below its floor; new work waits: ${v.volumes.map(x => `${x.mount}: ${x.free} free, floor ${x.floor}, resumes at ${x.again}`).join("; ")}`,
     memory:v => `Available memory ${v.available} is below its floor ${v.floor}; new work waits for ${v.again}`,
     ready:v => `ready for lane ${v.lane} on ${v.provider}; ` + (v.server === "gone" ? "server is not running: run hansa up"
@@ -1046,7 +1049,8 @@ const T = ZH ? {
     provider_checked:e => `Provider ${e.provider || "—"} checked: ${e.ok ? "ready" : "failed"}${e.detail ? ` (${e.detail})` : ""}`,
     srt_tried:e => `Sandbox (srt) tried as the server started: ${e.ran ? "it runs" : !e.found ? "not found" : "it did not run"}${!e.ran && e.said ? `: ${e.said}` : ""}`,
     disk_low:e => `Disk space low: ${(Array.isArray(e.volumes) ? e.volumes : []).join("; ") || "—"}`,
-    disk_ok:() => "Disk space back above the floor"
+    disk_ok:() => "Disk space back above the floor",
+    task_record_broken:() => "Task record broken: repair its meta.json, and work goes on by itself"
   },
   tokensNoPrice:"tokens without a price", keyInChange:"holds a key: cannot be merged", markersInChange:"holds conflict markers: cannot be merged",
   mcBatch:(members, owner) => `Checked with ${members.join(", ")}; ${owner}’s check runs`,
