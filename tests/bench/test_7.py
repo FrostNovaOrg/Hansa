@@ -544,6 +544,29 @@ class BenchManagementTest(unittest.TestCase):
         self.assertIn("with status 137 during its step 'install packages", failure)
         self.assertNotIn("memory", failure + shown + status)  # killed, reason unknown: no guess
 
+    def test_provisioning_key_split_by_memory_limit_before_first_step(self):
+        # Exactly the last 15 bytes of the key would survive a raw 64 KiB cut.
+        printed = "KEY" + "x" * (65536 - 15 - len("\nfailed")) + "\nfailed"
+        for text in self.provisioning_fails(printed, lambda c: subprocess.CalledProcessError(1, c)):
+            self.assertIn("before its first step", text)
+            self.assertEqual(text.splitlines()[1:], ["failed"])
+
+    def test_provisioning_keeps_first_whole_line_after_marker_falls_out(self):
+        for prefix in ("", "partial"):
+            with self.subTest(prefix=prefix):
+                printed = "step: install\n" + prefix + "first\n" + "x" * (65536 - len("first\n"))
+                _, failure, _ = self.provisioning_fails(printed, lambda c: subprocess.CalledProcessError(1, c))
+                expected = ["x" * 200] if prefix else ["first", "x" * 200]
+                self.assertEqual(failure.splitlines()[1:], expected)
+
+    def test_provisioning_reports_omitted_unterminated_line(self):
+        printed = "step: install\n" + "x" * 65537
+        for text in self.provisioning_fails(printed, lambda c: subprocess.TimeoutExpired(c, 60)):
+            self.assertIn("step 'install'", text)
+            self.assertIn("left out", text)
+            self.assertNotIn("step printed", text)
+            self.assertNotIn("xxx", text)
+
     def test_provisioning_step_known_after_its_marker_leaves_the_memory_tail(self):
         flood = "step: make the slots disk\n" + "".join(f"mke2fs line {i} " + "y" * 100 + "\n" for i in range(1000))
         _, failure, _ = self.provisioning_fails(flood + "mkfs.ext4: No space left\n",

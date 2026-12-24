@@ -30,14 +30,14 @@ os.chmod(p, 0o700); shutil.chown(p, 'bench', 'bench'); os.sync()
 
 class LimaCalledProcessError(subprocess.CalledProcessError):
     # step: the last "step: ..." marker line seen (None if none); tail: the redacted 64 KiB memory tail.
-    step, tail = None, ""
+    step, tail, omitted = None, "", False
 
     def __str__(self):
         return super().__str__() + "\n" + self.stderr.decode("utf-8", errors="replace")
 
 
 class LimaTimeoutExpired(subprocess.TimeoutExpired):
-    step, tail = None, ""
+    step, tail, omitted = None, "", False
 
     def __str__(self):
         return super().__str__() + "\n" + self.stderr.decode("utf-8", errors="replace")
@@ -46,6 +46,7 @@ class LimaTimeoutExpired(subprocess.TimeoutExpired):
 class _Tail(bytearray):
     """The bounded tail, plus the last complete "step: ..." marker line, seen however long ago."""
     step = None
+    omitted = False
 
 
 @contextmanager
@@ -64,6 +65,7 @@ def _stderr_tail():
         del line[256:]  # A longer line is no marker; only its start matters.
     def drain():
         grace = 65536
+        partial = False
         while not done.is_set() or grace > 0:
             if not select.select([reader], [], [], 0.05)[0]:
                 if done.is_set() and not select.select([reader], [], [], 0)[0]: break
@@ -73,8 +75,17 @@ def _stderr_tail():
             if not data: break
             markers(data)
             tail.extend(data)
-            del tail[:-65536]
+            if len(tail) > 65536:
+                partial = tail[-65537] != ord("\n")
+                del tail[:-65536]
             if after_done: grace -= len(data)
+        if partial:  # A key split at the cut would escape redaction.
+            end = tail.find(b"\n")
+            if end < 0:
+                tail[:] = b"Hansa left out a line longer than 64 KiB."
+                tail.omitted = True
+            else:
+                del tail[:end + 1]
     with os.fdopen(writer, "wb", buffering=0) as errors:
         thread = threading.Thread(target=drain)
         thread.start()
@@ -133,6 +144,7 @@ class VM:
             else:
                 failure = LimaCalledProcessError(error.returncode, command, error.output, data[-4096:])
             failure.step, failure.tail = tail.step, data.decode("utf-8", errors="replace")
+            failure.omitted = tail.omitted
             raise failure from error
 
     def prepare(self, deadline):
