@@ -4,6 +4,8 @@ import shutil
 import subprocess
 from unittest import mock
 
+from tests.kit import keep_system_git
+
 from .codexkit import FAKES, REPO, WRAPPER, Scratch, hansa_run, shim
 
 
@@ -209,6 +211,7 @@ class Packages(Scratch):
                           if p not in self.box["sandbox"]["filesystem"]["allowRead"]], shim.both([self.packages]))
 
     def test_real_srt_starts_linked_package_and_refuses_account_login(self):
+        keep_system_git(self)
         srt = shutil.which("srt")
         if not srt:
             self.skipTest("no real srt here")

@@ -69,6 +69,21 @@ module imports `setUpModule` from `tests/kit.py`: unittest runs a module's
 `test_every_module_with_a_desk_case_runs_the_kits_set_up_module` fails for a
 module that defines a `DeskCase` subclass without it.
 
+On macOS, where the first `git` on the PATH is Apple's launcher `/usr/bin/git`,
+the runner looks up the program behind it once (`xcrun --find git`) and puts a
+temporary folder holding only a link to it first on the PATH: each start then
+takes about half the time. Nothing changes on Linux, without `xcrun`, with
+another `git` first, or for `python3 -m unittest`. A test that starts the real
+`srt` calls `keep_system_git(self)` (`tests/kit.py`) and keeps `/usr/bin/git`.
+
+`DeskCase.setUp` copies a repository made once per process, so its first commit
+has the same hash and time in every test. A test that needs a first commit of
+its own makes a repository itself.
+
+A test that starts Python with another `HOME` or a cleared environment passes
+`PYTHONPYCACHEPREFIX` when `sys.pycache_prefix` is set: Apple's Python keeps its
+compiled library under `HOME`, and otherwise compiles it again at every start.
+
 ## The coordinator's mod
 
 `tests.test_mod` runs the mod's validation and tests (`claude plugin validate

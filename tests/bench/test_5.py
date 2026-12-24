@@ -112,7 +112,9 @@ class BenchRecipeTest(unittest.TestCase):
             (binary / name).symlink_to(fake)
         (root / "log").touch()
         env = dict(PATH=str(binary), FAKE_LOG=str(root / "log"), FAKE_FAIL=fail,
-                   BENCH_EXISTS="1" if exists else "", PY_MINOR=str(minor), FAKE_UID=str(uid))
+                   BENCH_EXISTS="1" if exists else "", PY_MINOR=str(minor), FAKE_UID=str(uid),
+                   # Apple's Python keeps its compiled library under HOME: without it each fake compiles it again
+                   **({"PYTHONPYCACHEPREFIX": sys.pycache_prefix} if sys.pycache_prefix else {}))
         for _ in range(runs):
             result = run(["/bin/sh", str(bundle / "provision.sh"), *args], env=env)
         calls = [json.loads(line) for line in (root / "log").read_text().splitlines()]
