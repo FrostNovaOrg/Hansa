@@ -294,9 +294,10 @@ XDG_OPEN = ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
 DEFAULT_ALLOW: list = []
 
 
-def home_secrets(*, shell_startup: bool = True) -> tuple:
-    """The built-in home names kept from workers; the coordinator keeps its shell startup files."""
-    return HOME_SECRETS + (HOME_STARTS[0][1] if shell_startup else ()) + (MAC_SECRETS if sys.platform == "darwin" else ())
+def home_secrets(*, shell_startup: bool = True, hansa_state: bool = True) -> tuple:
+    """The coordinator keeps shell startup files and has its own rules for the account's state."""
+    return (HOME_SECRETS + ((".local/state/hansa",) if hansa_state else ())
+            + (HOME_STARTS[0][1] if shell_startup else ()) + (MAC_SECRETS if sys.platform == "darwin" else ()))
 
 
 def built_in_no_read() -> list:
@@ -1576,6 +1577,19 @@ _FOLDS: dict = {}
 
 
 _LOOK = threading.local()
+
+
+@contextlib.contextmanager
+def state_link_check():
+    """Share only the state inode index across one command's sources or both scans of a bench snapshot."""
+    if hasattr(_LOOK, "state_links"):
+        yield
+        return
+    _LOOK.state_links = {}
+    try:
+        yield
+    finally:
+        del _LOOK.state_links
 
 
 def _once(fn):
@@ -3633,7 +3647,7 @@ def _has_desk_state(root: Path) -> bool:
                 if stat.S_ISDIR((root / name).stat().st_mode):
                     return True
         return not os.access(root, os.R_OK | os.X_OK)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # including a NUL in a listed path
         return False
     except OSError:
         return True
@@ -3780,7 +3794,7 @@ def run_homes(env=None, *, own=None) -> list:
     env = os.environ if env is None else env
     own = own or account_home()
     other = env.get("HOME") or ""
-    if other != own and os.path.isabs(other) and os.path.isdir(other) and _seen(other) != _seen(own):
+    if other != own and os.path.isabs(other) and os.path.isdir(other) and _seen(other) not in (_seen(own), _seen("/")):
         return [own, other]
     return [own]
 
@@ -4708,11 +4722,16 @@ class Desk:
             except OSError:
                 pass
         if st.st_nlink > 1:  # Only a hard link can share an inode with a file deep in the run records.
-            for root, _, files in os.walk(self.state_dir):
-                for name in files:
-                    with contextlib.suppress(OSError):
-                        if os.path.samestat(st, os.lstat(os.path.join(root, name))):
-                            return "the desk's .hansa/"
+            index = getattr(_LOOK, "state_links", {})
+            if self.state_dir not in index:
+                inodes = set()
+                for root, _, files in os.walk(self.state_dir):
+                    for name in files:
+                        if info := _name_stat(os.path.join(root, name)):
+                            inodes.add((info.st_dev, info.st_ino))
+                index[self.state_dir] = inodes
+            if (st.st_dev, st.st_ino) in index[self.state_dir]:
+                return "the desk's .hansa/"
         return ""
 
     # -- tasks ------------------------------------------------------------

@@ -1506,6 +1506,27 @@ class SandboxTest(DeskCase):
         os.link(link, self.tmp / "another.txt")
         self.hansa("add", "--file", str(link))  # neither name is in the desk
 
+    def test_state_walk_once_per_command(self):
+        text, first, last = (self.tmp / name for name in ("task.txt", "one", "two"))
+        text.write_text("Public text")
+        os.link(text, first)
+        last.write_text("Another file")
+        os.link(last, self.tmp / "copy")
+        args = ["--file", str(text), "--attach", str(first), "--attach", str(last)]
+        with unittest.mock.patch("os.walk", wraps=os.walk) as walk:
+            self.hansa("add", *args)
+            self.assertEqual([Path(c.args[0]) for c in walk.call_args_list].count(self.desk.state_dir), 1)
+        with unittest.mock.patch("os.walk", wraps=os.walk) as walk:
+            parent = self.desk.new_task("Read both", attach=[first, last])
+            self.assertEqual([Path(c.args[0]) for c in walk.call_args_list].count(self.desk.state_dir), 1)
+        self.hansa("cancel", parent)
+        # A new command needs a fresh look, even if the first source is still public.
+        os.link(last, self.desk.state_dir / "record")
+        with unittest.mock.patch("os.walk", wraps=os.walk) as walk:
+            why = self.refused("retry", parent, "--file", str(text), "--attach", str(self.tmp / "copy"))
+            self.assertIn("the desk's .hansa/", why)
+            self.assertEqual([Path(c.args[0]) for c in walk.call_args_list].count(self.desk.state_dir), 1)
+
     def test_file_refuses_the_desks_state_and_secrets(self):
         self.desk.web_token()
         (self.desk.state_dir / "alerts.json").write_text('[{"code": "ABC123"}]')
@@ -2140,6 +2161,29 @@ class SandboxTest(DeskCase):
         tasks.symlink_to(folder / "gone")
         check(True)
         self.assertIn("another desk", write_problems([str(folder / "cache")], root=self.desk.root)[0])
+
+    def test_listed_folder_nul(self):
+        from hansa import run
+        folder = self.tmp.resolve() / "listed"
+        (folder / "secrets").mkdir(parents=True)
+        write_json(up.desks_file(), [{"desk": "/bad\0path"}, {"desk": str(folder)}])
+        hidden = run.other_desks_hidden(self.desk)
+        self.assertIn(str(folder), hidden)
+        self.assertFalse(any("\0" in name for name in hidden))
+
+    def test_listed_folder_private_links(self):
+        from hansa import run
+        folder = self.tmp.resolve() / "listed"
+        folder.mkdir()
+        write_json(up.desks_file(), [{"desk": str(folder)}])
+        for name in ("secrets", ".hansa"):
+            with self.subTest(name=name):
+                target = self.tmp.resolve() / ("linked-" + name)
+                target.mkdir()
+                (target / "private").write_text("private")
+                (folder / name).symlink_to(target)
+                self.assertIn(str(target), run.worker_read_denials(self.desk))
+                self.attachment_refused([target / "private"], "workers may not read")
 
     def test_listed_folder_unreadable(self):
         from hansa import desk as hd, run
@@ -3227,6 +3271,30 @@ class SandboxTest(DeskCase):
                                  [p for p in shown if p.endswith("/.zshenv") or p == str(server / ".ssh")])
                 self.assertIn(f"{len(shown)} names", self.hansa("explain", "lane", "a"))
                 self.assertIn(", ".join(shown), self.hansa("explain", "lane", "a", "--all"))
+
+    def test_root_is_no_second_home(self):
+        from hansa import desk as hd
+        alias = self.tmp / "root"
+        alias.symlink_to("/")
+        for home in ("/", str(alias)):
+            with self.subTest(home=home), as_home(self.tmp / "account", HOME=home):
+                self.assertEqual(hd.run_homes(), [str(self.tmp / "account")])
+                self.assertEqual(write_problems(["/srv/x/.cache/pnpm"]), [])
+
+    def test_worker_home_state(self):
+        from hansa import run
+        own, server = (self.tmp.resolve() / name for name in ("account", "server"))
+        for home in (own, server):
+            state = home / ".local/state/hansa"
+            state.mkdir(parents=True)
+            (state / "account-web-token").write_text("private")
+        with as_home(own, HOME=str(server)):
+            closed = run.worker_read_denials(self.desk)
+            for home in (own, server):
+                state = home / ".local/state/hansa"
+                self.assertIn(str(state), closed)
+                self.attachment_refused([state / "account-web-token"], "workers may not read")
+                self.assertIn(str(state), write_problems([str(state)])[0])
 
     def test_worker_home_rules(self):
         from hansa import run

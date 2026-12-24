@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 
 from .. import attach, run
-from ..desk import home_secrets
+from ..desk import home_secrets, state_link_check
 from .channel import safe_open
 from .archive import MAX_BYTES, MAX_ENTRIES, MAX_ARCHIVE, MAX_NAME
 
@@ -92,6 +92,7 @@ def _scan(desk, channel, denied, directories):
     return files
 
 
+@state_link_check()
 def export(desk, channel):
     """At admission, return a rewound, validated temporary tar; caller must close it.
     Exceptions discard the partial tar. Only regular files and executable bits

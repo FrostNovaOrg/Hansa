@@ -1200,6 +1200,7 @@ def other_desks_hidden(desk: Desk) -> list:
     desk_paths_problem)."""
     repos = [r for _, r in lane_repos(desk.settings()) if r.startswith("/")]
     paths = [x for d in other_desks(desk.root) if not any(_above(d, r) for r in repos) for x in path_spellings(d)]
+    paths += [p for d in paths for n in ("secrets", ".hansa") if os.path.islink(p := os.path.join(d, n))]
     return [x for x in full_paths([*paths, *holding_desks_parts(desk.root, repos), desks_file()])
             if not path_rule_problem(x) and not pattern_chars(x)]
 

@@ -20,6 +20,7 @@ hansa can run a worker with OpenAI's Codex command line instead of Claude Code, 
    in once there: `CODEX_HOME=<Codex home> <Codex program> login`. The suggested separate home is `~/codex-home`;
    an existing login there can be reused. Detecting paths creates no folder, reads no login and runs no program.
    Plain `codex login` uses Codex's default home (`~/.codex`) and does not log in this provider.
+   If `hansa serve` uses another home, hansa also refuses `$HOME/.codex` and `$HOME` itself as the sign-in folder.
    The page and `hansa explain provider NAME` give the command. If Ping finds no login, the page gives the same
    command beside the button and in Status, in the page's language. Then `hansa ping NAME`.
 4. For a second Codex model on the same program and home, use **Add a model** under that provider's card: a
