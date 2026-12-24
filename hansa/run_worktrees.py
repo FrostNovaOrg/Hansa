@@ -1507,5 +1507,5 @@ def note_git_at_start(desk: Desk, wt: Path, tid: str) -> None:
         size = 0
     try:
         write_json(desk.raw_dir(tid) / GIT_AT_START, {"refs": refs, "head_log": size})
-    except OSError:  # then a blocked end clears only what HEAD and the task's branches hold, as before
+    except OSError:  # without a start record a blocked end removes only the task's own branches
         (desk.state_dir / "runs" / tid / GIT_AT_START).unlink(missing_ok=True)

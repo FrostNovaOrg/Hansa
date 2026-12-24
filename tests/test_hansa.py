@@ -12530,6 +12530,343 @@ class DeskTest(DeskCase):
         self.assertEqual(len(kept), 1, sorted(f.name for f in folder.iterdir()))
         self.assertIn("moved " + mark, kept[0].read_text())
 
+    def check_blocked_merge(self, how, *, side=False):
+        from hansa import run_results
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        s = self.desk.settings()
+        s["lanes"]["b"] = dict(s["lanes"]["a"])
+        self.assertEqual(self.desk.save_settings(s), [])
+        other = self.desk.new_task("Other lane", lane="b", state="running")
+        branch = f"task/{other}"
+        other_wt = self.desk.worktrees_dir / "b"
+        sh(*git, "branch", "personal", cwd=self.repo)
+        if how == "base":
+            tid, wt, origin = self.protected_worktree()
+            self.commit_in_repo("base.txt", "new base\n")
+            waiting = self.desk.new_task("Waiting for review", lane="b", state="done")
+            sh(*git, "branch", f"task/{waiting}", cwd=self.repo)
+        sh(*git, "worktree", "add", "-q", "-b", branch, str(other_wt), "main", cwd=self.repo)
+        (other_wt / "other.txt").write_text("other lane\n")
+        sh(*git, "add", "other.txt", cwd=other_wt)
+        sh(*git, "commit", "-qm", "Other work", cwd=other_wt)
+        (other_wt / "other.txt").write_text("still working\n")
+        if how != "base":
+            tid, wt, origin = self.protected_worktree()
+        source = "main" if how == "base" else branch
+        sh(*git, "branch", "-f", "personal", source, cwd=self.repo)
+        sh(*git, "tag", "milestone", source, cwd=self.repo)
+        if how == "merge":
+            sh(*git, "notes", "add", "-m", "Review of the other task", source, cwd=self.repo)
+
+        def other_refs():
+            return [r for r in self.git_out("show-ref").splitlines() if not r.endswith(f" refs/heads/task/{tid}")]
+
+        refs = other_refs()
+        if side:
+            sh(*git, "checkout", "-qb", "experiment", cwd=wt)
+
+        def commit():
+            (wt / "mine.txt").write_text("stopped work\n")
+            sh(*git, "add", "mine.txt", cwd=wt)
+            sh(*git, "commit", "-qm", "Own work", cwd=wt)
+            return self.git_out("rev-parse", "HEAD", cwd=wt)
+
+        ff = how in ("ff", "pick")
+        if not ff:
+            mine = commit()
+        if how == "pick":
+            sh(*git, "cherry-pick", "--ff", source, cwd=wt)
+        else:
+            sh(*git, "merge", *(["-m", "Join work"] if side else ["--no-edit"]), source, cwd=wt)
+        merged = self.git_out("rev-parse", "HEAD", cwd=wt)
+        if ff:
+            self.assertEqual(merged, self.git_out("rev-parse", source))
+            mine = commit()
+        else:
+            self.assertEqual(self.git_out("show", "-s", "--format=%P", merged),
+                             f"{mine} {self.git_out('rev-parse', source)}")
+        if side:
+            sh(*git, "checkout", "-q", f"task/{tid}", cwd=wt)
+            sh(*git, "merge", "--ff-only", "experiment", cwd=wt)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(m["state"], "blocked")
+        self.assertEqual(other_refs(), refs)
+        self.assertNotIn("note", m["blocked"])
+        self.assertEqual(self.git_out("branch", "--show-current", cwd=other_wt), branch)
+        self.assertEqual(self.git_out("status", "--porcelain", cwd=other_wt), "M other.txt")
+        self.assertEqual((other_wt / "other.txt").read_text(), "still working\n")
+        self.assertEqual(self.git_out("rev-parse", "HEAD", cwd=wt), origin)
+        self.assertEqual(self.git_out("for-each-ref", f"refs/heads/task/{tid}"), "")
+        for sha in [mine] if ff else [mine, merged]:
+            self.assertEqual(self.git_out("for-each-ref", "--contains", sha), "")
+        folder = run_results.blocked_folder(self.desk, tid)
+        sh(*git, "apply", str(folder / "changes.patch"), cwd=wt)
+        self.assertEqual((wt / "mine.txt").read_text(), "stopped work\n")
+        self.assertEqual([p.name for p in folder.glob("other-ref-*.patch")], ["other-ref-1.patch"] if side else [])
+        if side:
+            self.assertIn("stopped work", (folder / "other-ref-1.patch").read_text())
+
+    def test_blocked_merge_fast_forward(self):
+        self.check_blocked_merge("ff")
+
+    def test_blocked_merge_cherry_pick_fast_forward(self):
+        self.check_blocked_merge("pick")
+
+    def test_blocked_merge_commit(self):
+        self.check_blocked_merge("merge")
+
+    def test_blocked_merge_new_base(self):
+        self.check_blocked_merge("base")
+
+    def test_blocked_merge_side_fast_forward(self):
+        self.check_blocked_merge("ff", side=True)
+
+    def test_blocked_merge_side_commit(self):
+        self.check_blocked_merge("merge", side=True)
+
+    def test_blocked_merge_side_new_base(self):
+        self.check_blocked_merge("base", side=True)
+
+    def check_blocked_update_retry(self, conflict):
+        from hansa import run, run_results
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        settings = self.desk.settings()
+        lane = settings["lanes"]["a"]
+        settings["lanes"]["b"] = dict(lane)
+        self.assertEqual(self.desk.save_settings(settings), [])
+        sh(*git, "checkout", "-qb", "previous", cwd=self.repo)
+        start = self.commit_in_repo("change", "previous work\n")
+        sh(*git, "checkout", "-q", "main", cwd=self.repo)
+        first_base = self.commit_in_repo("change" if conflict else "base", "first update\n")
+        tid = self.desk.new_task("Continue", lane="a", start_from=start, update=True)
+        branch = f"task/{tid}"
+
+        def prepare(expect_conflict=False):
+            wt, base = run.prepare(self.desk, "a", lane, self.desk.meta(tid))
+            meta = self.desk.update(tid, state="running", provider="claude", worktree=str(wt), branch=branch, base=base)
+            self.assertEqual(meta["update_conflicts"], ["change"] if expect_conflict else [])
+            if expect_conflict:
+                subprocess.run(["/bin/sh", "-c", run.UPDATE_SCRIPT, "hansa-update", base,
+                                (wt / ".git").read_text().strip(), str(self.tmp / "run.err"), run.no_hooks(), "true"],
+                               cwd=wt, env={**os.environ, **run.GIT_ID}, check=True)
+                self.assertEqual(self.git_out("rev-parse", "MERGE_HEAD", cwd=wt), base)
+            else:
+                self.assertEqual(self.git_out("rev-parse", "HEAD^2", cwd=wt), base)
+            return wt, meta["run_start"]
+
+        wt, first = prepare(conflict)
+        if conflict:
+            (wt / "change").write_text("first resolution\n")
+        write_json(self.desk.raw_dir(tid) / "run.json", {"is_error": True, "subtype": "success", "result": "",
+                                                        "api_error_status": min(run.QUOTA_STATUS)})
+        queued = run_results.finish(self.desk, tid, 1)
+        self.assertEqual(queued["state"], "queued", queued)
+        self.assertEqual(queued["attempts"][0]["kind"], "limit")
+        self.assertEqual(queued["attempts"][0]["run_start"], first)
+        self.assertEqual(queued["restart"]["commit"], start)
+        if conflict:  # main now agrees with the earlier task, so the next update merges cleanly
+            self.commit_in_repo("change", "previous work\n")
+            sh(*git, "notes", "add", "-m", "Review of first base", first_base, cwd=self.repo)
+        tip = self.commit_in_repo("new", "second update\n")
+        waiting = self.desk.new_task("Review", lane="b", state="done")
+        other = self.desk.new_task("In progress", lane="b", state="running")
+        other_wt = self.desk.worktrees_dir / "b"
+        sh(*git, "worktree", "add", "-q", "-b", f"task/{other}", str(other_wt), tip, cwd=self.repo)
+        (other_wt / "README.md").write_text("still working\n")
+        for name in (f"task/{waiting}", "personal"):
+            sh(*git, "branch", name, tip, cwd=self.repo)
+        sh(*git, "tag", "milestone", tip, cwd=self.repo)
+        sh(*git, "notes", "add", "-m", "Review of main", tip, cwd=self.repo)
+        expected = [r for r in self.git_out("show-ref").splitlines() if not r.endswith(" refs/heads/" + branch)]
+        wt, _ = prepare()
+        self.assertEqual(self.git_out("rev-parse", branch + "-try1"), queued["head"])
+        (wt / "work").write_text("stopped work\n")
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(m["state"], "blocked")
+        self.assertEqual(self.git_out("show-ref").splitlines(), expected)
+        self.assertEqual(self.git_out("notes", "show", tip), "Review of main")
+        self.assertNotIn("note", m["blocked"])
+        self.assertEqual(self.git_out("branch", "--show-current", cwd=other_wt), f"task/{other}")
+        self.assertEqual(self.git_out("rev-parse", "HEAD", cwd=other_wt), tip)
+        self.assertEqual(self.git_out("status", "--porcelain", cwd=other_wt), "M README.md")
+        self.assertEqual((other_wt / "README.md").read_text(), "still working\n")
+        folder = run_results.blocked_folder(self.desk, tid)
+        self.assertIn("stopped work", (folder / "changes.patch").read_text())
+        earlier = folder / f"earlier-{tid}-try1.patch"
+        if conflict:
+            self.assertIn("first resolution", earlier.read_text())
+        else:
+            self.assertEqual(earlier.read_text().strip(), "")
+            self.assertIn("second update", (folder / "earlier-tries.patch").read_text())
+
+    def test_blocked_update_retry_after_clean_merge(self):
+        self.check_blocked_update_retry(False)
+
+    def test_blocked_update_retry_after_settled_conflict(self):
+        self.check_blocked_update_retry(True)
+
+    def test_blocked_merge_keeps_other_peoples_descendants(self):
+        from hansa import run_results
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        sh(*git, "branch", "alice", cwd=self.repo)
+        tid, wt, base = self.protected_worktree()
+        sh(*git, "commit", "--allow-empty", "-qm", "Run", cwd=wt)
+        branch = f"task/{tid}"
+        sh(*git, "checkout", "-q", "alice", cwd=self.repo)
+        self.commit_in_repo("before", "before merge\n")
+        sh(*git, "merge", "-m", "Try the change", branch, cwd=self.repo)
+        alice = self.commit_in_repo("after", "after merge\n")
+        sh(*git, "checkout", "-qb", "bob", branch, cwd=self.repo)
+        bob = self.commit_in_repo("more", "more work\n")
+        sh(*git, "checkout", "-q", "main", cwd=self.repo)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(),
+                         [f"{alice} refs/heads/alice", f"{bob} refs/heads/bob", f"{base} refs/heads/main"])
+        self.assertEqual(re.findall(r"refs/heads/\S+", m["blocked"]["note"]), ["refs/heads/alice", "refs/heads/bob"])
+        self.assertEqual(list(run_results.blocked_folder(self.desk, tid).glob("other-ref-*.patch")), [])
+
+    def test_blocked_merge_rebase_onto_newer_base(self):
+        from hansa import run_results
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        sh(*git, "checkout", "-qb", "other", cwd=self.repo)
+        other = self.commit_in_repo("other", "other work\n")
+        sh(*git, "checkout", "-q", "main", cwd=self.repo)
+        tid, wt, _ = self.protected_worktree()
+        (wt / "mine").write_text("my work\n")
+        sh(*git, "add", "mine", cwd=wt)
+        sh(*git, "commit", "-qm", "Run", cwd=wt)
+        sh(*git, "merge", "-m", "Try other", other, cwd=wt)
+        tip = self.commit_in_repo("new", "new base\n")
+        sh(*git, "rebase", "-r", "main", cwd=wt)
+        sh(*git, "tag", "milestone", tip, cwd=self.repo)
+        sh(*git, "notes", "add", "-m", "Review of main", tip, cwd=self.repo)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("rev-parse", "milestone"), tip)
+        self.assertEqual(self.git_out("notes", "show", tip), "Review of main")
+        self.assertNotIn("note", m["blocked"])
+        self.assertEqual(self.git_out("for-each-ref", f"refs/heads/task/{tid}"), "")
+
+    def test_blocked_merge_keeps_new_tags_on_a_try_already_in_main(self):
+        from hansa import run_results, run_worktrees
+        tid, wt, base = self.protected_worktree()
+        (wt / "first").write_text("first try\n")
+        first = run_worktrees.commit_work(self.desk, wt, "First try", f"task/{tid}")
+        sh("git", "merge", "--ff-only", first, cwd=self.repo)
+        meta = self.desk.update(tid, attempts=[{"run_start": {"commit": base}}])
+        run_worktrees.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], meta)
+        sh("git", "tag", "kept", first, cwd=self.repo)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(), [f"{first} refs/heads/main", f"{first} refs/tags/kept"])
+        self.assertEqual(re.findall(r"refs/\S+", m["blocked"]["note"]), ["refs/heads/main", "refs/tags/kept"])
+
+    def test_blocked_merge_keeps_new_refs_without_a_start_record(self):
+        from hansa import run_results, run_worktrees
+        tid, wt, base = self.protected_worktree()
+        (self.desk.raw_dir(tid) / run_worktrees.GIT_AT_START).unlink()
+        (wt / "mine").write_text("stopped work\n")
+        tip = run_worktrees.commit_work(self.desk, wt, "Run", f"task/{tid}")
+        sh("git", "branch", "saved", tip, cwd=self.repo)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(), [f"{base} refs/heads/main", f"{tip} refs/heads/saved"])
+        self.assertIn("refs/heads/saved", m["blocked"]["note"])
+
+    def test_blocked_git_cleanup_ignores_signature_display_in_both_reflogs(self):
+        from hansa import run_results
+        tid, wt, base = self.protected_worktree()
+        marker = self.tmp / "gpg-ran"
+        script = self.tmp / "gpg.sh"
+        script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        script.chmod(0o755)
+        sh("git", "config", "gpg.program", str(script), cwd=self.repo)
+        sh("git", "config", "log.showSignature", "true", cwd=self.repo)
+        # A signature header is enough to make git log try to display the signature.
+        tree = self.git_out("rev-parse", "HEAD^{tree}")
+        commit = (f"tree {tree}\nparent {base}\nauthor A <a@example.com> 1700000000 +0000\n"
+                  "committer A <a@example.com> 1700000000 +0000\n"
+                  "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\nsigned\n")
+        signed = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=wt, input=commit,
+                                capture_output=True, text=True, check=True).stdout.strip()
+        sh("git", "update-ref", "-m", "commit: signed", "HEAD", signed, cwd=wt)
+        sh("git", "update-ref", "--create-reflog", "-m", "On main: saved", "refs/stash", signed, cwd=self.repo)
+        sh("git", "branch", "side", signed, cwd=wt)
+        (wt / "mine").write_text("stopped work\n")
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(), [f"{base} refs/heads/main", f"{signed} refs/stash"])
+        self.assertIn("refs/stash", m["blocked"]["note"])
+        self.assertFalse(marker.exists())
+        self.assertIn("stopped work", (run_results.blocked_folder(self.desk, tid) / "changes.patch").read_text())
+
+    def test_blocked_merge_only_on_side_after_retry_keeps_unchanged_tag(self):
+        from hansa import run_results, run_worktrees
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        tid, wt, base = self.protected_worktree()
+        sh(*git, "commit", "-qm", "First try", "--allow-empty", cwd=wt)
+        first = self.git_out("rev-parse", "HEAD", cwd=wt)
+        sh(*git, "tag", "saved", cwd=wt)
+        meta = self.desk.update(tid, attempts=[{"run_start": {"commit": base}}])
+        run_worktrees.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], meta)
+        tip = self.commit_in_repo("moved.txt", "new base\n")
+        sh(*git, "checkout", "-qb", "experiment", cwd=wt)
+        sh(*git, "merge", "--no-ff", "-m", "Join main", "main", cwd=wt)
+        merge = self.git_out("rev-parse", "HEAD", cwd=wt)
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(), [f"{tip} refs/heads/main", f"{first} refs/tags/saved"])
+        self.assertEqual(self.git_out("for-each-ref", "--contains", merge), "")
+        self.assertIn("refs/tags/saved holds a commit", m["blocked"]["note"])
+        self.assertNotIn("main", m["blocked"]["note"])
+        [patch] = run_results.blocked_folder(self.desk, tid).glob("other-ref-*.patch")
+        self.assertIn("new base", patch.read_text())
+
+    def test_blocked_merge_protected_refs_holding_own_commit(self):
+        from hansa import run_results
+        git = ("git", "-c", "user.name=t", "-c", "user.email=t@t")
+        s = self.desk.settings()
+        s["lanes"]["b"] = dict(s["lanes"]["a"], base="release")
+        sh(*git, "branch", "release", cwd=self.repo)
+        self.assertEqual(self.desk.save_settings(s), [])
+        sh(*git, "branch", "scratch", cwd=self.repo)
+        tid, wt, base = self.protected_worktree()
+        sh(*git, "checkout", "-qb", "side", cwd=wt)
+        (wt / "work").write_bytes(b"on the side\0")
+        sh(*git, "add", "work", cwd=wt)
+        sh(*git, "commit", "-qm", "Worker", cwd=wt)
+        sha = self.git_out("rev-parse", "HEAD", cwd=wt)
+        for name in ("scratch", "release", "task/t9876", "task/t9876-try1"):
+            sh(*git, "branch", "-f", name, sha, cwd=wt)
+        sh(*git, "worktree", "add", "-q", "-b", "live", str(self.tmp / "live"), sha, cwd=self.repo)
+        m = run_results.block(self.desk, tid, 1)
+        left = ["live", "release", "scratch", "task/t9876", "task/t9876-try1"]
+        self.assertEqual(self.git_out("show-ref").splitlines(), sorted(
+            [f"{sha} refs/heads/{name}" for name in left] + [f"{base} refs/heads/main"], key=lambda r: r.split()[1]))
+        note = m["blocked"]["note"]
+        self.assertEqual(re.findall(r"refs/heads/\S+", note), [f"refs/heads/{n}" for n in left[:3]])
+        self.assertIn("2 more", note)
+        [patch] = run_results.blocked_folder(self.desk, tid).glob("other-ref-*.patch")
+        sh(*git, "apply", str(patch), cwd=wt)
+        self.assertEqual((wt / "work").read_bytes(), b"on the side\0")
+
+    def test_blocked_merge_earlier_try_and_verifier_without_start_record(self):
+        from hansa import run_results, run_worktrees
+        tid, wt, base = self.protected_worktree()
+        parent = self.desk.new_task("Being verified", lane="a", state="done", verify=tid)
+        head = self.commit_in_repo("parent.txt", "parent\n")
+        sh("git", "branch", f"task/{parent}", head, cwd=self.repo)
+        sh("git", "merge", "--ff-only", f"task/{parent}", cwd=wt)
+        meta = self.desk.update(tid, kind="verify", parent=parent, attempts=[{"run_start": {"commit": base}}])
+        run_worktrees.prepare(self.desk, "a", self.desk.settings()["lanes"]["a"], meta)
+        earlier = f"refs/heads/task/{tid}-try1"
+        self.assertEqual(self.git_out("rev-parse", earlier), head)
+        (self.desk.raw_dir(tid) / run_worktrees.GIT_AT_START).unlink()
+        (wt / "own.txt").write_text("verifier\n")
+        m = run_results.block(self.desk, tid, 1)
+        self.assertEqual(self.git_out("show-ref").splitlines(), [f"{head} refs/heads/main",
+                                                                f"{head} refs/heads/task/{parent}"])
+        self.assertNotIn("note", m["blocked"])
+        self.assertEqual(self.desk.meta(parent)["verification_blocked"], tid)
+        folder = run_results.blocked_folder(self.desk, tid)
+        self.assertIn("verifier", (folder / "changes.patch").read_text())
+        self.assertIn("parent.txt", (folder / f"earlier-{tid}-try1.patch").read_text())
+
     def test_a_blocked_end_removes_info_refs_even_when_clearing_the_worktree_raises(self):
         from hansa import run_results
         tid, wt, _ = self.protected_worktree()
