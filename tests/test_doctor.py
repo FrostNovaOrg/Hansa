@@ -26,7 +26,11 @@ class DoctorTest(unittest.TestCase):
         self.bin.mkdir()
         self.calls = self.tmp / "calls.jsonl"
         env = patch.dict(os.environ, {"HOME": str(self.tmp), "PATH": str(self.bin), "LANG": "C",
-                                     "TMPDIR": str(self.tmp), "PYTHONDONTWRITEBYTECODE": "1"}, clear=True)
+                                     "TMPDIR": str(self.tmp), "PYTHONDONTWRITEBYTECODE": "1",
+                                     # Apple's Python keeps its compiled library under HOME, which is not the real
+                                     # one here: without this each fake compiles it again
+                                     **({"PYTHONPYCACHEPREFIX": sys.pycache_prefix} if sys.pycache_prefix else {})},
+                         clear=True)
         env.start()
         self.addCleanup(env.stop)
         platform = patch.object(doctor.sys, "platform", "darwin")

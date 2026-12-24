@@ -1,9 +1,11 @@
 """DeskCase, the fixture of tests/test_hansa.py's DeskTest: its setUp, its helpers and class attributes, Restarted
 and Named. A test class that needs a desk inherits from it, or borrows a helper (DeskCase.soon); no test is here."""
+import atexit
 import contextlib
 import copy
 import csv
 import errno
+import functools
 import io
 import json
 import os
@@ -50,6 +52,27 @@ def probe_minutes(minutes):
     with unittest.mock.patch("hansa.run.PROBE_MINUTES", minutes), \
             unittest.mock.patch("hansa.run_providers.PROBE_MINUTES", minutes):
         yield
+
+
+@functools.lru_cache(maxsize=None)
+def first_repository() -> Path:
+    """The repository each test's setUp copies: one commit on main, made once per process, so its hash and its time
+    are the same for every test. A test that needs a first commit of its own makes a repository itself."""
+    folder = Path(tempfile.mkdtemp())
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    sh("git", "init", "-q", "-b", "main", cwd=folder)
+    (folder / "README.md").write_text("demo\n")
+    sh("git", "add", ".", cwd=folder)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=folder)
+    return folder
+
+
+@functools.lru_cache(maxsize=None)
+def read_rule_rx(rule: str):
+    """The paths a Read rule names, compiled once: read_ruled asks the same rules about many paths."""
+    from hansa.desk import _glob_re
+    m = re.fullmatch(r"Read\(/(/.*)\)", rule)
+    return re.compile(_glob_re(m[1])) if m else None
 
 
 class DeskCase(unittest.TestCase):
@@ -124,11 +147,7 @@ class DeskCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        sh("git", "init", "-q", "-b", "main", cwd=self.repo)
-        (self.repo / "README.md").write_text("demo\n")
-        sh("git", "add", ".", cwd=self.repo)
-        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init", cwd=self.repo)
+        shutil.copytree(first_repository(), self.repo)
         fake = self.tmp / "claude"
         fake.write_text(FAKE)
         fake.chmod(0o755)
@@ -2967,12 +2986,7 @@ class DeskCase(unittest.TestCase):
     @staticmethod
     def read_ruled(rules, path) -> bool:
         """Match these fixtures' absolute Read rules, including their single-level and recursive globs."""
-        from hansa.desk import _glob_re
-        for r in rules:
-            m = re.fullmatch(r"Read\(/(/.*)\)", r)
-            if m and re.fullmatch(_glob_re(m[1]), str(path)):
-                return True
-        return False
+        return any(rx and rx.fullmatch(str(path)) for rx in map(read_rule_rx, rules))
 
     def write_repository_relations(self):
         """A second repository, its contents and parents, including aliases outside its folder."""
@@ -3373,10 +3387,16 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 named |= {(x.decode(), f) for x in re.findall(rb"\b[0-9a-f]{40}\b", data)}
         for sha, f in sorted(named):
             self.assertNotEqual(sha, commit, f)
-            kind = subprocess.run(["git", "cat-file", "-t", sha], cwd=self.repo, capture_output=True, text=True).stdout
-            said = subprocess.run(["git", "show", "--format=%B", sha] if kind.strip() == "commit" else
-                                  ["git", "cat-file", "-p", sha], cwd=self.repo, capture_output=True).stdout
-            self.assertNotIn(mark.encode(), said, (sha, f))
+
+        def git(*args, shas=()):
+            return subprocess.run(["git", *args], cwd=self.repo, input="".join(f"{x}\n" for x in shas).encode(),
+                                  capture_output=True, check=True).stdout
+        shas = sorted({sha for sha, _ in named})  # one look at them all: two starts of git for each took most of it
+        kinds = dict(x.split()[:2] for x in git("cat-file", "--batch-check", shas=shas).decode().splitlines())
+        self.assertEqual(sorted(kinds), shas)
+        commits = [x for x in shas if kinds[x] == "commit"]
+        said = git("cat-file", "--batch", shas=[x for x in shas if kinds[x] not in ("commit", "missing")])
+        self.assertNotIn(mark.encode(), said + (git("show", "--format=%B", *commits) if commits else b""), sorted(named))
 
     def assert_blocked(self, m, mark, how, parent=None, shape=None):
         from hansa import run

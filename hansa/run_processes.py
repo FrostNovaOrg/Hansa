@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import errno
 import fcntl
+import functools
 import os
 import re
 import signal
@@ -94,16 +95,23 @@ _MAC_STATES = {1: "I", 2: "R", 3: "S", 4: "T", _SZOMB: "Z"}
 _ON_MAC = sys.platform == "darwin"
 
 
+@functools.lru_cache(maxsize=1)
+def _libc(load):
+    """libc, as `load` (ctypes.CDLL) loads it: found and loaded once per process, since finding it looks through
+    the library folders each time. Where it cannot be loaded, the next call tries again."""
+    import ctypes.util
+    return load(ctypes.util.find_library("c"), use_errno=True)
+
+
 def _sysctl(*mib: int, slack: int = 0):
     """What sysctl gives for this name, or None when it cannot be read (also where libc has no
     sysctl, as glibc 2.32 and later)."""
     try:
         import ctypes
-        import ctypes.util
     except ImportError:
         return None
     try:
-        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        libc = _libc(ctypes.CDLL)
         name = (ctypes.c_int * len(mib))(*mib)
         for _ in range(5):  # on a busy machine the list can outgrow the slack between the two calls: ask again
             size = ctypes.c_size_t(0)

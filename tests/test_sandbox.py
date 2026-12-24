@@ -34,7 +34,7 @@ from hansa.cli import init_desk, main  # noqa: E402
 from hansa.desk import Desk, EFFORTS, now, public_settings, validate, write_json, write_problems  # noqa: E402
 from hansa.run import Dispatcher, waiting_reason  # noqa: E402
 from hansa.memory import measure as measure_memory  # noqa: E402 - the reader, before setUp replaces it
-from tests.kit import setUpModule, skip_in_sandbox, NEED_SRT, skip_unless_ports, until, sh, may_write, sh_out, as_home, unreadable_proc_root  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
+from tests.kit import setUpModule, skip_in_sandbox, NEED_SRT, keep_system_git, skip_unless_ports, until, sh, may_write, sh_out, as_home, unreadable_proc_root  # noqa: E402,F401 - setUpModule: unittest runs it for this module's tests
 from tests.desk_case import DeskCase  # noqa: E402
 
 
@@ -4108,6 +4108,7 @@ class SandboxTest(DeskCase):
 
     def test_real_lane_srt_refuses_project_changes_and_allows_ordinary_writes(self):
         from hansa import run
+        keep_system_git(self)
         path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
                                if d and (Path(d) / "srt").resolve() != (self.tmp / "bin" / "srt").resolve())
         srt = shutil.which("srt", path=path)
@@ -4175,6 +4176,7 @@ class SandboxTest(DeskCase):
         # srt itself (installed on GitHub's macOS machines in a run started by hand, with HANSA_TESTS_NEED_SRT=1);
         # elsewhere it skips
         from hansa import run
+        keep_system_git(self)
         path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
                                if d and not (Path(d) / "srt").resolve() == (self.tmp / "bin" / "srt").resolve())
         srt = shutil.which("srt", path=path)

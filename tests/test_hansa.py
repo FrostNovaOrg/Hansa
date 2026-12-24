@@ -9294,6 +9294,16 @@ class DeskTest(DeskCase):
         with unittest.mock.patch.object(ctypes, "CDLL", return_value=libc):
             self.assertEqual(run._sysctl(1, 14, 0, slack=2), b"abcdefgh")
 
+    def test_libc_is_looked_for_once_per_process(self):
+        import ctypes.util
+        from hansa import run
+        load = unittest.mock.Mock(return_value=object())  # a libc without sysctl
+        with unittest.mock.patch.object(ctypes, "CDLL", load), \
+                unittest.mock.patch.object(ctypes.util, "find_library", return_value="libc") as find:
+            for _ in range(3):
+                self.assertIsNone(run._sysctl(1, 14, 0))
+        self.assertEqual((find.call_count, load.call_count), (1, 1))
+
     def test_what_the_setup_changes_in_the_repository_is_not_part_of_the_task(self):
         s = self.desk.settings()
         s["lanes"]["a"]["setup"] = "echo generated > made-by-setup.txt; echo 'lock v2' >> README.md"
@@ -16565,6 +16575,25 @@ class ProcessSkipTest(unittest.TestCase):
                     self.assertEqual(looked, 1 if failing else 0)  # probed once, and only when the lookup fails
 
 
+    def test_cleanup_looks_once_where_the_look_is_refused_and_stops_what_it_finds_either_way(self):
+        from hansa import run, run_processes
+        for why, tries in (("a sandbox refuses", 1), ("", run_processes.LOOK_TRIES)):
+            with self.subTest(refused=why):
+                follower, seen = subprocess.Popen(["/bin/sleep", "60"]), []
+                self.addCleanup(lambda p=follower: p.poll() is None and (p.kill(), p.wait()))
+                threading.Thread(target=follower.wait, daemon=True).start()  # reaped as it ends
+
+                def look(token, since):
+                    seen.append(run_processes.LOOK_TRIES)
+                    return [follower.pid]
+                with unittest.mock.patch("tests.kit.processes_refused", return_value=why), \
+                        unittest.mock.patch.object(run, "pids_with_arg", look):
+                    stop_started_on(self.tmp, time.time())
+                self.assertEqual(set(seen), {tries})
+                self.assertEqual(follower.wait(timeout=30), -signal.SIGTERM)
+        self.assertEqual(run_processes.LOOK_TRIES, run.LOOK_TRIES)  # put back
+
+
 class UntilTest(unittest.TestCase):
     """until, the one loop every waiting helper waits through: what it returns, when it ticks, how it fails, and
     that the time module's functions patched for hansa do not reach its clock or its pause."""
@@ -20093,6 +20122,40 @@ class ParallelRunnerTest(unittest.TestCase):
         ''')
         self.check_annotations([f"::error title=Failed test::parallel_sample.Case.test_fail_{i:02d}"
                                 for i in range(9)] + ["::error title=Failed tests::and 3 more"])
+
+    def test_a_run_uses_the_git_behind_apples_launcher_and_no_other_program_beside_it(self):
+        from tests import run_parallel
+        from tests.kit import keep_system_git
+        before = os.environ["PATH"]
+        real = self.tmp / "developer" / "git"
+        real.parent.mkdir()
+        for name in ("git", "python3"):
+            (real.parent / name).write_text("#!/bin/sh\n")
+            (real.parent / name).chmod(0o755)
+        for platform, first, answer, changed in (
+                ("darwin", "/usr/bin/git", f"{real}\n", True), ("linux", "/usr/bin/git", f"{real}\n", False),
+                ("darwin", "/opt/homebrew/bin/git", f"{real}\n", False), ("darwin", None, f"{real}\n", False),
+                ("darwin", "/usr/bin/git", "", False), ("darwin", "/usr/bin/git", FileNotFoundError("xcrun"), False)):
+            with self.subTest(platform=platform, first=first, answer=answer), \
+                    unittest.mock.patch.dict(os.environ, PATH="/usr/bin:/bin"), \
+                    unittest.mock.patch.object(run_parallel, "sys", types.SimpleNamespace(platform=platform)), \
+                    unittest.mock.patch.object(run_parallel.shutil, "which", return_value=first), \
+                    unittest.mock.patch.object(run_parallel.subprocess, "run", side_effect=[
+                        answer if isinstance(answer, Exception) else types.SimpleNamespace(stdout=answer)]):
+                with run_parallel.git_behind_launcher():
+                    folder, _, rest = os.environ["PATH"].rpartition(":/usr/bin")
+                    self.assertEqual((bool(folder), rest), (changed, ":/bin" if changed else "/usr/bin:/bin"))
+                    if changed:
+                        self.assertEqual(os.listdir(folder), ["git"])
+                        self.assertTrue(os.path.samefile(Path(folder) / "git", real))
+                        case = unittest.TestCase()  # as a test that starts the real srt; its cleanups run in here
+                        keep_system_git(case)
+                        self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
+                        case.doCleanups()
+                        self.assertEqual(os.environ["PATH"], f"{folder}:/usr/bin:/bin")
+                self.assertEqual(os.environ["PATH"], "/usr/bin:/bin")
+                self.assertFalse(changed and os.path.exists(folder))
+        self.assertEqual(os.environ["PATH"], before)
 
     def test_2_success_and_skip_exit_zero(self):
         self.module('''

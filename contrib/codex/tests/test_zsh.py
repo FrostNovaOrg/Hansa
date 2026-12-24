@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.kit import keep_system_git
+
 from .codexkit import Scratch, shim
 
 ZSH = shutil.which("zsh") or ""
@@ -72,6 +74,7 @@ class ZshUnderSrt(Scratch):
     cannot listen on its socket, `listen EPERM`)."""
 
     def test_heredoc_in_srt(self):
+        keep_system_git(self)
         srt = os.environ.get("HANSA_CODEX_SRT") or shutil.which("srt")
         if not srt:
             self.skipTest("no srt here")

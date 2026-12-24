@@ -1,6 +1,7 @@
 """Run unittest tests on dynamically fed subprocesses (Python 3.9+, macOS/Linux)."""
 import argparse
 from collections import deque
+import contextlib
 import inspect
 import io
 import json
@@ -8,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -458,6 +460,31 @@ class Parallel:
                 signal.signal(sig, handler)
 
 
+GIT_FOLDER = "suite-git-"  # what the name of git_behind_launcher's folder starts with
+
+
+@contextlib.contextmanager
+def git_behind_launcher():
+    """On macOS, where the first git on PATH is Apple's launcher, run with the git behind it, which starts in half
+    the time: a folder that holds only a link to it goes first on PATH (its own folder also has python3 and make).
+    git finds its own programs through the link. tests/kit.py's keep_system_git takes the folder out for a test."""
+    git = ""
+    if sys.platform == "darwin" and shutil.which("git") == "/usr/bin/git":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):  # no xcrun, or no answer: as before
+            git = subprocess.run(["xcrun", "--find", "git"], capture_output=True, text=True, timeout=60).stdout.strip()
+    if not (os.path.isabs(git) and os.access(git, os.X_OK)):
+        yield
+        return
+    path = os.environ.get("PATH", os.defpath)
+    with tempfile.TemporaryDirectory(prefix=GIT_FOLDER) as folder:
+        os.symlink(git, os.path.join(folder, "git"))
+        os.environ["PATH"] = folder + os.pathsep + path
+        try:
+            yield
+        finally:
+            os.environ["PATH"] = path
+
+
 def positive(value):
     number = int(value)
     if number < 1:
@@ -473,8 +500,9 @@ def main():
     args = parser.parse_args()
     if args.slowest < 0:
         parser.error("--slowest must be at least 0")
-    suite = Parallel(args.names, args.jobs)
-    result = unittest.TextTestRunner().run(suite)
+    with git_behind_launcher():
+        suite = Parallel(args.names, args.jobs)
+        result = unittest.TextTestRunner().run(suite)
     if args.slowest:
         print("\nSlowest tests:", file=sys.stderr)
         for seconds, name in sorted(suite.timings, reverse=True)[:args.slowest]:

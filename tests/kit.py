@@ -1087,9 +1087,12 @@ def check_turn_hooks(test, words: list, desk, pid: int) -> None:
 def stop_started_on(desk_root: Path, since: float, wait=10) -> None:
     """Stop what still runs with `--desk <desk_root>` on its command line and started after `since` (a follower
     hansa notify on started), and wait until it has ended: it writes its last state in the desk on its way out."""
-    from hansa import run
+    from hansa import run, run_processes
+    # where the sandbox refuses the look, looking again with waits between finds no more
+    tries = 1 if processes_refused() else run_processes.LOOK_TRIES
     try:
-        pids = {p for d in {str(desk_root), str(desk_root.resolve())} for p in run.pids_with_arg(d, since)}
+        with unittest.mock.patch.object(run_processes, "LOOK_TRIES", tries):
+            pids = {p for d in {str(desk_root), str(desk_root.resolve())} for p in run.pids_with_arg(d, since)}
     except run.CannotLook:
         return
     for p in pids:
@@ -1106,6 +1109,16 @@ def stop_started_on(desk_root: Path, since: float, wait=10) -> None:
             os.kill(p, signal.SIGKILL)
         except OSError:
             pass
+
+
+def keep_system_git(test) -> None:
+    """For a test that starts the real srt: PATH without the folder tests/run_parallel.py puts first there on macOS,
+    so the git in the sandbox is the one a worker has, Apple's /usr/bin/git, whatever the run uses."""
+    from tests.run_parallel import GIT_FOLDER
+    keep = [d for d in os.environ["PATH"].split(os.pathsep) if not Path(d).name.startswith(GIT_FOLDER)]
+    path = unittest.mock.patch.dict(os.environ, PATH=os.pathsep.join(keep))
+    path.start()
+    test.addCleanup(path.stop)
 
 
 def sh(*args, cwd):
