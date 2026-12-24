@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
-                   DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message,
+                   DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message, run_homes,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, DEFINITE_VERDICTS, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
                   files_changed, markers_in_change, markers_text, merge_check_ahead, merge_command, merge_minutes, not_looking, oom_lines, own_merge_check, progress_of, release_files_touched, run_output_hidden, standing_verification,
@@ -3232,8 +3232,10 @@ def no_read_lines(desk: Desk, s: dict, name: str, whole: bool = False) -> list:
     sign_ins = {k: v for k, v in sign_ins.items() if v}
     kept = no_read_parts(s, desk.root)[0]
     own = session_private(desk)
-    names = home_secrets()
-    built_in = (", ".join("~/" + x for x in names) if whole else
+    roots = ["~", *run_homes()[1:]]
+    claude = [os.path.join(h, ".claude") for h in roots]
+    names = [os.path.join(h, f) for h in roots for f in home_secrets()]
+    built_in = (", ".join(names) if whole else
                 f"{len(names)} names (the whole list: hansa explain lane {name} --all)")
     return ["  what its workers and verifiers, its setup and its check may not read (the sandbox refuses it to any"
             " command; missing built-in names are refused too, except shell startup paths, which are left out"
@@ -3241,12 +3243,14 @@ def no_read_lines(desk: Desk, s: dict, name: str, whole: bool = False) -> list:
             f"    the desk's keys and state: {desk.secrets_dir}, {desk.state_dir}",
             *([f"    the Claude Code files of the folder hansa notify on recorded for the coordinator's session (built "
                f"in): {', '.join(own)}"] if own else []),
-            f"    every provider's Claude Code folder, whichever provider the run uses: {', '.join(homes)}; and ~/.claude",
+            f"    every provider's Claude Code folder, whichever provider the run uses: {', '.join(homes)}; and "
+            + ", ".join(path for path in claude if path not in homes),
             *([f"    the desk's {' and '.join(map(adapter_name, sign_ins))} homes, kept from every run, whichever "
                "provider it uses: " + ", ".join(h + (f" ({adapter_name(k)})" if len(sign_ins) > 1 else "")
                                                 for k, hs in sign_ins.items() for h in hs)]
               if sign_ins else []),
-            "    logins, keys, tokens, browsing data, messages, histories and shell startup files under the home folder (built in): "
+            "    logins, keys, tokens, browsing data, messages, histories and shell startup files under the home "
+            + ("folder" if len(roots) == 1 else "folders") + " (built in): "
             + built_in,
             "    folders and files the principal keeps from workers (the principal's, on the web page, Settings; you"
             " add to it with hansa hide, and only the principal removes an entry; Read is denied there to workers,"

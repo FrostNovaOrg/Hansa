@@ -1137,10 +1137,14 @@ def desk_fence_rules(desk: Desk, wt: Path, tmp: str, *, keep_open=()) -> list:
 
 def worker_home_denials() -> list:
     """The built-in home paths kept from workers, without missing shell startup paths."""
-    home = Path(account_home())
     # Leave missing shell startup paths out so Linux's sandbox makes no placeholders in the home folder.
-    return [home / ".claude", *(home / f for f in home_secrets()
-                               if f not in HOME_STARTS[0][1] or os.path.exists(home / f))]
+    return [Path(home, f) for home in run_homes(own=account_home()) for f in (".claude", *home_secrets())
+            if f not in HOME_STARTS[0][1] or os.path.exists(os.path.join(home, f))]
+
+
+def shell_read_rules() -> list:
+    """File tools can deny even the startup names missing at launch."""
+    return no_read_rules(Path(h, f) for h in run_homes(own=account_home()) for f in HOME_STARTS[0][1])
 
 
 def worker_read_denials(desk: Desk, *, account_codex: bool = True) -> list:
@@ -1182,10 +1186,9 @@ def worker_file_rules(desk: Desk, closed: list, wt: Path, tmp: str, home: Path) 
     files = ("*.json", "*/*.jsonl", "*/*.jsonl.*", "*/*.json", "*/*.json.*", "*/*.cast",
              "*/*/*.json*", "*/*/*.cast", "*/*/*.md")
     patterns = [*files, *folders, *(f"{folder}/**" for folder in folders)]
-    shell = [Path(account_home()) / f for f in HOME_STARTS[0][1]]
     rules = [*no_read_rules(read_paths_around(closed, keep)), *desk_fence_rules(desk, wt, tmp, keep_open=keep),
-             *no_read_rules(shell), *(f"Read(//{path.lstrip('/')}/{pattern})" for path in projects
-                                      for pattern in patterns)]
+             *shell_read_rules(), *(f"Read(//{path.lstrip('/')}/{pattern})" for path in projects
+                                    for pattern in patterns)]
     return list(dict.fromkeys(rules))
 
 

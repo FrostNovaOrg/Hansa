@@ -1490,6 +1490,22 @@ class SandboxTest(DeskCase):
         self.assertIn("another hansa serve", r.stdout + r.stderr)
 
     # -- a Claude Code session's identity stays out of what hansa starts (hansa/__init__.py) -------------------
+    def test_state_hard_link(self):
+        source = self.desk.state_dir / "reports" / "old" / "task.txt"
+        source.parent.mkdir(parents=True)
+        source.write_text("Private text\n")
+        link = self.tmp / "outside.txt"
+        os.link(source, link)
+        self.attachment_refused([link], "the desk's .hansa/")
+        self.assertIn("the desk's .hansa/", self.refused("add", "--file", str(link)))
+        self.assertEqual(self.desk.tasks(), [])
+        source.unlink()
+        with unittest.mock.patch("os.walk", wraps=os.walk) as walk:
+            self.hansa("add", "--file", str(link), "--attach", str(link))
+        self.assertNotIn(self.desk.state_dir, [Path(c.args[0]) for c in walk.call_args_list])
+        os.link(link, self.tmp / "another.txt")
+        self.hansa("add", "--file", str(link))  # neither name is in the desk
+
     def test_file_refuses_the_desks_state_and_secrets(self):
         self.desk.web_token()
         (self.desk.state_dir / "alerts.json").write_text('[{"code": "ABC123"}]')
@@ -2086,6 +2102,59 @@ class SandboxTest(DeskCase):
                 self.assertFalse([x for x in deny + srt if any(hd._above(x, h) for h in held)
                                   and not hd._above(str(a.root), x)])
                 self.assertFalse([r for r in deny_co if r.endswith(f"//{str(b.root).lstrip('/')}/**)")])
+
+    def test_listed_folder_fences(self):
+        from hansa import desk as hd, run
+        folder = self.tmp.resolve() / "listed"
+        write_json(up.desks_file(), [{"desk": str(folder)}])
+
+        def check(fenced, whole=False):
+            self.assertEqual([r for r, _ in hd.listed_desks()], [folder] if whole else [])
+            self.assertEqual([r for r, _ in hd.listed_desks(include_missing=True)], [folder])
+            self.assertEqual(str(folder) in run.worker_read_denials(self.desk), fenced)
+            held = hd.holding_desks_parts(self.desk.root, [str(folder / "repo")])
+            for name in ("secrets", ".hansa"):
+                self.assertEqual(str(folder / name) in held, fenced)
+            self.assertNotIn(str(folder), held)
+
+        check(False)  # gone
+        folder.mkdir()
+        check(False)
+        settings, tasks = folder / "settings.json", folder / "tasks"
+        settings.write_text("{}")
+        tasks.mkdir()
+        check(True, whole=True)
+        settings.unlink()
+        check(False)
+        (folder / "secrets").mkdir()
+        check(True)
+        settings.symlink_to(folder / "gone")
+        check(True)
+        settings.unlink()
+        settings.write_text("{}")
+        tasks.rmdir()
+        (folder / "secrets").rmdir()
+        check(False)
+        (folder / ".hansa").mkdir()
+        check(True)
+        tasks.symlink_to(folder / "gone")
+        check(True)
+        self.assertIn("another desk", write_problems([str(folder / "cache")], root=self.desk.root)[0])
+
+    def test_listed_folder_unreadable(self):
+        from hansa import desk as hd, run
+        folder = self.tmp.resolve() / "unreadable"
+        folder.mkdir()
+        write_json(up.desks_file(), [{"desk": str(folder)}])
+        self.addCleanup(folder.chmod, 0o700)
+        for mode in (0, 0o100):  # no access, then searchable but unreadable
+            with self.subTest(mode=mode):
+                folder.chmod(mode)
+                if os.access(folder, os.R_OK):
+                    self.skipTest("this account can still read the folder without read permission")
+                self.assertIn(str(folder), run.worker_read_denials(self.desk))
+                self.assertIn(str(folder / "secrets"), hd.holding_desks_parts(folder / "inner", []))
+                self.assertEqual(hd.listed_desks(), [])
 
     def test_other_desks_hidden_leaves_out_a_path_rules_would_misread(self):
         from hansa import desk as hd, run, up
@@ -3126,6 +3195,97 @@ class SandboxTest(DeskCase):
             self.assertEqual(write_problems(["/var/lib/builder/work/cache", "/var/lib/builder/hansa-cache/a/pip"]), [])
             for x in ("/var/lib/builder/.zsh", "/var/lib/builder/.cache/pip", "/var/lib/other", "/var/lib/builder", "/var/lib"):
                 self.assertEqual(len(write_problems([x])), 1, x)
+
+    def test_worker_home_fences(self):
+        from hansa import desk as hd, run
+        account, server, alias = (self.tmp.resolve() / n for n in ("account", "server", "alias"))
+        alias.symlink_to(account)
+        for home in (account, server):
+            home.mkdir()
+            (home / ".zshenv").write_text("export EXAMPLE=value\n")
+        (server / ".ssh").mkdir()
+        for value in (server, account, None, alias, self.tmp / "gone[1]", "relative[1]"):
+            with self.subTest(HOME=value), as_home(account):
+                if value is None:
+                    del os.environ["HOME"]
+                else:
+                    os.environ["HOME"] = str(value)
+                homes = [account, server] if value == server else [account]
+                self.assertEqual(hd.run_homes(), list(map(str, homes)))
+                self.assertEqual(run.worker_home_denials(), [
+                    h / n for h in homes for n in (".claude", *hd.home_secrets())
+                    if n not in hd.HOME_STARTS[0][1] or n == ".zshenv"])
+                closed = run.worker_read_denials(self.desk)
+                for home in homes:
+                    for name in (".claude", ".zshenv", ".ssh", ".codex"):
+                        self.assertEqual(closed.count(str(home / name)), 1)
+                    self.assertNotIn(str(home / ".bashrc"), closed)
+                page = public_settings(self.desk)["built_in_no_read"]
+                shown = [str((Path("~") if h == account else h) / n) for h in homes for n in hd.home_secrets()]
+                self.assertEqual([item["path"] for item in page], shown)
+                self.assertEqual([item["path"] for item in page if item["exists"]],
+                                 [p for p in shown if p.endswith("/.zshenv") or p == str(server / ".ssh")])
+                self.assertIn(f"{len(shown)} names", self.hansa("explain", "lane", "a"))
+                self.assertIn(", ".join(shown), self.hansa("explain", "lane", "a", "--all"))
+
+    def test_worker_home_rules(self):
+        from hansa import run
+        own, server = self.tmp.resolve() / "own", self.tmp.resolve() / "server"
+        own.mkdir()
+        server.mkdir()
+        startup = server / ".bashrc"
+        startup.write_text("export EXAMPLE=value\n")
+        with as_home(own, HOME=str(server)):
+            settings = self.desk.settings()
+            settings["providers"]["claude"]["config_dir"] = str(self.tmp / "config")
+            self.assertEqual(self.desk.save_settings(settings), [])
+            lane, p = settings["lanes"]["a"], settings["providers"]["claude"]
+            fs = run.sandbox_settings(self.desk, lane, "claude", p, self.repo)["sandbox"]["filesystem"]
+            check = run.srt_settings(self.desk, lane, "claude", p, self.repo, str(self.tmp / "check"))["filesystem"]
+            rules = run.worker_file_rules(self.desk, run.lane_read_denials(self.desk, "claude", p),
+                                          self.repo, str(self.tmp / "run"), self.tmp / "config")
+            for name in (".ssh", ".codex", ".bashrc", ".zprofile", ".claude"):
+                path = str(server / name)
+                for box in (fs, check):
+                    self.assertEqual(path in box["denyRead"], name != ".zprofile")
+                self.assertIn(f"Read(//{path.lstrip('/')})", rules)
+                self.assertIn(path, write_problems([path])[0])
+            self.assertEqual(write_problems([str(server / "work/cache")]), [])
+            for name, words in ((".gitconfig", "git's settings"), ("go", "GOPATH"), (".cache/pip", "plain folders")):
+                self.assertIn(words, write_problems([str(server / name)])[0])
+            self.attachment_refused([startup], "workers may not read")
+            self.assertIn("workers may not read", self.refused("add", "--file", str(startup)))
+
+    def test_worker_home_codex_exception(self):
+        from hansa import run
+        account, server = self.tmp.resolve() / "account", self.tmp.resolve() / "server"
+        programs = [home / ".codex/packages/codex" for home in (account, server)]
+        for program in programs:
+            program.parent.mkdir(parents=True)
+            program.touch(mode=0o755)
+        with as_home(account, HOME=str(server)):
+            check = run.worker_read_denials(self.desk, account_codex=False)
+            self.assertNotIn(str(account / ".codex"), check)
+            self.assertIn(str(server / ".codex"), check)
+            s = self.codex_settings()
+            s["providers"]["codex"]["codex_path"] = str(programs[0])
+            self.assertEqual(validate(s, self.desk.root), [])
+            s["providers"]["codex"]["codex_path"] = str(programs[1])
+            self.assertIn(str(server / ".codex"), " ".join(validate(s, self.desk.root)))
+
+    def test_worker_home_adapter_login(self):
+        from hansa import run
+        server = self.tmp.resolve() / "server"
+        server.mkdir()
+        s = self.codex_settings()
+        p = s["providers"]["codex"]
+        p.update(codex_home=str(server / ".codex"), codex_path=sys.executable)
+        with as_home(self.tmp / "account"):
+            self.assertEqual(self.desk.save_settings(s), [])
+            with unittest.mock.patch.dict(os.environ, HOME=str(server)):
+                self.assertIn(str(server / ".codex"), " ".join(validate(s, self.desk.root)))
+                # Already saved before the server started with this HOME.
+                self.assertIn(str(server / ".codex"), run.provider_problem(self.desk, self.desk.settings(), "codex"))
 
     def test_missing_shell_startup_files_are_left_out_of_run_sandboxes(self):
         from hansa import run
