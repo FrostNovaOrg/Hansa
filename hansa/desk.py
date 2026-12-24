@@ -1420,16 +1420,21 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         p.append(rule("prices must be an object", "prices", "object"))
     else:
         for model, pr in prices.items():
-            if not isinstance(pr, dict) or "in" not in pr or "out" not in pr:
-                p.append(SettingsProblem(f"price {model}: needs at least in and out", "price_required", model=model))
-                continue
-            for k, v in pr.items():
-                if k not in PRICE_FIELDS:
-                    p.append(f"price {model}: unknown field {k}")
-                elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0 or not _finite_number(v):
-                    p.append(SettingsProblem(f"price {model}: {k} must be a finite number, 0 or more; use a smaller price if too large",
-                                             "price_number", model=model, field=k, min=0))
+            p.extend(price_problems(model, pr))
     return p
+
+
+def price_problems(model: str, pr):
+    """Yield every settings problem. The account reader can stop at the first bad field."""
+    if not isinstance(pr, dict) or "in" not in pr or "out" not in pr:
+        yield SettingsProblem(f"price {model}: needs at least in and out", "price_required", model=model)
+        return
+    for k, v in pr.items():
+        if k not in PRICE_FIELDS:
+            yield f"price {model}: unknown field {k}"
+        elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0 or not _finite_number(v):
+            yield SettingsProblem(f"price {model}: {k} must be a finite number, 0 or more; use a smaller price if too large",
+                                  "price_number", model=model, field=k, min=0)
 
 
 def connection_problems(name: str, pv: dict, provs: dict, before: dict | None = None) -> list:
@@ -3075,6 +3080,10 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
                                   "holds that desk's keys and state") for d in other_desks(root)]
         fenced.append((str(desks_file()), _above, "it would open the account's list of desks, which hansa up runs"))
         fenced.append((str(account_web_token_file()), _above, "it would open the account's page key"))
+        from .prices import prices_file
+        for path in dict.fromkeys([prices_file(), prices_file(Desk(root))]):
+            fenced.append((str(path), _above, "it would open the account's prices"))
+            fenced.append((str(path.with_suffix(".lock")), _above, "it would open the account's prices lock"))
     if isinstance(repo, str) and repo.startswith("/"):
         fenced.append((os.path.join(repo, ".git"), lambda a, b: _above(b, a),  # around it: the repository's
                        "it is the repository's .git folder, whose history hansa keeps"))

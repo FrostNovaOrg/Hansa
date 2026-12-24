@@ -20331,6 +20331,7 @@ from tests.test_goals import GoalTest  # noqa: E402 - goals and decisions, split
 from tests.test_notes import NotesTest  # noqa: E402 - notes and gaps, split out of DeskTest
 from tests.test_codex import CodexTest  # noqa: E402 - the Codex provider, split out of DeskTest
 from tests.test_cost import CostTest  # noqa: E402 - cost, prices and the work calendar, split out of DeskTest
+from tests.test_prices import PricesTest  # noqa: E402 - the account's price table
 from tests.test_providers import ProviderTest  # noqa: E402 - providers, rests and pings, split out of DeskTest
 from tests.test_providers import AdapterKindTableTest  # noqa: E402 - desk.py's table of adapter kinds (ADAPTER_KINDS)
 from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run_providers.py's table of adapter kinds (ADAPTERS)
