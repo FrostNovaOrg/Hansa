@@ -59,7 +59,7 @@ in; none when that folder is the desk, a lane's repository or in one, nor for
 an entry the principal's list would refuse; gone for runs that start after
 `hansa notify off` there or another folder is recorded), of any provider's Claude Code folder or
 `~/.claude`, of the logins, keys, tokens, browsers' profiles, messages and
-shell histories and shell startup files hansa knows under the home folder
+shell histories and shell startup files hansa knows under the account's home folder
 (`HOME_SECRETS`, the shell names in the first entry of `HOME_STARTS`, and, for
 macOS, `MAC_SECRETS` in `hansa/desk.py`: `~/.ssh`, `~/.aws`, Teleport, other
 AI tools and Anthropic's own tool settings in `~/.config/anthropic`, cloud
@@ -110,6 +110,10 @@ downloads needs its registry on the network list. Setup, check, merge check and
 at every depth on macOS, while Linux protects the top-level names even when
 absent and the nested entries hansa finds when it prepares the command.
 
+Runs inherit `HOME` from `hansa serve`. When it names another existing folder
+by absolute path, the same list, including `.claude` and the shell startup
+names, applies there too. Only the account's home has the Codex packages exception.
+
 The shell startup names kept from workers and verifiers are `~/.bashrc`,
 `~/.bash_profile`, `~/.bash_login`, `~/.bash_logout`, `~/.bash_aliases`,
 `~/.profile`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.zlogin`, `~/.zlogout`,
@@ -156,9 +160,11 @@ temporary folder gets its own exception.
 Nor does a run read the other desks on the account's list of desks (the one
 `hansa up` reads, `desks.json`; see [desk.md](desk.md)), or the account's state
 folder (which holds `desks.json` and the account page key `account-web-token`):
-each other listed folder that is still a desk is hidden whole, as given on the
+each other listed desk is hidden whole, as given on the
 list, with its links resolved and, on macOS, without `/private` in front, from
-the workers' commands and Read tool, the setup and the check. A desk whose
+the workers' commands and Read tool, the setup and the check. If `settings.json`
+or `tasks/` goes missing, the same fences apply while `secrets/` or `.hansa/`
+remains, or while hansa cannot read the folder to check. A desk whose
 folder is gone, one not on the list, or this desk is left alone; so is one
 inside this desk, which this desk's own fence covers. The coordinator's session
 is denied Read and Edit on each listed desk's `secrets/` and `.hansa/`, and
@@ -464,11 +470,11 @@ A lane's write list (`hansa lane set L write PATH ...`, full paths such as
 write besides the worktree and their temporary folder: a build or test tool's
 cache folders. A lane writes only folders of its own. The rule, in two lines:
 
-- in the home folder of the account (whatever `HOME` says), only a plain
+- in the account's home folder and any separate `HOME` above, only a plain
   folder: no name between the home folder and the entry starts with a dot,
   and it is not inside `~/Library` or `~/Applications`. Such as
   `~/hansa-cache/<desk>/<lane>/<tool>` or `~/work/cache`;
-- outside the home folder, anywhere but where programs are installed and the
+- outside those folders, anywhere but where programs are installed and the
   folders on the `PATH`: a tools folder such as `/srv/x/tools/xdg-cache/pnpm`,
   another volume, `/tmp`.
 

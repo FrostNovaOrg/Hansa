@@ -20276,7 +20276,7 @@ class TaskStatesTest(unittest.TestCase):
             self.assertEqual(menu.busy_counts(desk)["merge"], sum(map(states.merge_check_running, tasks)))
 
     def test_review_rule_agrees_across_notifications_and_lane_changes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
             repo = Path(tmp) / "project"
             sh("git", "init", "-q", "-b", "main", str(repo), cwd=tmp)
             sh("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
@@ -20331,6 +20331,7 @@ from tests.test_goals import GoalTest  # noqa: E402 - goals and decisions, split
 from tests.test_notes import NotesTest  # noqa: E402 - notes and gaps, split out of DeskTest
 from tests.test_codex import CodexTest  # noqa: E402 - the Codex provider, split out of DeskTest
 from tests.test_cost import CostTest  # noqa: E402 - cost, prices and the work calendar, split out of DeskTest
+from tests.test_prices import PricesTest  # noqa: E402 - the account's price table
 from tests.test_providers import ProviderTest  # noqa: E402 - providers, rests and pings, split out of DeskTest
 from tests.test_providers import AdapterKindTableTest  # noqa: E402 - desk.py's table of adapter kinds (ADAPTER_KINDS)
 from tests.test_providers import AdapterRunTableTest  # noqa: E402 - run_providers.py's table of adapter kinds (ADAPTERS)

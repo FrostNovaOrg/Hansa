@@ -16,6 +16,7 @@ verifiers run on it: the coordinator stays Claude Code.
    line)". Fill in its "agy program (full path)", its "Antigravity home (full path)" and, as its model, the `agy` model to run.
    The home is a folder kept for workers: outside your own `~/.gemini`, the desk and the lanes' repositories
    (suggested: `~/antigravity-home`). The provider has no address and no key, and cannot be the coordinator's.
+   If `hansa serve` uses another home, hansa also refuses `$HOME/.gemini` and `$HOME` itself as the sign-in folder.
    Choosing the kind fills empty fields with what the server finds; review the paths and save to keep them.
 3. Sign in once, in a terminal, with that folder as `agy`'s home: `HOME=<Antigravity home> <agy program>`, and
    sign in when it asks. The page and `hansa explain provider NAME` give the command with your paths. Plain `agy`

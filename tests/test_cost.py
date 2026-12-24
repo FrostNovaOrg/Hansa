@@ -21,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import account, cost, notify, plugin, views  # noqa: E402
-from hansa.cli import main  # noqa: E402
+from hansa import account, cost, goals, notify, plugin, prices, views  # noqa: E402
+from hansa.cli import init_desk, main  # noqa: E402
 from hansa.desk import Desk, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
 from hansa.web import start_web  # noqa: E402
@@ -462,6 +462,140 @@ class CostTest(DeskCase):
         self.assertEqual(rep["unpriced_models"], ["unpriced-engine"])
         self.assertEqual(rep["rows"][0]["task"], tid)
         self.assertEqual(rep["by"]["task"][tid]["tokens"], 15)
+
+    def test_missing_account_prices(self):
+        self.assertFalse(prices.prices_file(self.desk).exists())
+        self.assertNotIn("prices.json", self.hansa("explain"))
+        tid = self.desk.new_task("Worked")
+        self.desk.update(tid, finished=1704100000, provider="claude", usage={"claude-opus-5": {"in": 1000000}})
+        # Pin the CLI byte for byte, including field order and the absence of account notices.
+        note = ("Dollars use the principal's price table. Without an entry, Claude models use the figure Claude Code "
+                "recorded for a worker's run, regardless of the provider's current settings; runs without a recorded "
+                "figure and other models have no price. The coordinator's own usage and its helpers need an entry in "
+                "the table. Subscriptions are paid by the month: this is what the tokens are worth, not a bill.")
+        text = ("last 1 day(s), by day: 1,000,000 tokens, worth $5.00\n"
+                "  2024-01-01                  1,000,000  $5.00\n" + note + "\n")
+        row = {"day": "2024-01-01", "seat": "worker", "lane": "", "task": tid, "provider": "claude",
+               "model": "claude-opus-5", "goal": "", "in": 1000000, "out": 0, "cache_read": 0,
+               "cache_write": 0, "usd": 5.0, "priced_by": "price table", "turns": 0, "runs": 1}
+        group = {"tokens": 1000000, "usd": 5.0, "unpriced_tokens": 0, "turns": 0, "runs": 1}
+        work = dict.fromkeys(("finished", "merged", "merged_first_try", "failed", "verifications", "held",
+                              "did_not_hold", "unsure", "verdicts", "releases_asked", "releases_out", "lines_added",
+                              "lines_removed", "lines_omitted"), 0)
+        work.update(worker_hours=0.0, coordinator_turns=0, coordinator_hours=0.0, usd_per_merged=None)
+        bucket = {"start": 1704067200, "end": 1704153600, "label": "2024-01-02",
+                  "range": "2024-01-01 00:00 — 2024-01-02 00:00", "finished": 0, "merged": 0}
+        expected = {"days": 1, "since": bucket["start"], "window": "last 1 day(s)", "rows": [row],
+                    "by": {k: {v: group} for k, v in dict(day=row["day"], seat="worker", lane="(none)", task=tid,
+                                                           goal="(no goal)", model=row["model"], provider="claude").items()},
+                    "work": work, "work_chart": {"interval": "day", "buckets": [bucket]},
+                    "total": {"tokens": 1000000, "usd": 5.0, "turns": 0, "runs": 1}, "unpriced_models": [],
+                    "coordinator_uncounted": "", "coordinator_uncounted_kind": "", "coordinator_uncounted_where": "",
+                    "coordinator_user": "", "note": note}
+        with unittest.mock.patch("hansa.cost.time.time", return_value=bucket["end"]), \
+                unittest.mock.patch("hansa.cost.time.localtime", time.gmtime):
+            self.assertEqual(self.hansa("cost", "--days", "1"), text)
+            for flags in (("--rows",), ()):
+                if not flags:
+                    del expected["rows"]
+                self.assertEqual(self.hansa("cost", "--days", "1", "--json", *flags),
+                                 json.dumps(expected, ensure_ascii=False, indent=1) + "\n")
+
+    def account_prices(self, entries):
+        write_json(prices.prices_file(self.desk), {"version": 1, "prices": entries})
+
+    def test_price_order(self):
+        models = ["same", "local-20260101", "local-20260102", "shared-20260101", "shared-20260102",
+                  "claude-x", "unknown"]
+        tid = self.desk.new_task("Earlier work")
+        self.desk.update(tid, finished=time.time() - 86400,
+                         usage={m: {"in": 1000000, "claude_code_usd": 42} for m in models})
+        settings = self.desk.settings()
+        settings["prices"] = {"same": {"in": 0, "out": 0}, "local": {"in": 1, "out": 3},
+                              "local-20260101": {"in": 2, "out": 4}}
+        self.assertEqual(self.desk.save_settings(settings), [])
+        self.account_prices({"same": {"in": 9, "out": 9}, "local-20260102": {"in": 9, "out": 9},
+                             "shared": {"in": 3, "out": 6}, "shared-20260101": {"in": 4, "out": 8}})
+        rep = json.loads(self.hansa("cost", "--json", "--rows"))
+        self.assertEqual({r["model"]: (r["usd"], r["priced_by"]) for r in rep["rows"]}, {
+            "same": (0, "price table"), "local-20260101": (2, "price table"), "local-20260102": (1, "price table"),
+            "shared-20260101": (4, "account price table"), "shared-20260102": (3, "account price table"),
+            "claude-x": (42, "Claude Code list price"), "unknown": (None, "no price")})
+        self.assertEqual(rep["account_priced_models"], models[3:5])
+        self.assertIn("account price table: shared-20260101, shared-20260102", self.hansa("cost").splitlines())
+        self.account_prices({"shared": {"in": 6, "out": 7}})
+        self.assertEqual(cost.report(self.desk)["by"]["model"]["shared-20260101"]["usd"], 6)
+
+    def test_shared_report(self):
+        for name in ("First", "Second"):
+            self.hansa("goal", "add", name)
+        tid = self.desk.new_task("Earlier work", goal="g1")
+        self.desk.update(tid, state="done", finished=time.time(), usage={"worker": {"in": 1000000}})
+        proj = self.tmp / "conf" / "projects" / cost.slug(self.desk.root)
+        proj.mkdir(parents=True)
+        os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp / "conf")
+        with (proj / "s.jsonl").open("w") as f:
+            for i in range(3):
+                print(json.dumps({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+                                  "type": "assistant", "isSidechain": i == 2, "message": {
+                                      "id": str(i), "model": "session", "usage": {"input_tokens": 1000000}}}), file=f)
+        self.account_prices({"worker": {"in": 2, "out": 10}, "session": {"in": 3, "out": 20}})
+        with unittest.mock.patch.object(prices, "_load", wraps=prices._load) as load:
+            rep = cost.report(self.desk)
+            load.assert_called_once_with(prices.prices_file(self.desk))
+        self.assertEqual(rep["total"]["usd"], 11)
+        self.assertEqual(rep["account_priced_models"], ["session", "worker"])
+        self.assertEqual({r["priced_by"] for r in rep["rows"]}, {"account price table"})
+        with unittest.mock.patch.object(prices, "_load", wraps=prices._load) as load:
+            turns = json.loads(self.hansa("cost", "--turns", "--json"))
+            load.assert_called_once()
+        self.assertEqual(turns["total"]["usd"], 6)
+        self.assertEqual(turns["helpers"]["helper"]["usd"], 3)
+        self.assertIn("account price table: session", self.hansa("cost", "--turns").splitlines())
+        self.assertIn("worth $2.00", self.hansa("status"))
+        self.assertEqual(plugin.summary(self.desk)["usd_24h"], 2)
+        self.assertEqual(json.loads(self.hansa("goal", "show", "g1", "--json"))["cost"]["usd"], 2)
+        with unittest.mock.patch.object(prices, "_load", wraps=prices._load) as load:
+            page = goals.page_list(self.desk)
+            load.assert_called_once()
+        self.assertEqual({g["id"]: g["cost"]["usd"] for g in page}, {"g1": 2, "g2": 0})
+
+    def test_price_warnings(self):
+        tid = self.desk.new_task("Worked")
+        self.desk.update(tid, finished=time.time(), usage={"claude-opus-5": {"in": 1000000}, "good": {"in": 1000000}})
+        path = prices.prices_file(self.desk)
+        path.write_text("{")
+        rep = json.loads(self.hansa("cost", "--json"))
+        self.assertEqual(rep["total"]["usd"], 5)
+        self.assertNotIn("account_priced_models", rep)
+        self.assertIn("JSON", rep["account_price_problem"])
+        self.assertIn(rep["account_price_problem"], self.hansa("cost").splitlines())
+        self.account_prices({"bad": {"in": -1, "out": 3}, "missing\n\ud800": {}, "good": {"in": 1, "out": 5}})
+        rep = cost.report(self.desk)
+        self.assertEqual(rep["total"]["usd"], 6)
+        code, body, _ = self.web_request("/api/cost", headers={"Authorization": "Bearer " + self.desk.web_token()})
+        self.assertEqual((code, body["total"]), (200, rep["total"]))
+        [line] = [line for line in self.hansa("cost").splitlines() if "Skipped" in line]
+        for part in ("account", "bad", "finite number", "missing", "in and out"):
+            self.assertIn(part, line)
+        self.assertIn(line, self.hansa("cost", "--turns").splitlines())
+        [line] = [line for line in self.hansa("explain").splitlines() if str(path) in line]
+        for part in ("desk 2", "account 1", "Desk prices win"):
+            self.assertIn(part, line)
+
+    def test_builtin_prices(self):
+        self.account_prices({"claude-opus-5": {"in": 7, "out": 9}, "claude-haiku-4-5": {}})
+        new = init_desk(self.tmp / "new")
+        self.assertEqual(new._saved_settings()["prices"], {"claude-haiku-4-5": {"in": 1, "out": 5}})
+        settings = self.desk.settings()
+        del settings["prices"]
+        write_json(self.desk.settings_path, settings)
+        tid = self.desk.new_task("Worked")
+        self.desk.update(tid, finished=time.time(), usage={"claude-opus-5": {"in": 1000000},
+                                                           "claude-haiku-4-5": {"in": 1000000}})
+        self.assertEqual(cost.report(self.desk)["total"]["usd"], 8)
+        write_json(self.desk.settings_path, {**settings, "prices": {}})
+        self.assertEqual(cost.report(self.desk)["total"]["usd"], 7)
 
     def test_cache_price_defaults_and_explicit_one_hour_prices(self):
         for model, entry, write5m, write1h in (

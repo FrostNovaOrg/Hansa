@@ -7,6 +7,7 @@ Choose a provider's program and environment, interpret its failures, manage rest
 ## Environments and adapters
 
 - `hansa/run_providers.py::provider_env` builds the environment for a run, a check or the coordinator, using `hansa/run_providers.py::PROVIDER_VARS` and the provider's own key or login. `hansa/run_providers.py::isolated` builds the Claude Code isolation arguments.
+- `hansa/run_providers.py::adapter_problem` checks the installation and rechecks the sign-in folder against the server's current `HOME`.
 - `hansa/run_providers.py::CODEX_ADAPTER`, `hansa/run_providers.py::ANTIGRAVITY_ADAPTER` and `hansa/run_providers.py::ADAPTERS` connect each kind to its program, installation check, read policy, environment and sign-in command. `hansa/run_providers.py::provider_program` selects the executable. `hansa/run_providers.py::antigravity_problem` checks the host platform and installation. `hansa/run_providers.py::codex_read_policy` and `hansa/run_providers.py::antigravity_read_policy` supply the adapter's read restrictions.
 
 ## Failures, rests and availability

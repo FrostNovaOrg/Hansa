@@ -437,7 +437,8 @@ def task_evidence(desk: Desk, m: dict, context: dict) -> dict:
             "pictures": len(m.get("pictures") or []), "verification_pictures": len((v or {}).get("pictures") or [])}
 
 
-def show(desk: Desk, gid: str, *, tasks: list | None = None, context: dict | None = None) -> dict:
+def show(desk: Desk, gid: str, *, tasks: list | None = None, context: dict | None = None,
+         tables: cost.PriceTables | None = None) -> dict:
     """The goal's recorded intent, latest chains and lifetime cost; verifications are not extra chains."""
     from .views import verdict_history
     g = goal(desk, gid)
@@ -449,7 +450,7 @@ def show(desk: Desk, gid: str, *, tasks: list | None = None, context: dict | Non
     history = verdict_history(linked)
     for chain in chains:
         chain.update(history.get(chain["verification_task"], {}))
-    totals = cost.grouped(cost.worker_rows(desk, 0, tasks=linked), "goal").get(
+    totals = cost.grouped(cost.worker_rows(desk, 0, tables, linked), "goal").get(
         gid, {"tokens": 0, "usd": 0.0, "unpriced_tokens": 0, "turns": 0, "runs": 0})
     return {**g, "decisions": [d for d in reversed(list(records(desk)[1].values())) if d["goal"] == gid],
             "chains": chains, "verifications": [{k: m.get(k) for k in ("id", "title", "state", "parent", "verdict")}
@@ -461,7 +462,8 @@ def show(desk: Desk, gid: str, *, tasks: list | None = None, context: dict | Non
 def page_list(desk: Desk) -> list:
     """The command reports together, sharing the full event-log read across every goal."""
     tasks, context = desk.tasks(), evidence_records(desk)
-    return [{**g, **show(desk, g["id"], tasks=tasks, context=context)}
+    tables = cost.PriceTables(desk)
+    return [{**g, **show(desk, g["id"], tasks=tasks, context=context, tables=tables)}
             for g in summaries(desk, tasks, all_=True, evidence=True, context=context)]
 
 

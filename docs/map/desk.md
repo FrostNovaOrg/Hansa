@@ -32,7 +32,7 @@ Loads only `states`, `outside` and the package. Other imports stay in functions.
 - `now` to `read_task_record`: file I/O, event locks and appends, strict reads, `BrokenTaskRecord`.
 - `_is_int` to `is_host`: `validate` and its checks.
 - `_folds` to `_builtin_above`: filesystem aliases and how the disk sees a path.
-- `_AdapterFences` to `antigravity_problems`: where an adapter's program and home may be.
+- `server_home_overlap` to `antigravity_problems`: adapter program and home paths.
 - `_ups` to `_as_written`: resolved and stored spellings, system tops, invisible characters, overlaps.
 - `connection_fields` to `claude_home`: provider entries, shared connections' fields, users and key names, Claude homes.
 - `release_file_ok` to `listed_targets`: release files and targets, push records, outside files, releases without asking.
@@ -67,7 +67,7 @@ Loads only `states`, `outside` and the package. Other imports stay in functions.
 - to-dos: `hansa/desk.py::Desk.add_ask`, `Desk.merge_hold` at a merge, `Desk.ask_merge_targets` for the status listing
 - pause or page token: `Desk.pause`, `Desk.web_token`
 - the settings history: `hansa/history.py::record`, `hansa/history.py::text`
-- what the page gets with the settings: `hansa/desk.py::public_settings`
+- page settings and account prices: `hansa/desk.py::public_settings`
 - which outside files a command is held to: `hansa/outside.py::inspect`, `hansa/desk.py::alert_files`
 
 ## Documentation

@@ -1,5 +1,6 @@
 """Admission snapshots use local Git and files; no network or VM."""
 from collections import Counter
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -75,6 +76,28 @@ class BenchSnapshotTest(unittest.TestCase):
         (self.wt / ".bash_aliases").write_text("alias project=true\n")
         self.assertEqual(self.contents(), {"tracked": b"committed", ".zshenv": b"export PROJECT=value\n",
                                           ".bash_aliases": b"alias project=true\n"})
+
+    def test_state_walk_once_per_snapshot(self):
+        with patch("os.walk", wraps=os.walk) as walk:
+            self.assertEqual(self.contents(), {"tracked": b"committed"})
+            self.assertNotIn(self.desk.state_dir, [c.args[0] for c in walk.call_args_list])
+
+        original = self.s._open
+        link = self.desk.state_dir / "record"
+
+        @contextmanager
+        def linked_after_open(channel, name, directories):
+            # safe_open itself refuses files that already have a second name.
+            with original(channel, name, directories) as source:
+                os.link(self.wt / name, link)
+                try:
+                    yield source
+                finally:
+                    link.unlink()
+
+        with patch.object(self.s, "_open", linked_after_open), patch("os.walk", wraps=os.walk) as walk:
+            self.assertEqual(self.contents(), {})
+            self.assertEqual([c.args[0] for c in walk.call_args_list].count(self.desk.state_dir), 1)
 
     def test_denied_lookups_per_scan_and_ancestors_per_file(self):
         folder = self.wt / "nested"

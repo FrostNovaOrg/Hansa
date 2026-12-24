@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import after, pictures, project_files
 from .desk import (
-    HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, Desk, account_home, provider_entry,
+    LANE_MAX_TURNS, LANE_TIMEOUT_MIN, Desk, provider_entry,
     argv_rules_problem, now, read_json, read_related, work_lane_problem, write_json, write_text,
 )
 from .run_checks import merge_minutes, bash_minutes, bash_default_minutes, bash_limits, own_merge_check
@@ -29,7 +29,7 @@ from .run_records import (
 from .run_sandbox import (
     SETUP_SCRIPT, UPDATE_SCRIPT, VERIFY_ALLOW, WORKER_ALLOW, WORKER_DENIED_TOOLS, GIT_DENY,
     SrtCannotRun, sandbox_guard, rule, no_read_rules, write_list, lane_env, in_sandbox, env_file,
-    no_read, session_private, desk_read_rules, desk_fence_rules, lane_read_denials, worker_file_rules,
+    no_read, session_private, desk_read_rules, desk_fence_rules, lane_read_denials, worker_file_rules, shell_read_rules,
     other_desks_hidden, sandbox_settings, in_srt, remove_sandbox_tmp, make_worker_tmp, tmp_mark,
     commands_tmp, lane_allow, worker_tool_args, worker_hooks,
 )
@@ -726,7 +726,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         # The adapter consumes the sandbox settings. Preserve its launch arguments independently of Claude's rules.
         reads = [*desk_read_rules(desk), *desk_fence_rules(desk, wt, tmp), *no_read_rules(kept),
                  *no_read_rules(session_private(desk)), *no_read_rules(other_desks_hidden(desk)),
-                 *no_read_rules(Path(account_home()) / f for f in HOME_STARTS[0][1])]
+                 *shell_read_rules()]
     else:
         reads = worker_file_rules(desk, read_denials, wt, tmp, config_home(desk, pname, p))
     argv += worker_tool_args(

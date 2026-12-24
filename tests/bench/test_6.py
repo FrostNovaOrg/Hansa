@@ -156,6 +156,25 @@ class BenchVMTest(unittest.TestCase):
         self.assertEqual(caught.exception.stderr, b"download stalled")
         self.assertIn("download stalled", str(caught.exception))
 
+    def test_stderr_tail_keeps_whole_lines_at_the_limit(self):
+        full = b"first\n" + b"x" * (65536 - len(b"first\n"))
+        for prefix, expected in ((b"", full), (b"discarded\n", full), (b"discarded", full[len(b"first\n"):])):
+            with self.subTest(prefix=prefix):
+                with self.module._stderr_tail() as (errors, tail):
+                    errors.write(prefix + full)
+                self.assertEqual(tail, expected)
+
+    def test_limactl_omits_a_single_overlong_line(self):
+        def run(command, **options):
+            options["stderr"].write(b"x" * 65536 + b"final diagnostic")
+            raise subprocess.CalledProcessError(7, command)
+        self.vm.run = run
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.vm._call(["limactl", "start"], 100)
+        self.assertIn(b"left out", caught.exception.stderr)
+        self.assertNotIn(b"final diagnostic", caught.exception.stderr)
+        self.assertEqual(caught.exception.tail, caught.exception.stderr.decode())
+
     def test_stderr_flood_never_grows_a_disk_spool(self):
         def redact(text):
             self.assertLessEqual(len(text), 65536)
@@ -163,7 +182,7 @@ class BenchVMTest(unittest.TestCase):
         self.vm.redact = redact
         def run(command, **options):
             for _ in range(128):
-                options["stderr"].write(b"x" * 8192)
+                options["stderr"].write(b"x" * 8191 + b"\n")
                 self.assertLessEqual(os.fstat(options["stderr"].fileno()).st_size, 65536)
             options["stderr"].write(b"final diagnostic")
             raise subprocess.CalledProcessError(7, command)
@@ -180,7 +199,7 @@ class BenchVMTest(unittest.TestCase):
                 waiting, finished = threading.Event(), threading.Event()
                 select, read, join = self.module.select.select, os.read, threading.Thread.join
                 # A full Linux pipe can refill after a read but before done.
-                chunks = iter([b"x" * 8192] * 7 + [b"final diagnostic", b""])
+                chunks = iter([b"x" * 8191 + b"\n"] * 7 + [b"final diagnostic", b""])
                 def pause(*args):
                     if not waiting.is_set():
                         waiting.set()

@@ -10,14 +10,14 @@ Writes a new desk's folders, first settings, `CLAUDE.md` and `PROJECT.md`, the c
 
 ## Dependencies
 
-At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals`, `gaps`, `notes`, `after`, `history`, `plugin`, `account`. In functions: `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example`, the bench. Only `__main__` imports `cli` at load; `run`, `run_sandbox`, `up` and others in functions.
+At load: `desk`, `run`, `states`, `views`, `release`, `notify`, `up`, `alert`, `cost`, `goals`, `gaps`, `notes`, `after`, `history`, `plugin`, `prices`, `account`. In functions: `web`, `menu`, `doctor`, `disk`, `memory`, `changelog`, `attach`, `example`, the bench. Only `__main__` imports `cli` at load; `run`, `run_sandbox`, `up` and others in functions.
 
 ## Where a change starts
 
 - a new command or option: `hansa/cli.py::main`, then its `cmd_*`
 - hidden commands and who is refused them: `hansa/cli.py::HIDDEN_COMMANDS`, `hansa/cli.py::hidden_refusal`
 - who a release, stop, pause, to-do or gap mark is recorded as: `hansa/cli.py::acting_role`
-- what `hansa init` makes or refuses: `hansa/cli.py::cmd_init`, `hansa/cli.py::init_desk`
+- `hansa init` creation, refusals and built-in prices: `hansa/cli.py::cmd_init`, `hansa/cli.py::init_desk`
 - what `hansa add` refuses or says when it queues: `hansa/cli.py::cmd_add`, `hansa/desk.py::Desk.new_task`
 - one merge: `hansa/cli.py::_mergeable` checks holds; `hansa/cli.py::cmd_merge` lands or queues it (`hansa/run_checks.py::merge_needs_check`)
 - a follow-up, cancel or close: `hansa/cli.py::cmd_retry`, `hansa/cli.py::cmd_cancel`, `hansa/cli.py::cmd_close`

@@ -9,7 +9,7 @@ Two sources, never counted twice:
   coordinator's sessions hansa noted from its commands (note_session) and of every other session in the folder
   those ran in, its working folder: what the coordinator costs is everything spent there (working_folders).
 
-Prices come from the principal's table. A worker's run of a Claude model with no
+Prices come from the desk's table, then the account's. A worker's run of a Claude model with no
 entry uses Claude Code's recorded list-price figure, regardless of the provider's
 current settings. Without that figure, the run stays unpriced. The coordinator's
 own usage and its helpers need an entry in the table. Any other model with no price
@@ -28,8 +28,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import account, notify, release, session_value, up
-from .desk import Desk, event_record, provider_entry, read_json, write_json
+from . import account, notify, prices, release, session_value, up
+from .desk import SETTING_SPECS, Desk, event_record, provider_entry, read_json, write_json
 from .run import HOLDING_VERDICTS
 
 # what work_history counts a verification's verdict as (run.VERDICTS, each once)
@@ -41,12 +41,49 @@ MAX_DAYS = 36500
 # in .hansa/: the Claude Code sessions the coordinator's process ran, each noted at a hansa command run in it
 SESSIONS = "coordinator-sessions.json"
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{7,63}")
+ACCOUNT_PRICE = "account price table"
 
 
-def price_for(model: str, prices: dict):
-    pr = prices.get(model) or prices.get(re.sub(r"-\d{8}$", "", model))
-    if not pr:
-        return None
+class PriceTables:
+    """One snapshot for all workers, sessions and helpers in a report."""
+
+    def __init__(self, desk: Desk):
+        # settings() fills in built-ins, losing the distinction between an absent key and a saved table.
+        saved = desk._saved_settings()
+        self.local = saved.get("prices", {})
+        self.shared, self.problem, skipped = prices.read(desk, explain_skipped=True)
+        if skipped:
+            self.problem = "Skipped invalid account prices: " + " / ".join(skipped)
+        # JSON can carry lone surrogates in skipped names. Keep the diagnostic printable in UTF-8.
+        self.problem = self.problem.encode("utf-8", "backslashreplace").decode("utf-8")
+        defaults = {} if "prices" in saved else SETTING_SPECS["prices"].default
+        self.order = ((self.local, "price table"), (self.shared, ACCOUNT_PRICE), (defaults, "price table"))
+
+    def notices(self, rows: list) -> dict:
+        used = sorted({r["model"] for r in rows if r.get("priced_by") == ACCOUNT_PRICE})
+        out = {}
+        if used:
+            out["account_priced_models"] = used
+        if self.problem:
+            out["account_price_problem"] = self.problem
+        return out
+
+
+def _lookup(model: str, prices: PriceTables | dict) -> tuple:
+    base = re.sub(r"-\d{8}$", "", model)
+    order = prices.order if isinstance(prices, PriceTables) else ((prices, "price table"),)
+    for table, source in order:
+        pr = table.get(model) or table.get(base)
+        if pr:
+            return _rates(model, pr), source
+    return None, "no price"
+
+
+def price_for(model: str, prices: PriceTables | dict):
+    return _lookup(model, prices)[0]
+
+
+def _rates(model, pr):
     i = pr["in"]
     cw = pr.get("cache_write", i * 1.25)
     cw1h = i * 2 if model.startswith("claude-") or "cache_write" not in pr else cw
@@ -54,12 +91,14 @@ def price_for(model: str, prices: dict):
             "cache_write": cw, "cache_write_1h": pr.get("cache_write_1h", cw1h)}
 
 
-def parts(model: str, u: dict, prices: dict):
+def parts(model: str, u: dict, prices: PriceTables | dict):
     """List-price dollars for one usage record by kind of token (in, out, cache_read, cache_write),
     or None when the model has no price."""
     pr = price_for(model, prices)
-    if pr is None:
-        return None
+    return _parts(u, pr) if pr else None
+
+
+def _parts(u, pr):
     w5, w1h = u.get("cache_write_5m"), u.get("cache_write_1h")
     if w5 is None and w1h is None:  # not split: Claude Code writes one-hour cache entries
         w5, w1h = 0, u.get("cache_write", 0)
@@ -68,18 +107,19 @@ def parts(model: str, u: dict, prices: dict):
             "cache_write": ((w5 or 0) * pr["cache_write"] + (w1h or 0) * pr["cache_write_1h"]) / 1e6}
 
 
-def value(model: str, u: dict, prices: dict):
+def value(model: str, u: dict, prices: PriceTables | dict):
     """List-price dollars for one usage record, or None when the model has no price."""
     p = parts(model, u, prices)
     return None if p is None else sum(p.values())
 
 
-def pricing(model: str, u: dict, prices: dict) -> tuple:
+def pricing(model: str, u: dict, prices: PriceTables | dict) -> tuple:
     """(dollars, source, token parts) for workers and sessions alike. A saved
     Claude Code total has no token breakdown; unknown models never use its placeholder."""
-    p = parts(model, u, prices)
-    if p is not None:
-        return sum(p.values()), "price table", p
+    pr, source = _lookup(model, prices)
+    if pr:
+        p = _parts(u, pr)
+        return sum(p.values()), source, p
     if model.startswith("claude-") and u.get("claude_code_usd") is not None:
         return u["claude_code_usd"], "Claude Code list price", None
     return None, "no price", None
@@ -105,11 +145,10 @@ def task_runs(m: dict) -> list:
     return sorted(out, key=lambda r: r["when"])
 
 
-def worker_rows(desk: Desk, since: float, s: dict | None = None, tasks: list | None = None) -> list:
+def worker_rows(desk: Desk, since: float, tables: PriceTables | None = None, tasks: list | None = None) -> list:
     """One row per model of each run of each task that ended in the window. A run's turns, and the run itself
-    (runs), are on its first row, so that they add up. s, tasks: the desk's settings and tasks, when the caller
-    has read them already."""
-    s = desk.settings() if s is None else s
+    (runs), are on its first row, so that they add up. Callers can share the price tables and tasks across the report."""
+    tables = tables or PriceTables(desk)
     rows = []
     for m in desk.tasks() if tasks is None else tasks:
         seat = {"design": "design", "verify": "verify"}.get(m.get("kind"), "worker")
@@ -118,7 +157,7 @@ def worker_rows(desk: Desk, since: float, s: dict | None = None, tasks: list | N
             if when < since:
                 continue
             for i, (model, u) in enumerate(run["usage"].items()):
-                usd, source, _ = pricing(model, u, s["prices"])
+                usd, source, _ = pricing(model, u, tables)
                 rows.append({"day": _day(when), "seat": seat, "lane": m.get("lane", ""), "task": m["id"],
                              "provider": run["provider"], "model": model, "goal": m.get("goal", ""),
                              **{k: u.get(k, 0) for k in TOKEN_FIELDS}, "usd": usd,
@@ -272,10 +311,10 @@ def transcript_rows(desk: Desk, since: float) -> list:
     return scan(desk, since)["rows"]
 
 
-def scan(desk: Desk, since: float) -> dict:
+def scan(desk: Desk, since: float, tables: PriceTables | None = None) -> dict:
     """One read of the coordinator's and its helpers' records in the window: the rows hansa cost adds up, by day,
     seat, model and provider, and the coordinator's turns as hansa cost --turns lists them (see turns)."""
-    prices = desk.settings()["prices"]
+    tables = tables or PriceTables(desk)
     per = defaultdict(lambda: {**{k: 0 for k in TOKEN_FIELDS}, "usd": 0.0, "priced_by": "no price"})
     seen, tools_seen = set(), set()
     out, helpers, unpriced = [], defaultdict(lambda: {"steps": 0, "usd": 0.0}), set()
@@ -287,7 +326,7 @@ def scan(desk: Desk, since: float) -> dict:
                 s_ = record_seat(d, seat)
                 got = step(d, seen, lo, hi)
                 if got:
-                    usd, source, p_ = pricing(got[0], got[1], prices)  # each call valued alone
+                    usd, source, p_ = pricing(got[0], got[1], tables)  # each call valued alone
                     row = per[(_day(got[2]), s_, got[0], provider)]
                     for k in TOKEN_FIELDS:
                         row[k] += got[1][k]
@@ -439,7 +478,8 @@ def turns(desk: Desk, days: int = 7, since: float | None = None) -> dict:
     names and numbers: no message text."""
     period = window(days, since, time.time())
     since = period["since"]
-    got = scan(desk, since)
+    tables = PriceTables(desk)
+    got = scan(desk, since, tables)
     rows, helpers, unpriced, shares = got["turns"], got["helpers"], got["unpriced"], got["shares"]
     for t in rows:
         t["usd"] = round(t["usd"], 6)
@@ -463,7 +503,7 @@ def turns(desk: Desk, days: int = 7, since: float | None = None) -> dict:
                       "seconds": sum(t["seconds"] for t in rows)},
             "token_shares": {k: (v / worth if worth else 0.0) for k, v in shares.items()},
             "helpers": {k: {**v, "usd": round(v["usd"], 6)} for k, v in sorted(helpers.items())},
-            "unpriced_models": sorted(unpriced), **uncounted(desk)}
+            "unpriced_models": sorted(unpriced), **tables.notices(got["rows"]), **uncounted(desk)}
 
 
 def unassigned(r: dict) -> str:
@@ -594,8 +634,9 @@ def report(desk: Desk, days: int | None = 7, since: float | None = None) -> dict
     tasks = desk.tasks()
     chart = work_buckets(tasks, since, now, period["days"])
     # the coordinator's records too since the desk began: one read of them, about 3 s for 500 MB of a weeks-long session
-    got = scan(desk, since)
-    rows = worker_rows(desk, since, tasks=tasks) + got["rows"]
+    tables = PriceTables(desk)
+    got = scan(desk, since, tables)
+    rows = worker_rows(desk, since, tables, tasks) + got["rows"]
     by = {key: grouped(rows, key) for key in ("day", "seat", "lane", "task", "goal", "model", "provider")}
     total_usd = sum(r["usd"] for r in rows if r["usd"] is not None)
     work = {**work_history(tasks, release.releases(desk), since, chart),
@@ -609,6 +650,6 @@ def report(desk: Desk, days: int | None = 7, since: float | None = None) -> dict
             "total": {"tokens": sum(sum(r[k] for k in TOKEN_FIELDS) for r in rows), "usd": total_usd,
                       "turns": sum(r.get("turns", 0) for r in rows), "runs": sum(r.get("runs", 0) for r in rows)},
             "unpriced_models": sorted({r["model"] for r in rows if r["usd"] is None}),
-            **uncounted(desk),
+            **tables.notices(rows), **uncounted(desk),
             "coordinator_user": (read_json(desk.state_dir / "coordinator.json", {}) or {}).get("user", ""),
             "note": "Dollars use the principal's price table. Without an entry, Claude models use the figure Claude Code recorded for a worker's run, regardless of the provider's current settings; runs without a recorded figure and other models have no price. The coordinator's own usage and its helpers need an entry in the table. Subscriptions are paid by the month: this is what the tokens are worth, not a bill."}

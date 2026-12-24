@@ -64,7 +64,7 @@ hansa is a file-based desk for a team of AI coding agents: a coordinator plans t
 | what `hansa status`, `show` or `explain` print | [views](views.md) |
 | the card and the help topics | [cli](cli.md) |
 | a command's options or who may run it | [cli](cli.md) |
-| cost and prices | [run records](run-records.md) (worker usage), [records](records.md) (`cost`), [desk](desk.md) (`prices`), [views](views.md) (`hansa cost`'s text), [page](page.md) (the cost tab and prices) |
+| cost and prices | [run records](run-records.md) (worker usage), [records](records.md) (`cost` and account `prices`), [desk](desk.md) (desk prices), [views](views.md) (`hansa cost`'s text), [page](page.md) (the cost tab and prices) |
 | goals and decisions, findings, notes | [records](records.md), [cli](cli.md) (the commands), [views](views.md), [page](page.md) (their tabs) |
 | task states | [desk](desk.md) (`states`), [views](views.md), [page](page.md) (their names in both languages), [tests](tests.md) (the vocabulary tests) |
 | free space and memory floors, the daily trim | [resources](resources.md), [cli](cli.md) (`hansa disk-floor`, `memory-floor`), [views](views.md) (status) |

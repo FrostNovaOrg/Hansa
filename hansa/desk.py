@@ -294,17 +294,16 @@ XDG_OPEN = ("XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
 DEFAULT_ALLOW: list = []
 
 
-def home_secrets(*, shell_startup: bool = True) -> tuple:
-    """The built-in home names kept from workers; the coordinator keeps its shell startup files."""
-    return HOME_SECRETS + (HOME_STARTS[0][1] if shell_startup else ()) + (MAC_SECRETS if sys.platform == "darwin" else ())
+def home_secrets(*, shell_startup: bool = True, hansa_state: bool = True) -> tuple:
+    """The coordinator keeps shell startup files and has its own rules for the account's state."""
+    return (HOME_SECRETS + ((".local/state/hansa",) if hansa_state else ())
+            + (HOME_STARTS[0][1] if shell_startup else ()) + (MAC_SECRETS if sys.platform == "darwin" else ()))
 
 
 def built_in_no_read() -> list:
-    """home_secrets for the page, as it asks: [{"path": "~/name", "exists": whether it is on this machine}], under
-    the account's home folder (account_home), as the runs' fence is. One lstat a path, no file read: a link
-    counts as there."""
-    home = account_home()
-    return [{"path": "~/" + f, "exists": _name_stat(os.path.join(home, f)) is not None} for f in home_secrets()]
+    """The page shows ~ for the account home and full paths for a separate HOME. A link counts as there."""
+    return [{"path": os.path.join(home if i else "~", f), "exists": _name_stat(os.path.join(home, f)) is not None}
+            for i, home in enumerate(run_homes()) for f in home_secrets()]
 
 
 def old_codex_provider(p: dict) -> bool:
@@ -1449,16 +1448,21 @@ def validate(s: dict, root=None, page: bool = False, before: dict | None = None,
         p.append(rule("prices must be an object", "prices", "object"))
     else:
         for model, pr in prices.items():
-            if not isinstance(pr, dict) or "in" not in pr or "out" not in pr:
-                p.append(SettingsProblem(f"price {model}: needs at least in and out", "price_required", model=model))
-                continue
-            for k, v in pr.items():
-                if k not in PRICE_FIELDS:
-                    p.append(f"price {model}: unknown field {k}")
-                elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0 or not _finite_number(v):
-                    p.append(SettingsProblem(f"price {model}: {k} must be a finite number, 0 or more; use a smaller price if too large",
-                                             "price_number", model=model, field=k, min=0))
+            p.extend(price_problems(model, pr))
     return p
+
+
+def price_problems(model: str, pr):
+    """Yield every settings problem. The account reader can stop at the first bad field."""
+    if not isinstance(pr, dict) or "in" not in pr or "out" not in pr:
+        yield SettingsProblem(f"price {model}: needs at least in and out", "price_required", model=model)
+        return
+    for k, v in pr.items():
+        if k not in PRICE_FIELDS:
+            yield f"price {model}: unknown field {k}"
+        elif not isinstance(v, (int, float)) or isinstance(v, bool) or v < 0 or not _finite_number(v):
+            yield SettingsProblem(f"price {model}: {k} must be a finite number, 0 or more; use a smaller price if too large",
+                                  "price_number", model=model, field=k, min=0)
 
 
 def connection_problems(name: str, pv: dict, provs: dict, before: dict | None = None) -> list:
@@ -1609,6 +1613,19 @@ _FOLDS: dict = {}
 _LOOK = threading.local()
 
 
+@contextlib.contextmanager
+def state_link_check():
+    """Share only the state inode index across one command's sources or both scans of a bench snapshot."""
+    if hasattr(_LOOK, "state_links"):
+        yield
+        return
+    _LOOK.state_links = {}
+    try:
+        yield
+    finally:
+        del _LOOK.state_links
+
+
 def _once(fn):
     """A look at a path, made once within one check of a list (_one_look): the fences ask the same of the same
     paths many times over, and the disk does not change under one check."""
@@ -1690,6 +1707,17 @@ def _builtin_above(entry: str, path: str) -> bool:
     return info is not None and (info.st_dev, info.st_ino, ()) in _chain(path)
 
 
+@_one_look
+def server_home_overlap(home: str) -> str:
+    """Adapters reopen their sign-in folder, including any built-in denials it contains."""
+    for base in run_homes()[1:]:
+        for name in (".claude", *home_secrets()):
+            entry = os.path.join(base, name)
+            if _overlaps(home, entry):
+                return entry
+    return ""
+
+
 class _AdapterFences:
     """The settings fences the adapter kinds (ADAPTER_KINDS) share on their program and their sign-in folder, as
     the write list sees paths (links and case included); codex_problems and antigravity_problems call them in their
@@ -1753,6 +1781,8 @@ class _AdapterFences:
                          os.path.join(own, folder), rule, value=pv[field], path=os.path.join(own, folder))
         fenced = [(repo, f"lane {lane}'s repository", {"place": "lane", "lane": lane})
                   for lane, repo in lane_repos(self.s) if repo.startswith("/")]
+        if entry := server_home_overlap(home):
+            fenced.append((entry, "which workers may not read", {"place": "denied"}))
         if self.root:
             # Give the worktrees fence its own name even though it is inside the desk.
             fenced = [(str(Path(self.root) / "worktrees"), "the worktrees folder", {"place": "worktrees"}),
@@ -1830,7 +1860,8 @@ class _AdapterFences:
         is not inside."""
         program = self.paths[field]
         executable = bool(program and os.path.isfile(program) and os.access(program, os.X_OK))
-        for entry in [os.path.join(self.own, ".claude"), *(os.path.join(self.own, n) for n in home_secrets())]:
+        entries = (os.path.join(h, n) for h in run_homes(own=self.own) for n in (".claude", *home_secrets()))
+        for entry in entries:
             if skip and skip(entry):
                 continue
             if (_builtin_above(entry, program) if executable else _above(entry, program)):
@@ -2876,13 +2907,13 @@ def _text(x) -> str:
     return x if isinstance(x, str) else ""
 
 
-def _run_fence(home: str, lane_env=None) -> list:
+def _run_fence(homes: list, lane_env=None) -> list:
     """What runs outside the sandbox, which no lane's write list may open: a worker that could write there
     would change what hansa, its server or the coordinator runs later, with their reach. The programs, each
     found as hansa finds it (the PATH hansa runs with, links resolved), the folder each is installed in, and
     the files each reads when it starts that can make it run a command. lane_env: the lane's env, whose
     values are read as hansa's own environment is."""
-    out, beside, up = [], [], _chain(home)
+    out, beside, up = [], [], _chain(homes[0])
 
     def fence(f, why, to=out):  # the file or folder, all inside it and each folder above it
         f = _plain(f)
@@ -2939,17 +2970,19 @@ def _run_fence(home: str, lane_env=None) -> list:
         mods += [*site.getsitepackages(), site.getusersitepackages()]
     except (AttributeError, OSError, TypeError):  # a python started without its site module
         pass
-    mods += [os.path.join(home, ".local", "lib", f"python{version}", "site-packages"),
-             os.path.join(home, "Library", "Python", version, "lib", "python", "site-packages")]
+    for home in homes:
+        mods += [os.path.join(home, ".local", "lib", f"python{version}", "site-packages"),
+                 os.path.join(home, "Library", "Python", version, "lib", "python", "site-packages")]
     for d in dict.fromkeys(os.path.abspath(x) for x in mods if isinstance(x, str) and x.startswith("/")):
         fence(d, "which the python that runs hansa loads modules from (a site-packages folder's .pth file runs "
                  "in every python that starts)")
     # what the programs read when they start
-    for why, names in HOME_STARTS:
-        for n in names:
-            fence(os.path.join(home, n), why)
-    if sys.platform == "darwin":
-        fence(os.path.join(home, "lib"), "where macOS looks for a library a program did not find, outside the sandbox too")
+    for home in homes:
+        for why, names in HOME_STARTS:
+            for n in names:
+                fence(os.path.join(home, n), why)
+        if sys.platform == "darwin":
+            fence(os.path.join(home, "lib"), "where macOS looks for a library a program did not find, outside the sandbox too")
     for env in (os.environ.get, *([lane_env.get] if isinstance(lane_env, dict) else [])):
         for var, names, why in (("XDG_CONFIG_HOME", ("git",), HOME_STARTS[1][0]), ("XDG_CONFIG_HOME", ("tmux",), HOME_STARTS[2][0]),
                                 ("XDG_CONFIG_HOME", ("fish",), HOME_STARTS[0][0]),
@@ -3095,15 +3128,21 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
                 "/Users/me/hansa-cache/shop-desk/a/pip, shop-desk the last two folders joined by -"]
     if not paths:
         return []
-    home = account_home()
-    fenced = [(home, _above, f"it would open {home}, the home folder of the user hansa runs as"),
-              *_mac_fence(home)]
+    homes = run_homes()
+    fenced = []
+    for home in homes:
+        fenced.append((home, _above, f"it would open {home}, the home folder of the user hansa runs as"))
+        fenced += _mac_fence(home)
     if root:
         fenced.append((str(root), _overlaps, "it is the desk's, which holds the keys and hansa's state"))
         fenced += [(d, _overlaps, f"it is in or above {d}, another desk on this account's list (hansa up), which "
                                   "holds that desk's keys and state") for d in other_desks(root)]
         fenced.append((str(desks_file()), _above, "it would open the account's list of desks, which hansa up runs"))
         fenced.append((str(account_web_token_file()), _above, "it would open the account's page key"))
+        from .prices import prices_file
+        for path in dict.fromkeys([prices_file(), prices_file(Desk(root))]):
+            fenced.append((str(path), _above, "it would open the account's prices"))
+            fenced.append((str(path.with_suffix(".lock")), _above, "it would open the account's prices lock"))
     if isinstance(repo, str) and repo.startswith("/"):
         fenced.append((os.path.join(repo, ".git"), lambda a, b: _above(b, a),  # around it: the repository's
                        "it is the repository's .git folder, whose history hansa keeps"))
@@ -3136,10 +3175,11 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
             if h.startswith("/"):  # a relative config_dir is refused above
                 fenced.append((h, _overlaps, f"it would open {h}, provider {name}'s Claude Code folder, "
                                              "which workers may not read"))
-    mine = os.path.join(home, ".claude")  # whichever folder the providers use: its settings and hooks
-    fenced.append((mine, _overlaps, f"it would open {mine}, the machine owner's Claude Code folder"))
-    fenced += [(os.path.join(home, f), _overlaps, f"it would open {os.path.join(home, f)}, a login or key "
-                                                  "that workers may not read") for f in home_secrets(shell_startup=False)]
+    for home in homes:
+        mine = os.path.join(home, ".claude")  # whichever folder the providers use: its settings and hooks
+        fenced.append((mine, _overlaps, f"it would open {mine}, the machine owner's Claude Code folder"))
+        fenced += [(os.path.join(home, f), _overlaps, f"it would open {os.path.join(home, f)}, a login or key "
+                                                      "that workers may not read") for f in home_secrets(shell_startup=False)]
     fenced += [(d, _overlaps, f"it would open {d}, which the principal keeps workers from reading") for d in denied]
     fenced += _top_fence()
     on_path = [_plain(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d.startswith("/")]
@@ -3153,22 +3193,23 @@ def write_problems(paths, repo=None, root=None, providers=None, denied=(), env=N
                                      "worker put there would run in their place (put a tool's bin folder on the "
                                      "PATH inside the check or setup command instead)")
                for whose, e in envs for d in e.get("PATH", "").split(os.pathsep) if d.startswith("/")]
-    fenced += _run_fence(home, env)
+    fenced += _run_fence(homes, env)
     # after the programs hansa knows, which say more: whatever else is in a PATH folder, there or not yet
     fenced += [(d, _on_path, f"it is inside {d}, a folder on the PATH hansa runs with: a program there runs "
                              f"outside the sandbox ({ELSEWHERE})") for d in on_path]
-    fenced += _install_fence(home)
+    fenced += _install_fence(homes[0])
     # every path the lane's env names, but those of the variables that point a tool at the lane's own folder
     fenced += [(d, _on_path, f"it would open {d}, which {whose} env names in {k} (or it is inside it): what a "
                              "lane's env names is where the lane's commands look, so it is closed to workers "
                              f"(but a cache variable such as {CACHE_ENV[2]}, {CACHE_ENV[0]} or UV_CACHE_DIR, which "
                              "may point at the lane's own folder; set the other inside the check or setup command)")
                for whose, e in envs for k, v in e.items() if k != "PATH" and k not in CACHE_ENV and k not in XDG_OPEN
-               for d in env_paths(v, home)]
-    fenced += [(os.path.join(home, n), _overlaps, f"it would open {os.path.join(home, n)}, {what}; {OWN_FOLDER}")
-               for n, what in TOOL_HOMES.items()]
-    fenced.append((home, _home_closed, f"it is inside {home}, the home folder, where a write list may hold only "
-                                       f"{home_rule()}; {OWN_FOLDER}"))
+               for d in env_paths(v, homes[0])]
+    for home in homes:
+        fenced += [(os.path.join(home, n), _overlaps, f"it would open {os.path.join(home, n)}, {what}; {OWN_FOLDER}")
+                   for n, what in TOOL_HOMES.items()]
+        fenced.append((home, _home_closed, f"it is inside {home}, the home folder, where a write list may hold only "
+                                           f"{home_rule()}; {OWN_FOLDER}"))
     p = []
     for x in paths:
         if _has_control(x):  # a line break would split one entry into two where it is written
@@ -3634,10 +3675,26 @@ def desks_list_problem() -> str:
     return _desks_entries()[1]
 
 
-def listed_desks(*, include_missing: bool = False, listed: Path | None = None) -> list:
+def _has_desk_state(root: Path) -> bool:
+    """A damaged desk can still hold private files. Keep it closed if we cannot tell."""
+    try:
+        if not stat.S_ISDIR(root.stat().st_mode):
+            return False
+        for name in ("secrets", ".hansa"):
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                if stat.S_ISDIR((root / name).stat().st_mode):
+                    return True
+        return not os.access(root, os.R_OK | os.X_OK)
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # including a NUL in a listed path
+        return False
+    except OSError:
+        return True
+
+
+def listed_desks(*, include_missing: bool = False, listed: Path | None = None, for_fence: bool = False) -> list:
     """The desks on the account's list, as hansa up reads it: (folder, entry) for each folder that is a desk now;
     none while the list cannot be read (desks_list_problem, which keeps runs from starting meanwhile).
-    include_missing keeps missing or unreadable folders too, for the account's overview."""
+    include_missing keeps every entry for the account's overview. Only fences keep incomplete desks with state."""
     entries = _desks_entries(listed=listed)[0]
     out = []
     for rec in entries if isinstance(entries, list) else []:
@@ -3650,13 +3707,16 @@ def listed_desks(*, include_missing: bool = False, listed: Path | None = None) -
         with contextlib.suppress(OSError):
             if (root / "settings.json").is_file() and (root / "tasks").is_dir():
                 out.append((root, rec))
+                continue
+        if for_fence and _has_desk_state(root):
+            out.append((root, rec))
     return out
 
 
-def other_desks(root) -> list:
+def other_desks(root, *, for_fence=True) -> list:
     """The folders of the other desks on the account's list (listed_desks), each once: none that is this desk
     (`root`), holds it or is inside it."""
-    return list(dict.fromkeys(str(r) for r, _ in listed_desks()
+    return list(dict.fromkeys(str(r) for r, _ in listed_desks(for_fence=for_fence)
                               if str(r).startswith("/") and not _overlaps(str(r), str(root))))
 
 
@@ -3670,7 +3730,7 @@ def holding_desks_parts(root, repos) -> list:
     (`repos`), so that it is not hidden whole (other_desks, run.other_desks_hidden): its DESK_LAYOUT entries that
     hold neither, in each spelling of its path. None for a desk inside this one: this desk's own fence covers it."""
     keep, out = [str(root), *repos], []
-    for d in dict.fromkeys(str(r) for r, _ in listed_desks()):
+    for d in dict.fromkeys(str(r) for r, _ in listed_desks(for_fence=True)):
         if d.startswith("/") and not _above(str(root), d) and any(_above(d, k) for k in keep):
             names = [n for n in DESK_LAYOUT if not any(_above(os.path.join(d, n), k) for k in keep)]
             out += [os.path.join(x, n) for x in path_spellings(d) for n in names]
@@ -3756,7 +3816,7 @@ def shared_writes(root, s: dict) -> list:
         return [(n, x) for n, ln in (lanes.items() if isinstance(lanes, dict) else ()) if isinstance(ln, dict)
                 for x in (ln["write"] if isinstance(ln.get("write"), list) else []) if isinstance(x, str) and x[:1] == "/"]
     mine, out = writes(s.get("lanes")), []
-    for d in other_desks(root) if mine else []:
+    for d in other_desks(root, for_fence=False) if mine else []:
         try:
             theirs = writes((read_json(Path(d) / "settings.json", {}) or {}).get("lanes"))
         except (OSError, AttributeError):
@@ -3767,10 +3827,14 @@ def shared_writes(root, s: dict) -> list:
     return out
 
 
-def run_homes(env=None) -> list:
-    """The home folders hansa makes the logins list in: the account's (account_home) and $HOME."""
+def run_homes(env=None, *, own=None) -> list:
+    """Keep the account's home first. Runs inherit HOME, which can name another folder of logins."""
     env = os.environ if env is None else env
-    return list(dict.fromkeys(h for h in (account_home(), env.get("HOME") or os.path.expanduser("~")) if h))
+    own = own or account_home()
+    other = env.get("HOME") or ""
+    if other != own and os.path.isabs(other) and os.path.isdir(other) and _seen(other) not in (_seen(own), _seen("/")):
+        return [own, other]
+    return [own]
 
 
 def rules_problem(rules) -> str:
@@ -4326,7 +4390,11 @@ class Desk:
             # principal saves a Bark address. Never apply an old page's value.
             saved = self._saved_settings()
             legacy = {"alert_bark": saved["alert_bark"]} if "alert_bark" in saved else {}
-            write_json(self.settings_path, {**new, **legacy})
+            to_save = {**new, **legacy}
+            # Materializing fallback prices would make them override the account's table.
+            if "prices" not in saved and new["prices"] == SETTING_SPECS["prices"].default:
+                del to_save["prices"]
+            write_json(self.settings_path, to_save)
             if by == "page":
                 states = self.provider_state()
                 for name, provider in new["providers"].items():
@@ -4698,6 +4766,17 @@ class Desk:
                     return folder
             except OSError:
                 pass
+        if st.st_nlink > 1:  # Only a hard link can share an inode with a file deep in the run records.
+            index = getattr(_LOOK, "state_links", {})
+            if self.state_dir not in index:
+                inodes = set()
+                for root, _, files in os.walk(self.state_dir):
+                    for name in files:
+                        if info := _name_stat(os.path.join(root, name)):
+                            inodes.add((info.st_dev, info.st_ino))
+                index[self.state_dir] = inodes
+            if (st.st_dev, st.st_ino) in index[self.state_dir]:
+                return "the desk's .hansa/"
         return ""
 
     # -- tasks ------------------------------------------------------------
@@ -5063,7 +5142,8 @@ def public_settings(desk: Desk) -> dict:
                  for x, lane, target, observed, why in read if why and (lane, target) not in counts]
     # exceptions of forbidden words the page saved for a lane that no longer has the repository and base branch it
     # had then: the page shows each, with a button to save it again
-    from . import alert_push, alert_services, release
+    from . import alert_push, alert_services, prices, release
+    shared, price_problem, skipped = prices.read_table(desk)
     lapsed = release.lapsed_exceptions(s)
     problems = validate(s, desk.root, page=True, mailbox_key=mailbox_key)
     if problem := alert_push.migration_problem(desk):
@@ -5077,6 +5157,7 @@ def public_settings(desk: Desk) -> dict:
                                                          if v is not None} for kind, e in ADAPTER_KINDS.items()}},
             "alert_push": alert_push.public(desk), "alert_push_services": alert_services.public(), "alert_language_saved": "alert_language" in desk._saved_settings(),
             "keys": keys, "problems": problems, "rev": rev,
+            "account_prices": shared, "account_prices_skipped": skipped, "account_prices_problem": price_problem,
             "old_codex_providers": [n for n, p in s["providers"].items() if old_codex_provider(p)],
             "provider_credit_messages": {n: provider(credit_text(st), st, n) for n, st in desk.provider_state().items()
                                          if n in s["providers"] and st.get("credit_since")},

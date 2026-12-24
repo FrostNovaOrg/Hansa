@@ -7,7 +7,7 @@ Build the sandbox for a worker, verifier or lane command. Probe it before starti
 ## Permissions
 
 - `hansa/run_sandbox.py::lane_sandbox` builds the shared filesystem and network lists. `hansa/run_sandbox.py::sandbox_settings` supplies Claude Code and the adapters. `hansa/run_sandbox.py::srt_settings` supplies lane commands. [Run worktrees](run-worktrees.md) builds the Git write denials.
-- `hansa/run_sandbox.py::worker_home_denials`, `hansa/run_sandbox.py::worker_read_denials` and `hansa/run_sandbox.py::lane_read_denials` cover account, desk and provider files. `hansa/run_sandbox.py::desk_fence` keeps other runs private. `hansa/run_sandbox.py::rule`, `hansa/run_sandbox.py::no_read_rules` and `hansa/run_sandbox.py::worker_file_rules` build Claude Code's tool rules.
+- `hansa/run_sandbox.py::worker_home_denials`, `hansa/run_sandbox.py::worker_read_denials` and `hansa/run_sandbox.py::lane_read_denials` cover the homes in `hansa/desk.py::run_homes`, desk and provider files. `hansa/run_sandbox.py::desk_fence` keeps other runs private. `hansa/run_sandbox.py::rule`, `hansa/run_sandbox.py::no_read_rules` and `hansa/run_sandbox.py::worker_file_rules` build Claude Code's tool rules.
 - `hansa/run_sandbox.py::lane_allow` and `hansa/run_sandbox.py::worker_tool_args` build the tool arguments. `hansa/run_sandbox.py::worker_hooks` installs the Agent and Monitor guards from [worker support](worker-support.md). See `hansa/views.py::explain_text` for the lane explanation.
 
 ## Probes, temporary folders and commands
