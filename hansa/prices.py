@@ -58,18 +58,25 @@ def _load(path: Path) -> tuple[str, dict]:
     return text, data["prices"]
 
 
-def _usable(entries: dict) -> dict:
-    return {model: pr for model, pr in entries.items() if not any(price_problems(model, pr))}
+def _usable(entries: dict, explain_skipped: bool = False) -> tuple[dict, list]:
+    good, skipped = {}, []
+    for model, pr in entries.items():
+        problem = next(price_problems(model, pr), None)
+        if problem:
+            skipped.append(str(problem) if explain_skipped else model)
+        else:
+            good[model] = pr
+    return good, skipped
 
 
-def read(desk: Desk) -> tuple[dict, str, list]:
-    """Return usable prices, a file problem (or ''), and the names of skipped entries."""
+def read(desk: Desk, *, explain_skipped: bool = False) -> tuple[dict, str, list]:
+    """Return usable prices, a file problem (or ''), and skipped names (or their validation problems)."""
     try:
         _, entries = _load(prices_file(desk))
     except (OSError, ValueError, RecursionError) as e:
         return {}, f"Cannot read the account's prices: {e}.", []
-    good = _usable(entries)
-    return good, "", [model for model in entries if model not in good]
+    good, skipped = _usable(entries, explain_skipped)
+    return good, "", skipped
 
 
 def _checked(changes: list) -> dict:
@@ -141,7 +148,7 @@ def change(desk: Desk, changes: list) -> dict:
             fcntl.flock(held, fcntl.LOCK_EX)
             updates = _checked(changes)
             text, entries = _load(path)
-            current = _usable(entries)
+            current, _ = _usable(entries)
             conflicts = {c["model"]: current.get(c["model"]) for c in changes
                          if current.get(c["model"]) != c["was"]}
             if conflicts:

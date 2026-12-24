@@ -1174,9 +1174,8 @@ on another lane gets a fresh look, and a blocked or missing report is never pass
 
 ## What work costs
 
-Cost figures are Claude Code's own token counts, priced with the principal's
-table of prices (on the page). With a subscription they show what the tokens
-are worth, not a bill. `hansa cost` gives them (`--days N` or `--since HH:MM`;
+Cost figures use Claude Code's own token counts. A subscription is billed
+monthly, so the figures show what the tokens are worth. `hansa cost` gives them (`--days N` or `--since HH:MM`;
 `--by day`, `seat`, `lane`, `task`, `goal`, `model` or `provider`; `--json`, with
 `--rows` for every row). A task's turns and tokens are recorded when it ends.
 
@@ -1195,23 +1194,40 @@ In the cost totals and breakdowns, positive amounts below one cent print as
 once for display, so adding independently rounded displayed rows can differ.
 JSON keeps the unrounded dollar values.
 
-When the table has no entry for a Claude model, workers use Claude Code's
+Each report prices past and recent usage at today's rates. Hansa first checks
+the desk's table (edited on the page), then the account's `prices.json` beside
+its list of desks. In each table it tries the exact model name, then drops a
+final `-YYYYMMDD`. A desk price for `model` therefore wins over an account price
+for `model-20260101`. A zero price counts. Status, goals, turns and the page
+use the same order.
+
+When the account file exists, `hansa explain` shows its path and both price
+counts. `hansa cost` names the models priced from it and explains any file
+problem or skipped entry. These appear in JSON as `account_priced_models`
+and `account_price_problem` when applicable. In `--json --rows`, `priced_by`
+is `price table` for the desk and `account price table` for the account.
+A missing file adds nothing to the output.
+
+`hansa init` saves only the built-in prices the account lacks. For a desk
+with no `prices` key, built-in prices apply after the account's. An empty
+desk table turns off those defaults.
+
+When no table has an entry for a Claude model, workers use Claude Code's
 recorded list-price total for the run. This fallback follows the model even if
 its provider was renamed, removed or changed kind. A worker's run without a
 recorded figure stays unpriced; so does a follow-up's run that went on in its earlier task's
 conversation, whose tokens hansa reads from its record, which holds no dollar figure of Claude Code's.
 The coordinator's own usage and its helpers need
-an entry in the table: their session records have no recorded dollar figure.
+a table entry because their session records have no recorded dollar figure.
 Other models without an entry stay unpriced; a third-party model's placeholder
-dollars are never used. The principal's table takes precedence, including a
-price of zero.
+dollars are never used.
 
 `hansa status` shows the worth of the priced worker tokens in the last 24 hours
 and counts any tokens with no price yet, pointing to the principal's prices on
 the page. If none have a price, it shows no dollar value. `hansa cost` shows
 `no price` in place of dollars for a wholly unpriced row; a partly priced row
 shows its priced worth and how many of its total tokens have no price.
-The JSON fields stay the same: an unpriced usage row has `usd: null` and
+An unpriced JSON usage row has `usd: null` and
 `priced_by: "no price"`.
 
 To say what one job cost, note the time `hansa status` shows when it starts,

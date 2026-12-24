@@ -23,7 +23,7 @@ import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, release, session_vars, up, views, without_session
+from . import account, after, alert, build, cost, gaps, goals, history, installed_text, notes, notify, plugin, prices, release, session_vars, up, views, without_session
 from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model_name_ok, Desk, adapter_kind, connected_providers, provider_entry, SettingsError, desk_privacy, validate, allow_fix, default_lane, default_settings, deny_parts, no_read_parts, stop_text, home_secrets, identity_problem, json_text,
                    LANE_FIELD_SPECS, LANE_MERGE_BATCH, TARGET_FIELD_SPECS, WATCH_TIMEOUT_MIN,
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
@@ -239,6 +239,8 @@ def init_desk(root: Path, repo: str = "", lane: str = "a", base: str | None = No
     for d in (desk.root, desk.tasks_dir, desk.lanes_dir, desk.state_dir, desk.notes_dir, desk.secrets_dir):
         mkdir_private(d)
     s = default_settings()
+    shared, _, _ = prices.read(desk)
+    s["prices"] = {model: pr for model, pr in s["prices"].items() if cost.price_for(model, shared) is None}
     if repo:
         s["lanes"][lane] = default_lane(repo, base)
         mkdir_private(desk.lanes_dir / lane)
