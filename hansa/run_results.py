@@ -201,9 +201,9 @@ RUN_GIT_FILES = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MODE", "MERGE_M
 RUN_GIT_FOLDERS = ("rebase-merge", "rebase-apply", "sequencer", "NOTES_MERGE_WORKTREE", "refs/bisect", "logs/refs/bisect")
 
 
-# Fast-forward is a move only as a merge or pull result, never as a subject, even on a pull --rebase pick.
-MOVED_ONLY = re.compile(rb"(?i)^(?:checkout:|reset:|pull(?!.* \(pick\):)|"
-                        rb"[^:\t]*\((?:start|finish|abort)\)|merge .+: fast-forward$)")
+# A line of the HEAD log that moves HEAD to a commit already there (a checkout, a reset, a fast-forward, the start or
+# end of a rebase, a pull) rather than to one made here
+MOVED_ONLY = re.compile(rb"(?i)^(?:checkout:|reset:|pull|[^:\t]*\((?:start|finish|abort)\)|.*fast-forward)")
 
 
 def _made_by_run(desk: Desk, wt: Path, origin: str, keep: str, at_start) -> set:

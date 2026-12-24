@@ -559,6 +559,13 @@ class BenchManagementTest(unittest.TestCase):
                 expected = ["x" * 200] if prefix else ["first", "x" * 200]
                 self.assertEqual(failure.splitlines()[1:], expected)
 
+    def test_provisioning_reports_omitted_newline_terminated_line(self):
+        printed = "step: install\n" + "x" * 65537 + "\n"
+        for text in self.provisioning_fails(printed, lambda c: subprocess.CalledProcessError(1, c)):
+            self.assertIn("step 'install'", text)
+            self.assertIn("left out", text)
+            self.assertNotIn("printed nothing", text)
+
     def test_provisioning_reports_omitted_unterminated_line(self):
         printed = "step: install\n" + "x" * 65537
         for text in self.provisioning_fails(printed, lambda c: subprocess.TimeoutExpired(c, 60)):

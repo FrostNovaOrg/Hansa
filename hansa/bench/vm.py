@@ -81,7 +81,7 @@ def _stderr_tail():
             if after_done: grace -= len(data)
         if partial:  # A key split at the cut would escape redaction.
             end = tail.find(b"\n")
-            if end < 0:
+            if end < 0 or end == len(tail) - 1:
                 tail[:] = b"Hansa left out a line longer than 64 KiB."
                 tail.omitted = True
             else:

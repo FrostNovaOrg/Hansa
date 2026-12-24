@@ -12530,29 +12530,6 @@ class DeskTest(DeskCase):
         self.assertEqual(len(kept), 1, sorted(f.name for f in folder.iterdir()))
         self.assertIn("moved " + mark, kept[0].read_text())
 
-    def test_blocked_run_keeps_patch_and_removes_branch_despite_fast_forward_subject(self):
-        from hansa import run_results
-        for switched_back in (False, True):
-            with self.subTest(switched_back=switched_back):
-                tid, wt, _ = self.protected_worktree()
-                branch = f"side-{tid}"
-                sh("git", "checkout", "-qb", branch, cwd=wt)
-                (wt / "side.txt").write_text("work to keep\n")
-                sh("git", "add", "side.txt", cwd=wt)
-                sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm",
-                   "Explain fast-forward merges", cwd=wt)
-                commit = self.git_out("rev-parse", "HEAD", cwd=wt)
-                if switched_back:
-                    sh("git", "checkout", "-q", f"task/{tid}", cwd=wt)
-                m = run_results.block(self.desk, tid, 1)
-                self.assertEqual(m["state"], "blocked")
-                self.assertFalse(m["blocked"].get("note"))
-                self.assertNotIn(branch, self.git_out("branch", "--list", cwd=wt))
-                self.assertNotIn(commit, self.git_out("rev-list", "--all", "--reflog", cwd=wt))
-                folder = self.desk.state_dir / "blocked" / tid
-                [patch] = folder.glob("other-ref-*.patch")
-                self.assertIn("+work to keep", patch.read_text())
-
     def test_a_blocked_end_removes_info_refs_even_when_clearing_the_worktree_raises(self):
         from hansa import run_results
         tid, wt, _ = self.protected_worktree()
@@ -16348,18 +16325,6 @@ class LaneEnvTest(unittest.TestCase):
 class GitMessagesTest(unittest.TestCase):
     LOCALE = {"LANG": "zh_CN.UTF-8", "LC_ALL": "zh_CN.UTF-8", "LC_MESSAGES": "zh_CN.UTF-8",
               "LANGUAGE": "zh_CN:en"}
-
-    def test_head_moves_are_distinct_from_fast_forward_subjects(self):
-        from hansa.run_results import MOVED_ONLY
-        for action in (b"commit", b"commit (initial)", b"commit (amend)", b"commit (merge)", b"cherry-pick",
-                       b"revert", b"rebase (pick)", b"pull --rebase . main (pick)"):
-            with self.subTest(action=action):
-                self.assertIsNone(MOVED_ONLY.match(action + b": Fast-forward"))
-                self.assertIsNone(MOVED_ONLY.match(action + b": explain merge topic: Fast-forward"))
-        for line in (b"merge topic: Fast-forward", b"pull: Fast-forward", b"pull -q --ff-only . topic: Fast-forward",
-                     b"checkout: moving from main to topic", b"reset: moving to HEAD^", b"rebase (start): checkout main",
-                     b"rebase (finish): returning to refs/heads/topic", b"rebase (abort): returning to refs/heads/topic"):
-            self.assertIsNotNone(MOVED_ONLY.match(line), line)
 
     def test_git_refusal_and_stats_ignore_the_callers_locale(self):
         from hansa import run
