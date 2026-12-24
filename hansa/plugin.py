@@ -778,7 +778,7 @@ def summary(desk: Desk, s: dict | None = None, tasks: list | None = None, releas
     f, ok = rec.get("failed"), rec.get("last") if isinstance(rec.get("last"), dict) else {}
     if alert.command(s) and isinstance(f, dict) and not (ok.get("ok") and (ok.get("at") or 0) > (f.get("at") or 0)):
         failed.append("command")
-    rows = cost.worker_rows(desk, day, s, tasks)
+    rows = cost.worker_rows(desk, day, tasks=tasks)
     rs = release.releases(desk) if releases is None else releases
     # what runs that is not a task (release.at_work), in short words: never a command, a commit or a title
     work = [{"kind": w["kind"], "id": w["id"] if _count(w["id"]) else None, "lane": _escaped(str(w["lane"] or ""))[:20]}

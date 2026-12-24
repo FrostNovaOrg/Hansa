@@ -20276,7 +20276,7 @@ class TaskStatesTest(unittest.TestCase):
             self.assertEqual(menu.busy_counts(desk)["merge"], sum(map(states.merge_check_running, tasks)))
 
     def test_review_rule_agrees_across_notifications_and_lane_changes(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
             repo = Path(tmp) / "project"
             sh("git", "init", "-q", "-b", "main", str(repo), cwd=tmp)
             sh("git", "-c", "user.name=Test", "-c", "user.email=test@example.org",

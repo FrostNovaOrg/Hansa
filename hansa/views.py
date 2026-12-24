@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
+from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, prices, release, up
 from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
@@ -1335,7 +1335,7 @@ def status(desk: Desk) -> dict:
     if seconds_ago is None and last:
         seconds_ago = int(time.time() - last)
     day = time.time() - 86400  # the last 24 h, each thing by when it happened: not reset at midnight
-    rows = cost.worker_rows(desk, day, s, tasks)  # by when the run ended
+    rows = cost.worker_rows(desk, day, tasks=tasks)  # by when the run ended
     no_read = no_read_parts_shown(s, desk.root)
     queued = [m for m in tasks if m["state"] == "queued"]
     looks = waiting_looks(desk, s, tasks, server) if queued else None  # once for all of them
@@ -3128,12 +3128,19 @@ def explain_text(desk: Desk, what: str = "", name: str = "", whole: bool = False
             "status says the last clear, and warns when windows passed without one. hansa notify on no longer clears.",
             "  now: " + (", ".join(who) if who else "no session"),
             *[f"  {x}" for x in [*up.card_lines(desk, up.read_coordinator(desk)), *up.desktop_lines(desk)]]])
+    path = prices.prices_file(desk)
+    price_lines = []
+    if os.path.lexists(path):
+        tables = cost.PriceTables(desk)
+        price_lines.append(f"Prices: desk {len(tables.local)}, account {len(tables.shared)} ({plain(str(path), None)}). "
+                           "Desk prices win.")
     return "\n".join([
         "What you can look up: hansa explain lane <name> | provider <name> | server | notify | history",
         f"lanes: {', '.join(sorted(s['lanes'])) or 'none'} · providers: {', '.join(sorted(s['providers']))}",
         f"coordinator: {s['coordinator']['provider']} ({s['coordinator']['model']})",
         plugin.page_line(s, plugin.status(desk)),
         helpers_model_line(s, desk),
+        *price_lines,
         "Providers, models, endpoints, keys, effort defaults and prices belong to the principal (web page). "
         "You change tasks, lanes (hansa lane), how many run at once (hansa concurrency), the floor of free space under "
         "which nothing new starts (hansa disk-floor), the available memory floor (hansa memory-floor), "
@@ -3283,6 +3290,15 @@ def try_text(lane: str, t: dict) -> str:
     return "\n".join(out)
 
 
+def _price_lines(rep: dict) -> list:
+    lines = []
+    if rep.get("account_priced_models"):
+        lines.append("account price table: " + ", ".join(plain(m, None) for m in rep["account_priced_models"]))
+    if rep.get("account_price_problem"):
+        lines.append(plain(rep["account_price_problem"], None))
+    return lines
+
+
 def cost_text(rep: dict, by: str = "day") -> str:
     def dollars(usd):
         return "<$0.01" if 0 < usd < .01 else f"${usd:.2f}"
@@ -3308,6 +3324,7 @@ def cost_text(rep: dict, by: str = "day") -> str:
                    f"in them, each from its first step to its last (hansa cost --turns)")
     if rep["unpriced_models"]:
         out.append("no price yet for: " + ", ".join(rep["unpriced_models"]) + " (the principal sets prices on the page)")
+    out.extend(_price_lines(rep))
     if rep.get("coordinator_uncounted"):
         out.append(rep["coordinator_uncounted"])
     out.append(rep["note"])
@@ -3344,6 +3361,7 @@ def cost_turns_text(rep: dict) -> str:
     if rep["unpriced_models"]:
         out.append("no price yet for: " + ", ".join(rep["unpriced_models"]) + ": their steps are worth $0 here, "
                    "as they are left out of hansa cost's dollars, so the tokens do not match")
+    out.extend(_price_lines(rep))
     if rep.get("coordinator_uncounted"):
         out.append(rep["coordinator_uncounted"])
     out.append("The total is the coordinator's row of hansa cost --by seat over the same window. A turn's length is "
