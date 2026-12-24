@@ -14,7 +14,7 @@ from pathlib import Path
 from . import gaps, pictures, without_session
 from .desk import (
     LANE_MAX_TURNS, LANE_TIMEOUT_MIN, event_log_lock, event_record, Desk, provider_entry, now,
-    message_fallback, read_json, task_message, write_bytes, write_json, write_text,
+    lane_place, message_fallback, read_json, task_message, write_bytes, write_json, write_text,
 )
 from .run_processes import oom_result, oom_text, KILLED_EXITS, sweep
 from .run_providers import (
@@ -209,7 +209,7 @@ MOVED_ONLY = re.compile(rb"(?i)^(?:checkout:|reset:|pull|[^:\t]*\((?:start|finis
 def _made_by_run(desk: Desk, wt: Path, origin: str, keep: str, at_start) -> set:
     """The commits the stopped run made in its worktree (a commit, merge, cherry-pick, revert or rebase's pick, on
     any branch or none): those the worktree's HEAD log names since its start (note_git_at_start) and that neither
-    `origin` nor the base holds. Empty without a record of its start, or when the log is shorter than it was then."""
+    `origin` nor the base held then. Empty without a record of its start, or when the log is shorter than it was then."""
     if not isinstance(at_start, dict) or not isinstance(at_start.get("head_log"), int):
         return set()
     try:
@@ -229,10 +229,8 @@ def _made_by_run(desk: Desk, wt: Path, origin: str, keep: str, at_start) -> set:
         return set()
     held = [origin]
     try:
-        held.append(wgit(desk, wt, "rev-parse", "-q", "--verify", f"{keep}^{{commit}}"))
-    except GitFileChanged:
-        raise
-    except RuntimeError:  # no base branch here: origin alone
+        held.append(at_start["refs"][keep])  # the base now may itself hold one of the run's commits
+    except (KeyError, TypeError):  # no base branch recorded: origin alone
         pass
     made = set()
     for i in range(0, len(found), 100):
@@ -240,25 +238,33 @@ def _made_by_run(desk: Desk, wt: Path, origin: str, keep: str, at_start) -> set:
     return made
 
 
-def _refs_made(desk: Desk, wt: Path, tid: str, keep: str, at_start, made: set) -> list:
-    """The refs the stopped run made or moved (the refs now against those at its start, note_git_at_start) that hold a
-    commit it made (_made_by_run): not the task's own branches, the base or the stash, which are cleared as they were.
-    A ref it made on a commit already there holds nothing of the run, and stays: another lane may have made it."""
-    if not made or not isinstance(at_start, dict) or not isinstance(at_start.get("refs"), dict):
-        return []
-    skip = {*_tries_of(desk, wt, tid), keep, "refs/stash"}
-    changed = []
-    for line in wgit(desk, wt, "for-each-ref", "--format=%(objectname) %(refname)").splitlines():
-        sha, _, name = line.partition(" ")
-        if name not in skip and at_start["refs"].get(name) != sha:
-            changed.append(name)
-    if not changed:
-        return []
+def _refs_made(desk: Desk, wt: Path, tid: str, keep: str, at_start, made: set, tries: list, problems=None) -> dict:
+    """Tips to patch or delete: task branches and changed refs holding a commit made here. A merged commit
+    alone is no evidence of ownership. HEAD is back on the task branch for patching, detached for deletion."""
+    before = at_start.get("refs") if isinstance(at_start, dict) else None
+    if tries:  # explicit commits on the task branches, including earlier tries without a HEAD log position
+        made = made.union(wgit(desk, wt, "log", "-g", "--grep-reflog=^commit", "--format=%H", *tries).split())
+    repo = desk.meta(tid).get("repo")
+    protected = {keep, "refs/stash"}
+    for lane in desk.settings()["lanes"].values():
+        if (place := lane_place(lane)) and (not repo or place[0] == repo):
+            protected.add(f"refs/heads/{place[1]}")
     listed, holding = sorted(made), set()
     for i in range(0, len(listed), 100):
-        holding |= set(wgit(desk, wt, "for-each-ref", "--format=%(refname)",
-                            *(f"--contains={c}" for c in listed[i:i + 100])).split())
-    return [r for r in changed if r in holding]
+        holding.update(wgit(desk, wt, "for-each-ref", "--format=%(objectname) %(refname)",
+                            *(f"--contains={c}" for c in listed[i:i + 100])).splitlines())
+    remove = {}
+    fmt = "--format=%(if)%(worktreepath)%(then)busy%(else)free%(end) %(objectname) %(refname)"
+    for line in wgit(desk, wt, "for-each-ref", fmt).splitlines():
+        state, sha, ref = line.split(" ", 2)
+        holds = f"{sha} {ref}" in holding
+        changed = isinstance(before, dict) and before.get(ref) != sha
+        if state == "free" and ref not in protected and (
+                ref in tries or holds and changed and not ref.startswith("refs/heads/task/")):
+            remove[ref] = sha
+        elif holds and problems is not None:
+            problems.append(f"{ref} holds a commit of the stopped run; hansa left it as it is")
+    return remove
 
 
 def _head_back(desk: Desk, wt: Path, branch: str) -> bool:
@@ -403,11 +409,8 @@ def _tries_of(desk: Desk, wt: Path, tid: str) -> list:
 
 
 def _clear_run_git(desk: Desk, wt: Path, tid: str, origin: str, keep: str, made=frozenset(), *, problems=None) -> list:
-    """After a blocked end: leave nothing in the lane's repository that names or holds what the task's runs made since
-    `origin` (where its first try began), and the commits `made` (_made_by_run: off its branches too): the worktree
-    detached and clean at origin; task/<id> and its earlier tries' branches, and any other ref holding those commits,
-    removed (but `keep`, the lane's base, and the stash, which
-    other lanes share: then a line says so);
+    """After a blocked end: the worktree detached and clean at origin (where the first try began); the task's
+    branches and other refs identified by _refs_made removed, recording any that must stay with a run commit;
     the stash entries made on those branches dropped; notes on those commits removed; the files and folders git keeps
     of a commit, merge or rebase in the worktree's folder (RUN_GIT_FILES)
     removed; the worktree's HEAD reflog without a line naming those commits. Objects no ref names stay in the store
@@ -464,19 +467,11 @@ def _clear_run_refs_and_worktree(desk: Desk, wt: Path, tid: str, origin: str, ke
     wgit(desk, wt, "checkout", "-q", "-f", "--detach", origin)
     clear_repos_inside(desk, wt, origin)
     wgit(desk, wt, "clean", "-fdq")
-    for ref in tries:
-        wgit(desk, wt, "update-ref", "-d", ref)
-    if own:  # any other ref the runs made, or moved onto their commits
-        holding = set()
+    at_start = read_json(desk.state_dir / "runs" / tid / GIT_AT_START, None)
+    for ref, sha in _refs_made(desk, wt, tid, keep, at_start, made, tries, problems).items():
+        wgit(desk, wt, "update-ref", "--no-deref", "-d", ref, sha)
+    if own:
         listed = sorted(own)
-        for i in range(0, len(listed), 100):
-            holding |= set(wgit(desk, wt, "for-each-ref", "--format=%(refname)",
-                                *(f"--contains={c}" for c in listed[i:i + 100])).split())
-        for ref in sorted(holding):
-            if ref in (keep, "refs/stash"):  # the base, or a stash entry not made on the task's branches
-                problems.append(f"{ref} holds a commit of the stopped run; hansa left it as it is")
-            else:
-                wgit(desk, wt, "update-ref", "-d", ref)
         for ref in wgit(desk, wt, "for-each-ref", "--format=%(refname)", "refs/notes").split():
             noted = [c for c in listed if subprocess.run(
                 ["git", *git_settings(wt), "notes", f"--ref={ref}", "list", c], cwd=str(wt),
@@ -512,13 +507,16 @@ def _save_blocked_patches(desk: Desk, wt: Path, tid: str, branch: str, keep: str
     if folder is None:
         return []
     problems = []
+    tries = _tries_of(desk, wt, tid)
+    refs = _refs_made(desk, wt, tid, keep, at_start, made, tries)
     patches = [("changes.patch", start, None)] + [
-        (f"earlier-{r.rsplit('/', 1)[-1]}.patch", origin, r) for r in _tries_of(desk, wt, tid)
-        if r != f"refs/heads/task/{tid}"] + ([("earlier-tries.patch", origin, start)] if origin != start else [])
-    if off and f"refs/heads/{branch}" in _tries_of(desk, wt, tid):  # its commits HEAD was not on
+        (f"earlier-{r.rsplit('/', 1)[-1]}.patch", origin, refs[r]) for r in tries if r in refs]
+    if origin != start:
+        patches.append(("earlier-tries.patch", origin, start))
+    if off and f"refs/heads/{branch}" in tries:  # its commits HEAD was not on
         patches.append(("branch.patch", start, f"refs/heads/{branch}"))
-    patches += [(f"other-ref-{i}.patch", origin, r) for i, r in
-                enumerate(_refs_made(desk, wt, tid, keep, at_start, made), 1)]
+    patches += [(f"other-ref-{i}.patch", origin, sha) for i, sha in
+                enumerate((refs[r] for r in refs if r not in tries), 1)]
     for name, since, upto in patches:
         try:
             if upto is None:
