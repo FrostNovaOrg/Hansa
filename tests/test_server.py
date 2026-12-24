@@ -2925,6 +2925,7 @@ class BrokenTaskRecordTest(DeskCase):
         [line] = [x for x in self.hansa("status").splitlines() if x.startswith("STOPPED: broken task record")]
         self.assertIn(file, line)
         self.assertIn("Repair the file", line)
+        self.assertIn("before the task started only once its worker has ended", line)
         self.assertIn("free, or held by the broken task record", self.hansa("status"))
         [row] = views.status(self.desk)["queued"]
         self.assertEqual(row["waiting_code"], "task_record")
@@ -2966,6 +2967,93 @@ class BrokenTaskRecordTest(DeskCase):
             d.tick()
         self.assertEqual(told(), [other, follows])
 
+    def broken_copy(self, **fields):
+        """A dispatcher that read a task on lane a with these fields, whose record broke since; its good bytes."""
+        tid = self.running(**fields) if not fields else self.desk.new_task("Breaks", lane="a", **fields)
+        d = Dispatcher(self.desk)
+        d.tasks()
+        good = self.record(tid).read_bytes()
+        self.record(tid).write_bytes(b"{")
+        return d, tid, good
+
+    def broken_merge(self):
+        from hansa.run import proc_start
+        return self.broken_copy(state="merging", merge_check={"phase": "running", "pid": os.getpid(), "started": now(),
+                                                              "pid_start": proc_start(os.getpid())})
+
+    def ended(self):
+        proc = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
+        proc.wait(timeout=60)
+        return proc
+
+    def test_no_merge_check_starts_beside_one_whose_record_is_broken(self):
+        d, tid, _ = self.broken_merge()
+        self.desk.new_task("Merges", lane="b", state="merging", merge_check={"phase": "queued"})
+        with self.starts() as seen:
+            d.tick()
+            self.assertEqual(seen, [])
+            shutil.rmtree(self.desk.tasks_dir / tid)
+            d.tick()
+            self.assertEqual(seen, [("merge", "b")])
+
+    def test_a_merge_checks_end_waits_for_its_broken_record(self):
+        from hansa import run
+        d, tid, good = self.broken_merge()
+        d.merge_procs[tid] = self.ended()
+        with unittest.mock.patch.object(run, "finish_merge_check") as finish:
+            d.tick()  # and reports no error each round
+            finish.assert_not_called()
+            self.record(tid).write_bytes(good)
+            d.tick()
+            finish.assert_called_once_with(self.desk, tid)
+
+    def test_a_release_waits_for_a_merge_check_whose_record_is_broken(self):
+        from hansa import release
+        d, tid, _ = self.broken_merge()
+        write_json(release.releases_file(self.desk), [{"id": 1, "lane": "a", "target": "web", "state": "approved",
+                                                       "repo": release.repo_key(self.repo), "base": "main"}])
+        with unittest.mock.patch.object(release, "start", return_value=None) as start:
+            d.tick()
+            start.assert_not_called()
+            shutil.rmtree(self.desk.tasks_dir / tid)
+            d.tick()
+            start.assert_called_once_with(self.desk, 1)
+
+    def test_a_lane_held_by_a_broken_record_counts_against_concurrency(self):
+        d, _, _ = self.broken_copy()
+        self.desk.new_task("Merges", lane="b", state="merging", merge_check={"phase": "queued"})
+        self.desk.new_task("Waits", lane="b")
+        for n, started in ((1, []), (2, [("merge", "b"), ("task", "b")])):
+            self.assertEqual(self.desk.save_settings({**self.desk.settings(), "concurrency": n}), [])
+            with self.subTest(concurrency=n), self.starts() as seen:
+                d.tick()
+                self.assertEqual(seen, started)
+
+    def test_a_record_that_breaks_inside_a_round_does_not_stop_the_server(self):
+        d, tid, good = self.broken_copy()
+        self.record(tid).write_bytes(good)
+        d.procs[tid] = self.ended()
+        with unittest.mock.patch.object(d, "record", side_effect=lambda tasks: self.record(tid).write_bytes(b"{")), \
+                self.assertRaises(OSError) as e:  # what cmd_serve records and goes on from; a SystemExit ends it
+            d.tick()
+        self.assertIn(str(self.record(tid)), str(e.exception))
+        d.tick()
+        self.assertEqual(self.events("task_record_broken")[-1]["held"], "lane a")
+
+    def test_a_retry_starts_and_a_verifier_is_briefed_while_the_parents_record_is_broken(self):
+        from hansa import run
+        d, tid, _ = self.broken_copy(state="failed")
+        lane = {**self.desk.settings()["lanes"]["a"], "check": "true"}
+        for data in (b"{", b"[1]", b"42"):
+            with self.subTest(data=data):
+                self.record(tid).write_bytes(data)
+                retry = self.desk.new_task("Add hello.txt", lane="a", parent=tid)
+                m = self.settle(d, retry)
+                self.assertEqual((m["state"], m.get("error", "")), ("done", ""))
+                self.desk.update(retry, state="cancelled")
+                self.assertIn("lane's check", run.around_note(self.desk, lane, {"kind": "verify", "parent": tid}, "a",
+                                                              str(self.tmp)))
+
     def test_views_of_other_tasks_survive_any_related_broken_record(self):
         work = self.desk.new_task("Work", lane="a", state="done", commits=1, finished=now())
         check = self.desk.new_task("Verify", lane="a", kind="verify", parent=work, state="done", verdict="holds")
@@ -2977,12 +3065,12 @@ class BrokenTaskRecordTest(DeskCase):
             self.desk.update(x, merge_check={"phase": "running" if x == lead else "batched", "leader": lead,
                                              "members": [lead, batched]})
         ids = [work, check, retry, lead, batched]
-        for tid in ids:
+        for tid, data in ((x, y) for x in ids for y in (b"{", b"[1]", b"42")):
             good = self.record(tid).read_bytes()
-            self.record(tid).write_bytes(b"{")
+            self.record(tid).write_bytes(data)
             self.assertEqual(views.task_list(self.desk)["total"], len(ids) - 1 - (tid != check))
             for args in (("status",), ("explain", "lane", "a"), *(("show", x) for x in ids if x != tid)):
-                with self.subTest(broken=tid, args=args):
+                with self.subTest(broken=tid, data=data, args=args):
                     self.hansa(*args)
             self.record(tid).write_bytes(good)
 

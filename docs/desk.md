@@ -2075,7 +2075,9 @@ own end, time limit and cancellation wait for its record.
 `task_record_broken`). Commands on that task, `hansa lane remove` and a change of
 a lane's base refuse; other tasks and lanes stay readable. Repair the JSON or
 put back a good copy from your own backup: the next round goes on from what it
-says, without a restart. A record that is missing altogether counts as no task,
+says, without a restart. A copy from before the task started says `queued`, and
+hansa would start the task again in the worktree where its worker may still
+write: put such a copy back only once that worker has ended. A record that is missing altogether counts as no task,
 so move a task's folder away only once you know that nothing of it still runs.
 A file the server cannot read at all (its permissions, say, or bytes that are
 not UTF-8) stops each round until it can be read.

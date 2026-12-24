@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import SESSION_NAMES, SESSION_PREFIXES, account, alert, alert_push, build, cost, disk, gaps, goals, history, installed, installed_text, memory, notify, pictures, plugin, release, up
-from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, BrokenTaskRecord, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
+from .desk import (DENY_AT, ESCAPES, HELPERS, HELPER_EFFORT_LINE, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, desk_privacy, home_secrets, desks_list_problem, listed_desks, shared_writes, hidden_note, no_read_unusable, read_related, BrokenTaskRecord, Desk, DeskRecordError, event_record, no_read_parts, no_read_parts_shown, stop_text, bad_messages, claude_home, connected_providers, connection_users, provider_entry, key_name, allow_fix, refused_rule, web_sites, listed_targets, read_desk_record, read_json,
                    DEFAULT_COOL_MINUTES, LANE_FIELD_SPECS, LANE_MERGE_BATCH, merge_hold_message,
                    release_files_in, merge_targets_problem, work_lane_problem, write_json, PROJECT_FILE, PROJECT_LONG, SettingsError, old_codex_provider, ADAPTER_KINDS, adapter_kind)
 from .run import (attempt_used_try, busy_lanes, disk_short, earlier_not_held, repo_gone_text, session_private, DEFINITE_VERDICTS, HOLDING_VERDICTS, UNHELD_VERDICTS, LINUX_SANDBOX_NOTES, LINUX_TRY_NOTE, OUTPUT_OMISSION, output_hints, lane_identity, lane_locale, lane_wait_text, ROUND_QUIET, STUCK_AFTER, add_usage, branch_holds, is_local, merge_lane, merge_check_lane, merge_target, last_round,
@@ -2213,7 +2213,7 @@ def show_text(desk: Desk, tid: str, full: bool = False, heard=None, page_message
                if verifying else STATES.get(m["state"], ""))
     verified_task = None
     if verifying:
-        verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
+        verified_task = read_related(desk.tasks_dir / str(m.get("parent")) / "meta.json")
         own = verified_task.get("lane") or ""
         on = "runs" if m["state"] in UNFINISHED else "ran"
         meaning += (f"; it {on} on lane {m.get('lane') or 'any'}"
@@ -2555,7 +2555,7 @@ def next_step(desk: Desk, m: dict, *, heard=None, v=None, verified_task=None, cl
     if verifying:
         if state == "done":
             if verified_task is None:
-                verified_task = read_json(desk.tasks_dir / str(m.get("parent")) / "meta.json", {}) or {}
+                verified_task = read_related(desk.tasks_dir / str(m.get("parent")) / "meta.json")
             release_held = False
             if m.get("verdict") in UNHELD_VERDICTS:
                 standing = standing_verification(desk, verified_task) or {}

@@ -14,7 +14,7 @@ from pathlib import Path
 from . import after, pictures, project_files
 from .desk import (
     HOME_STARTS, LANE_MAX_TURNS, LANE_TIMEOUT_MIN, Desk, account_home, provider_entry,
-    argv_rules_problem, now, read_json, work_lane_problem, write_json, write_text,
+    argv_rules_problem, now, read_json, read_related, work_lane_problem, write_json, write_text,
 )
 from .run_checks import merge_minutes, bash_minutes, bash_default_minutes, bash_limits, own_merge_check
 from .run_processes import oom_begin, with_oom_score, sweep, proc_start, recording_start
@@ -282,7 +282,7 @@ def around_note(desk: Desk, lane: dict, meta: dict, lane_name: str = "", tmp: st
     if not lane.get("check"):
         out.append("- This lane has no check command: hansa runs nothing here after you end.")
     elif meta.get("kind") == "verify":
-        parent = read_json(desk.tasks_dir / meta.get("parent", "-") / "meta.json") or {}
+        parent = read_related(desk.tasks_dir / meta.get("parent", "-") / "meta.json")
         ran = parent.get("check") or {}
         if parent.get("lane") != lane_name or ran.get("command") != lane["check"]:
             ran = {}  # another lane's run (its env, its sandbox), or an older check: not this command's result
@@ -421,7 +421,7 @@ def continuation(desk: Desk, meta: dict, lane_name: str, pname: str, p: dict, mo
         if not earlier:
             return None
     else:
-        earlier = [read_json(desk.tasks_dir / meta["parent"] / "meta.json", {}) or {}]
+        earlier = [read_related(desk.tasks_dir / meta["parent"] / "meta.json")]
     if earlier[0].get("state") == "blocked":  # never gone on in, nor forked (block)
         return {"new": f"the earlier {what} is blocked: its provider's safety check stopped it"}
     if not verifying and earlier[0].get("kind") == "verify":
@@ -685,7 +685,7 @@ def start(desk: Desk, tid: str, lane_name: str, pname: str):
         if going_on.get("again"):  # hansa starts it again by itself, after its last try was cut off (restarted)
             first = restart_note(desk, meta, going_on, wt, head, commit, commands_tmp(tmp), update)
         elif verifying:  # its worktree was cleaned back to the task's commit; its scratch changes are under a ref
-            was = read_json(desk.tasks_dir / going_on["from"] / "meta.json", {}) or {}
+            was = read_related(desk.tasks_dir / going_on["from"] / "meta.json")
             kept = VERIFY_KEPT["ref" if was.get("scratch_ref") else "error" if was.get("scratch_error") else "none"]
             note = meta.get("verify_note") or ""
             first = CONTINUED_VERIFY_NOTE.format(

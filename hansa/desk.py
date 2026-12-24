@@ -869,6 +869,12 @@ def read_task_object(path: Path):
     return record
 
 
+def read_related(path: Path) -> dict:
+    """The record of a task another one names, for what is only said of it: {} when it is gone or broken."""
+    m = read_json(path)
+    return m if isinstance(m, dict) else {}
+
+
 def read_task_record(path: Path):
     """Read a task in a merge hold's chain, distinguishing missing from damaged records."""
     m = read_desk_record(path, dict)
@@ -4711,7 +4717,7 @@ class Desk:
             from . import after, goals
             after.validate(self, opts)
             if opts.get("parent"):
-                parent = read_json(self.tasks_dir / opts["parent"] / "meta.json", {}) or {}
+                parent = read_related(self.tasks_dir / opts["parent"] / "meta.json")
                 opts["goal"] = parent.get("goal", "")
             elif opts.get("goal"):
                 goals.goal(self, opts["goal"], open_only=True)
@@ -4772,7 +4778,7 @@ class Desk:
         """What to do about task records that are no JSON objects; '' for none."""
         files = ", ".join(self.display_text(str(self.tasks_dir / x / "meta.json"), width=None) for x in ids)
         return files and (f"broken task record: {files} cannot be read as a JSON object. Repair the file or put back a "
-                          "good copy; hansa serve then goes on from what it says, without a restart")
+                          "good copy (one from before the task started only once its worker has ended); hansa serve then goes on from what it says, without a restart")
 
     def merge_task(self, tid: str) -> dict:
         """A named task must be readable to merge it or link a to-do to it."""
