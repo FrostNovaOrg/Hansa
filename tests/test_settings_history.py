@@ -26,6 +26,26 @@ from tests.desk_case import DeskCase  # noqa: E402
 
 
 class SettingsHistoryTest(DeskCase):
+    def test_account_prices_history_precedes_desk_changes(self):
+        from hansa import prices
+        old = {"in": 1, "out": 5}
+        write_json(prices.prices_file(self.desk), {"version": 1, "prices": {"m": old, "gone": old}})
+        before = len(self.history_entries())
+        changes = [{"model": "m", "was": old, "now": {**old, "in": 2}},
+                   {"model": "gone", "was": old, "now": None}, {"model": "env", "was": None, "now": old}]
+        reply = save_from_page(self.desk, {"settings": {**self.desk.settings(), "cool_minutes": 42},
+                                           "account_price_changes": changes})
+        self.assertTrue(reply["ok"])
+        entries = self.history_entries()[before:]
+        self.assertEqual(entries[-1]["path"], "cool_minutes")
+        self.assertEqual({e["by"] for e in entries}, {"principal"})
+        self.assertCountEqual([{k: v for k, v in e.items() if k not in ("ts", "by")} for e in entries[:-1]], [
+            {"path": "account_prices.m.in", "old": 1, "new": 2},
+            {"path": "account_prices.env.in", "old_missing": True, "new": 1},
+            {"path": "account_prices.env.out", "old_missing": True, "new": 5},
+            {"path": "account_prices.gone.in", "old": 1, "new_missing": True},
+            {"path": "account_prices.gone.out", "old": 5, "new_missing": True}])
+
     def test_settings_history_lane_env_cleared(self):
         self.hansa("lane", "add", "g", "--like", "a")
         self.hansa("lane", "set", "g", "env", "EXAMPLE=one")

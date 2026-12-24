@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tests.git_env as git_env  # noqa: E402 - as hansa is imported: every git in a test reads it
 git_env.apply()
 
-from hansa import alert, cli, cost, disk, memory, notify, plugin, up, views, web  # noqa: E402
+from hansa import alert, cli, cost, disk, memory, notify, plugin, prices, up, views, web  # noqa: E402
 from hansa.cli import main  # noqa: E402
 from hansa.desk import Desk, account_web_token, account_web_token_file, now, public_settings, validate, write_json  # noqa: E402
 from hansa.run import Dispatcher, provider_problem  # noqa: E402
@@ -1224,6 +1224,141 @@ class PageTest(DeskCase):
                                         input=json.dumps(replies), capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), {"ok": True})
+
+    def test_account_prices_get_separates_skipped_models(self):
+        good = {"in": 0, "out": 2, "cache_read": 0.5}
+        bad = {"a: b": {}, "bad\ud800": {"in": -1, "out": 1}}
+        write_json(prices.prices_file(self.desk), {"version": 1, "prices": {"model": good, **bad}})
+        code, reply, _ = self.web_request("/api/settings", headers={"Authorization": "Bearer " + self.desk.web_token()})
+        self.assertEqual(code, 200)
+        self.assertEqual(reply["account_prices"], {"model": good})
+        self.assertEqual(reply["account_prices_problem"], "")
+        self.assertEqual(set(reply["account_prices_skipped"]), set(bad))
+        self.assertIn("in and out", reply["account_prices_skipped"]["a: b"])
+        self.assertIn("finite", reply["account_prices_skipped"]["bad\ud800"])
+        self.assertEqual(reply["problems"], [])
+
+    def test_account_prices_untouched_without_changes(self):
+        path = prices.prices_file(self.desk)
+        for extra in ({}, {"account_price_changes": []}):
+            loaded = public_settings(self.desk)
+            self.assertEqual((loaded["account_prices"], loaded["account_prices_skipped"],
+                              loaded["account_prices_problem"]), ({}, {}, ""))
+            loaded["settings"]["cool_minutes"] += 1
+            self.assertTrue(save_from_page(self.desk, {"settings": loaded["settings"], **extra})["ok"])
+            self.assertFalse(path.exists())
+            self.assertFalse(path.with_suffix(".lock").exists())
+
+    def test_account_prices_and_desk_save_together(self):
+        value = {"in": 0, "out": 2.5}
+        body = {"settings": {**self.desk.settings(), "cool_minutes": 42}, "rev": self.desk.settings_rev(),
+                "account_price_changes": [{"model": "m", "was": None, "now": value}]}
+        code, reply, _ = self.settings_post("/api/settings", body, {})
+        self.assertEqual((code, reply["ok"]), (200, True))
+        self.assertEqual(prices.read(self.desk), ({"m": value}, "", []))
+        self.assertEqual(self.desk.settings()["cool_minutes"], 42)
+        self.assertNotIn("m", self.desk.settings()["prices"])
+
+    def test_account_prices_wait_for_desk_validation(self):
+        before = self.settings_and_keys()
+        value = {"in": 1, "out": 3}
+        for rev, minutes, why in (("stale", 2, "changed since"), (self.desk.settings_rev(), -1, "cool_minutes")):
+            reply = save_from_page(self.desk, {"settings": {**self.desk.settings(), "cool_minutes": minutes},
+                "rev": rev, "account_price_changes": [{"model": "m", "was": None, "now": value}]})
+            self.assertFalse(reply["ok"])
+            self.assertIn(why, reply["problems"][0])
+            self.assertEqual(self.settings_and_keys(), before)
+            self.assertFalse(prices.prices_file(self.desk).with_suffix(".lock").exists())
+        reply = save_from_page(self.desk, {"settings": self.desk.settings(),
+            "account_price_changes": [{"model": "m", "was": None, "now": value}]})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(public_settings(self.desk)["account_prices"], {"m": value})
+
+    def test_account_prices_stale_names_all_conflicts(self):
+        path = prices.prices_file(self.desk)
+        value = {"in": 1, "out": 3}
+        write_json(path, {"version": 1, "prices": {"changed": value}})
+        before = self.settings_and_keys(), path.read_bytes()
+        changes = [{"model": "changed", "was": None, "now": value},
+                   {"model": "removed", "was": value, "now": None}, {"model": "fresh", "was": None, "now": value}]
+        reply = save_from_page(self.desk, {"settings": {**self.desk.settings(), "cool_minutes": 42},
+                                           "account_price_changes": changes})
+        self.assertFalse(reply["ok"])
+        [problem] = reply["problems"]
+        self.assertTrue(problem.startswith("the settings changed since this page loaded them"))
+        self.assertIn("changed, removed", problem)
+        self.assertNotIn("fresh", problem)
+        self.assertEqual((self.settings_and_keys(), path.read_bytes()), before)
+
+    def test_account_prices_invalid_like_desk_prices(self):
+        before = self.settings_and_keys()
+        bad = {"missing": {}, "negative": {"in": -1, "out": False}}
+        settings = {**self.desk.settings(), "cool_minutes": 42}
+        local = save_from_page(self.desk, {"settings": {**settings, "prices": bad}})
+        self.assertEqual([p["code"] for p in local["problem_details"]], ["price_required", "price_number", "price_number"])
+        changes = [{"model": m, "was": None, "now": p} for m, p in bad.items()]
+        self.assertEqual(save_from_page(self.desk, {"settings": settings, "account_price_changes": changes}), local)
+        for malformed in (None, {}, "", [None]):
+            self.assertFalse(save_from_page(self.desk, {"settings": settings, "account_price_changes": malformed})["ok"])
+        self.assertEqual(self.settings_and_keys(), before)
+        self.assertFalse(prices.prices_file(self.desk).exists())
+
+    def test_account_prices_file_problem_only_blocks_account_writes(self):
+        path = prices.prices_file(self.desk)
+        path.write_text("broken")
+        loaded = public_settings(self.desk)
+        self.assertIn("JSON", loaded["account_prices_problem"])
+        self.assertEqual((loaded["account_prices"], loaded["account_prices_skipped"], loaded["problems"]), ({}, {}, []))
+        loaded["settings"]["cool_minutes"] = 42
+        self.assertTrue(save_from_page(self.desk, {"settings": loaded["settings"]})["ok"])
+        self.assertEqual(self.desk.settings()["cool_minutes"], 42)
+        self.assertEqual(path.read_text(), "broken")
+        self.assertFalse(path.with_suffix(".lock").exists())
+        before = self.settings_and_keys()
+        for why in ("JSON", "disk full"):
+            if why == "disk full":
+                write_json(path, {"version": 1, "prices": {}})
+            raw = path.read_bytes()
+            with unittest.mock.patch.object(prices, "write_text", side_effect=OSError("disk full")):
+                reply = save_from_page(self.desk, {"settings": {**loaded["settings"], "cool_minutes": 43},
+                    "account_price_changes": [{"model": "m", "was": None, "now": {"in": 1, "out": 2}}]})
+            self.assertFalse(reply["ok"])
+            [problem] = reply["problems"]
+            self.assertIn(why, problem)
+            self.assertEqual(reply["problem_details"], [{"code": "account_prices", "values": {"why": problem}}])
+            self.assertEqual((self.settings_and_keys(), path.read_bytes()), (before, raw))
+
+    def test_account_prices_follow_settings_access_rules(self):
+        before = self.settings_and_keys()
+        body = {"settings": {**self.desk.settings(), "cool_minutes": 42},
+                "account_price_changes": [{"model": "m", "was": None, "now": {"in": 1, "out": 2}}]}
+        headers = {"Authorization": "Bearer " + self.desk.web_token(), "X-Hansa": "1"}
+        for bind, host, why in (("127.0.0.1", "desk.example", "settings_local_only"),
+                                ("0.0.0.0", "localhost", "page_read_only")):
+            code, reply, _ = self.web_handler_request(self.web_handler(self.desk, bind), "/api/settings",
+                method="POST", headers={**headers, "Host": host}, data=json.dumps(body).encode())
+            self.assertEqual((code, reply["ok"], reply["code"]), (200, False, why))
+            self.assertEqual(self.settings_and_keys(), before)
+            self.assertFalse(prices.prices_file(self.desk).exists())
+        self.assertTrue(self.page_save(lambda s: s.update(settings_from_outside=True))["ok"])
+        self.assertTrue(self.settings_post("/api/settings", body, {"Host": "desk.example"})[1]["ok"])
+        self.assertIn("m", prices.read(self.desk)[0])
+
+    def test_account_prices_still_win_over_unsaved_defaults(self):
+        settings = self.desk.settings()
+        defaults = settings.pop("prices")
+        write_json(self.desk.settings_path, settings)
+        model = "claude-opus-5"
+        write_json(prices.prices_file(self.desk), {"version": 1, "prices": {model: {"in": 7, "out": 9}}})
+        self.hansa("concurrency", "2")
+        self.assertNotIn("prices", self.desk._saved_settings())
+        self.assertTrue(self.page_save(lambda s: s.update(cool_minutes=42))["ok"])
+        self.assertNotIn("prices", self.desk._saved_settings())
+        self.assertEqual(cost.price_for(model, cost.PriceTables(self.desk))["in"], 7)
+        self.assertTrue(self.page_save(lambda s: s.update(prices={}))["ok"])
+        self.assertEqual(self.desk._saved_settings()["prices"], {})
+        self.assertTrue(self.page_save(lambda s: s.update(prices=defaults))["ok"])
+        self.assertEqual(self.desk._saved_settings()["prices"], defaults)
 
     def test_settings_saved_from_a_stale_page_are_refused(self):
         first, second = public_settings(self.desk), public_settings(self.desk)  # two tabs, opened together

@@ -245,17 +245,36 @@ def _settings_problems(problems: list) -> dict:
             "problem_details": [getattr(p, "detail", {"code": "unknown", "values": {}}) for p in problems]}
 
 
+def _save_account_prices(desk: Desk, changes: list) -> list:
+    from . import prices
+    from .desk import SettingsProblem
+    result = prices.change(desk, changes)
+    if not result["ok"]:
+        why = result["problem"]
+        if "conflicts" in result:
+            return [f"the settings changed since this page loaded them. {why}"]
+        return result.get("problems") or [SettingsProblem(why, "account_prices", why=why)]
+    # The account lock checked each prior value. None denotes an absent model on either side.
+    before = {c["model"]: c["was"] for c in changes if c["was"] is not None}
+    after = {m: p for m, p in result["applied"].items() if p is not None}
+    history.record(desk, {"account_prices": before}, {"account_prices": after}, by="page")
+    return []
+
+
 def _save_settings(desk: Desk, body: dict) -> dict:
     from . import alert_push
     new = body.get("settings")
     rev = body.get("rev")
     changes = body.get("alert_push_changes", [])
+    price_changes = body.get("account_price_changes", [])
     if not isinstance(new, dict):
         return _settings_problems(["settings must be an object"])
     if "rev" in body and not isinstance(rev, str):
         return _settings_problems(["settings revision must be text"])
     if not isinstance(changes, list):
         return _settings_problems(["push changes must be a list"])
+    if not isinstance(price_changes, list):
+        return _settings_problems(["account price changes must be a list"])
     with desk.lock():
         on_disk = desk.settings()
         if rev is not None and rev != desk.settings_rev():
@@ -271,6 +290,8 @@ def _save_settings(desk: Desk, body: dict) -> dict:
         except ValueError as error:
             return _settings_problems([str(error)])
         problems = desk.save_settings(new, by="page", rev=rev, dry=True)
+        if not problems and price_changes:
+            problems = _save_account_prices(desk, price_changes)
         if not problems:
             problems = alert_push.save(desk, new, writes, removes)
     if problems:
@@ -432,7 +453,7 @@ def start_web(desk: Desk, host: str = "127.0.0.1", port: int = 8765):
         def _send(self, code: int, body, ctype: str = "application/json; charset=utf-8", *, conditional=False,
                   headers=None):
             self.answering = True
-            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8", "backslashreplace")
             # Weak validators cover either content coding. Only the public shell may be stored;
             # poll validators and their data live in page memory, with auth checked before _send.
             conditional = conditional and self.command == "GET" and code == 200

@@ -58,12 +58,12 @@ def _load(path: Path) -> tuple[str, dict]:
     return text, data["prices"]
 
 
-def _usable(entries: dict, explain_skipped: bool = False) -> tuple[dict, list]:
-    good, skipped = {}, []
+def _usable(entries: dict) -> tuple[dict, dict]:
+    good, skipped = {}, {}
     for model, pr in entries.items():
         problem = next(price_problems(model, pr), None)
         if problem:
-            skipped.append(str(problem) if explain_skipped else model)
+            skipped[model] = str(problem)
         else:
             good[model] = pr
     return good, skipped
@@ -71,18 +71,25 @@ def _usable(entries: dict, explain_skipped: bool = False) -> tuple[dict, list]:
 
 def read(desk: Desk, *, explain_skipped: bool = False) -> tuple[dict, str, list]:
     """Return usable prices, a file problem (or ''), and skipped names (or their validation problems)."""
+    good, problem, skipped = read_table(desk)
+    return good, problem, list(skipped.values() if explain_skipped else skipped)
+
+
+def read_table(desk: Desk) -> tuple[dict, str, dict]:
+    """Keep each skipped model paired with its reason for the settings page."""
     try:
         _, entries = _load(prices_file(desk))
     except (OSError, ValueError, RecursionError) as e:
-        return {}, f"Cannot read the account's prices: {e}.", []
-    good, skipped = _usable(entries, explain_skipped)
+        return {}, f"Cannot read the account's prices: {e}.", {}
+    good, skipped = _usable(entries)
     return good, "", skipped
 
 
-def _checked(changes: list) -> dict:
+def _checked(changes: list) -> tuple[dict, list]:
     if not isinstance(changes, list):
         raise ValueError("expected a list of price changes")
     updates = {}
+    problems = []
     for item in changes:
         if not isinstance(item, dict) or not isinstance(item.get("model"), str) or not {"was", "now"} <= item.keys():
             raise ValueError("each price change needs a model name, was and now")
@@ -90,10 +97,10 @@ def _checked(changes: list) -> dict:
         if model in updates:
             raise ValueError(f"more than one change for {model}")
         for key in ("now", "was"):
-            if item[key] is not None and (problem := next(price_problems(model, item[key]), None)):
-                raise ValueError(problem)
+            if item[key] is not None:
+                problems.extend(price_problems(model, item[key]))
         updates[model] = item["now"]
-    return updates
+    return updates, problems
 
 
 def _members(text: str) -> dict:
@@ -146,7 +153,9 @@ def change(desk: Desk, changes: list) -> dict:
             pass
         with _private_lock(path) as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            updates = _checked(changes)
+            updates, problems = _checked(changes)
+            if problems:
+                return {"ok": False, "problem": f"Cannot change the account's prices: {problems[0]}.", "problems": problems}
             text, entries = _load(path)
             current, _ = _usable(entries)
             conflicts = {c["model"]: current.get(c["model"]) for c in changes

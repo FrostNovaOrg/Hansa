@@ -4358,7 +4358,11 @@ class Desk:
             # principal saves a Bark address. Never apply an old page's value.
             saved = self._saved_settings()
             legacy = {"alert_bark": saved["alert_bark"]} if "alert_bark" in saved else {}
-            write_json(self.settings_path, {**new, **legacy})
+            to_save = {**new, **legacy}
+            # Materializing fallback prices would make them override the account's table.
+            if "prices" not in saved and new["prices"] == SETTING_SPECS["prices"].default:
+                del to_save["prices"]
+            write_json(self.settings_path, to_save)
             if by == "page":
                 states = self.provider_state()
                 for name, provider in new["providers"].items():
@@ -5093,7 +5097,8 @@ def public_settings(desk: Desk) -> dict:
                  for x, lane, target, observed, why in read if why and (lane, target) not in counts]
     # exceptions of forbidden words the page saved for a lane that no longer has the repository and base branch it
     # had then: the page shows each, with a button to save it again
-    from . import alert_push, alert_services, release
+    from . import alert_push, alert_services, prices, release
+    shared, price_problem, skipped = prices.read_table(desk)
     lapsed = release.lapsed_exceptions(s)
     problems = validate(s, desk.root, page=True, mailbox_key=mailbox_key)
     if problem := alert_push.migration_problem(desk):
@@ -5107,6 +5112,7 @@ def public_settings(desk: Desk) -> dict:
                                                          if v is not None} for kind, e in ADAPTER_KINDS.items()}},
             "alert_push": alert_push.public(desk), "alert_push_services": alert_services.public(), "alert_language_saved": "alert_language" in desk._saved_settings(),
             "keys": keys, "problems": problems, "rev": rev,
+            "account_prices": shared, "account_prices_skipped": skipped, "account_prices_problem": price_problem,
             "old_codex_providers": [n for n, p in s["providers"].items() if old_codex_provider(p)],
             "provider_credit_messages": {n: provider(credit_text(st), st, n) for n, st in desk.provider_state().items()
                                          if n in s["providers"] and st.get("credit_since")},

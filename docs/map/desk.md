@@ -67,7 +67,7 @@ Loads only `states`, `outside` and the package. Other imports stay in functions.
 - to-dos: `hansa/desk.py::Desk.add_ask`, `Desk.merge_hold` at a merge, `Desk.ask_merge_targets` for the status listing
 - pause or page token: `Desk.pause`, `Desk.web_token`
 - the settings history: `hansa/history.py::record`, `hansa/history.py::text`
-- what the page gets with the settings: `hansa/desk.py::public_settings`
+- page settings and account prices: `hansa/desk.py::public_settings`
 - which outside files a command is held to: `hansa/outside.py::inspect`, `hansa/desk.py::alert_files`
 
 ## Documentation
