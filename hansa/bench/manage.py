@@ -97,13 +97,13 @@ def provision_failure(error, lines=20, width=200):
         said = f"{PROVISION_FAILED}: it ran out of time after {minutes} minute{'s' * (minutes != 1)} {step}."
     else:
         said = f"{PROVISION_FAILED} with status {error.returncode} {step}."
+    if error.omitted:
+        return said + " " + error.tail
     text = error.tail.splitlines()
     marker = "step: " + error.step if error.step else None
     starts = [i for i, line in enumerate(text) if marker and line.strip() == marker]
     if starts:
         text = text[starts[-1] + 1:]
-    elif marker:
-        text = text[1:]  # The marker fell out of the memory tail: its first line may be cut.
     if (isinstance(error, LimaCalledProcessError) and error.returncode in (137, -9)
             and OUT_OF_MEMORY.search("\n".join(text))):
         said += " The guest ran out of memory: its kernel's out-of-memory line is in what the step printed."
