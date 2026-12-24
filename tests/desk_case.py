@@ -7372,6 +7372,10 @@ else vm.runInContext("loadSettings()", ctx).then(async () => {
       const box = find(el => el.tag === "textarea", panel);
       check(box && box.attrs.placeholder.includes(zh ? "你自己的" : "your own"), "the box does not say it is for additions");
       check(visibleText(zh ? "你自己加的" : "Your own additions", panel), "the box's label does not say additions");
+      check(!visibleText(run("T.builtInHomes"), panel), "a single home needs no second-home note");
+      run('BUILT_IN_NO_READ.push({path:"/srv/server/.ssh", exists:true}); renderSettings()');
+      for (const text of ["/srv/server/.ssh", "HOME", ".claude"])
+        check(visibleText(text, run("settingsPanels.security")), "missing server home detail: " + text);
     } else if (ask === "settings-fix-values") {
       const field = number(); change(field, ""); change(field, "37");
       check(!run("settingsDirty()") && run('SETTINGS_GROUPS.every(([k]) => !groupDirty(k))'),

@@ -1066,11 +1066,12 @@ explanations and other read-only lane fields expand in place. Network, write and
 allowed-command rules remain visible, as do the warnings needed before saving.
 Providers includes the rest minutes that apply to every provider.
 What workers may not read shows, read only above the principal's own box, the
-built-in list for this system (`home_secrets()`, with `~` for the home folder),
+built-in list for this system (`home_secrets()`, with `~` for the account's home
+and full paths for a separate `HOME` used by `hansa serve`),
 how many of its places exist on this machine, and, opened, the whole list with
 those first; `/api/settings` carries it as `built_in_no_read` (`path`, `exists`:
 one `lstat` each when the page asks, no file read).
-The list includes the account's shell startup names, such as `~/.zshenv`,
+The list includes shell startup names in each home, such as `~/.zshenv`,
 `~/.zprofile`, `~/.zshrc` and `~/.bashrc`, including missing ones. Workers and
 verifiers cannot read them; the coordinator keeps access to its shell startup
 files. Missing startup paths are left out of run sandboxes so nothing is

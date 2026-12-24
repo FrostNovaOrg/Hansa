@@ -678,7 +678,7 @@ class SettingsHistoryTest(DeskCase):
     def test_explain_lists_shell_startup_files_kept_from_workers(self):
         from hansa.desk import HOME_STARTS, home_secrets
         for system in ("linux", "darwin"):
-            with self.subTest(system=system), unittest.mock.patch.object(sys, "platform", system):
+            with self.subTest(system=system), as_home(self.tmp), unittest.mock.patch.object(sys, "platform", system):
                 explained = self.hansa("explain", "lane", "a", "--all")
                 for name in HOME_STARTS[0][1]:
                     self.assertIn("~/" + name, explained)

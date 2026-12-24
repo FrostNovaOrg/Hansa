@@ -624,7 +624,8 @@ class PageTest(DeskCase):
         (home / ".ssh").mkdir(parents=True)
         (home / ".netrc").symlink_to(home / "gone")  # a link counts as there, its target unread
         (home / ".zshenv").write_text("export EXAMPLE=value\n")
-        with unittest.mock.patch("hansa.desk.account_home", return_value=str(home)):
+        with unittest.mock.patch("hansa.desk.account_home", return_value=str(home)), \
+                unittest.mock.patch.dict(os.environ, HOME=str(home)):
             given = public_settings(self.desk)["built_in_no_read"]
         self.assertEqual([x["path"] for x in given], ["~/" + f for f in home_secrets()])
         for name in HOME_STARTS[0][1]:

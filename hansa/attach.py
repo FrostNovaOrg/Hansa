@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from .desk import _above, _chain, _forms, _once, _one_look, _seen
+from .desk import _above, _chain, _forms, _once, _one_look, _seen, state_link_check
 from .pictures import _FLAGS
 
 MAX_FILES = 20
@@ -146,6 +146,7 @@ def read_problem(desk, path, st, denied=None) -> str:
     return ""
 
 
+@state_link_check()
 def snapshot(desk, paths=(), parent="") -> list:
     """Read the inherited copies and new sources once, bounded in size, under the desk lock.
     Return (name, bytes) pairs; no task or attachment is written on a refusal.

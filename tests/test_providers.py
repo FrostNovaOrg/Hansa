@@ -4102,7 +4102,7 @@ class ProviderTest(DeskCase):
             self.assertIn("a login or key that workers may not read", write_problems([str(home / f)])[0], f)
         self.assertEqual(write_problems([str(home / "hansa-cache" / "a" / "cargo"), str(home / "work" / "m2")]), [])
         # the coordinator's Read tool is denied them too, but no Claude Code folder: its memory lives in one
-        # Its tool rules follow the session's HOME; workers and write lists above follow account_home().
+        # Its tool rules follow the session's HOME. Worker and write lists also cover the account home.
         session_home = Path.home()
         r = self.echo_coordinator()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -6306,8 +6306,12 @@ class AdapterRunTableTest(DeskCase):
         self.fake_kind()
         self.save_fake()
         tid = self.desk.new_task("Report the result", lane="a")
-        [argv] = [a for a in self.run_task(tid) if str(self.stub) in a]
+        server = self.tmp / "server"
+        server.mkdir()
+        with unittest.mock.patch.dict(os.environ, HOME=str(server)):
+            [argv] = [a for a in self.run_task(tid) if str(self.stub) in a]
         words = " ".join(argv)
+        self.assertIn(f"Read(//{str(server).lstrip('/')}/.zshenv)", argv)
         home = run.config_home(self.desk, "fx", provider_entry_of(self.desk, "fx"))
         for r in run.desk_read_rules(self.desk):
             self.assertIn(r, words)

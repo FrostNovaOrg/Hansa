@@ -1141,6 +1141,7 @@ Object.assign(T, ZH ? {
   protectedAdd:"你自己加的（内置列表以外）", protectedPlaceholder:"在这里加你自己的，每行一个完整路径，比如 /Users/me/.config/myproject/keys",
   builtInTitle:"始终不让工作智能体读的（内置）",
   builtInCount:(n, here, ex) => `本系统内置 ${n} 处主文件夹下的位置，这台机器上有 ${here} 处${ex ? `，比如 ${ex}` : ""}。这些不用你再列，下面的框空着也照样挡住。`,
+  builtInHomes:"~ 表示账号的主目录。完整路径指向 hansa serve 使用的另一个主目录（HOME），其中的 .claude 也不让工作智能体读。",
   builtInOpen:n => `展开完整列表（${n} 处，这台机器上有的排在前面）`, builtInHere:"本机有",
   builtInPackages:"例外：程序安装在 ~/.codex/packages 内的 Codex 服务商，其自己的运行可只读该程序目录；~/.codex 内其余部分仍然关闭。",
   builtInCodex:"本工作台 Codex 和 Antigravity 服务商存放登录信息的目录也始终不让工作智能体读（只有该服务商自己的运行会打开）：",
@@ -1245,7 +1246,8 @@ Object.assign(T, ZH ? {
   protectedPaths:"Paths workers must not read", protectedHint:"One absolute path per line. Common logins, keys and browser data are already protected.",
   protectedAdd:"Your own additions (besides the built-in list)", protectedPlaceholder:"Add your own here, one full path per line, e.g. /Users/me/.config/myproject/keys",
   builtInTitle:"Always kept from workers (built in)",
-  builtInCount:(n, here, ex) => `${n} places under the home folder are built in for this system, ${here} of them on this machine${ex ? `, such as ${ex}` : ""}. You need not list them: they are closed even with the box below empty.`,
+  builtInCount:(n, here, ex, both) => `${n} places under ${both ? "both home folders" : "the home folder"} are built in for this system, ${here} of them on this machine${ex ? `, such as ${ex}` : ""}. You need not list them: they are closed even with the box below empty.`,
+  builtInHomes:"~ means the account's home folder. Full paths show the separate HOME used by hansa serve. Workers cannot read .claude there either.",
   builtInOpen:n => `Show the whole list (${n}, those on this machine first)`, builtInHere:"on this machine",
   builtInPackages:"Exception: a Codex provider's own runs may read its program folder ~/.codex/packages when installed there, read-only; everything else in ~/.codex stays closed.",
   builtInCodex:"The folders where this desk's Codex and Antigravity providers keep their sign-in are kept from workers too (only that provider's own runs open one):",
@@ -3248,9 +3250,10 @@ window.addEventListener("beforeunload", event => {
 // on this machine first and marked, folded; then what else is closed that is not a path under the home folder
 function builtInPart() {
   const all = [...BUILT_IN_NO_READ.filter(x => x.exists), ...BUILT_IN_NO_READ.filter(x => !x.exists)];
-  const here = all.filter(x => x.exists);
+  const here = all.filter(x => x.exists), both = all.some(x => x.path.startsWith("/"));
   return h("div", {class:"built-in"}, h("h3", {}, T.builtInTitle),
-    h("p", {}, T.builtInCount(all.length, here.length, here.slice(0, 4).map(x => x.path).join(ZH ? "、" : ", "))),
+    h("p", {}, T.builtInCount(all.length, here.length, here.slice(0, 4).map(x => x.path).join(ZH ? "、" : ", "), both)),
+    both ? h("p", {}, T.builtInHomes) : null,
     h("details", {class:"built-in-list"}, h("summary", {}, T.builtInOpen(all.length)),
       h("ul", {class:"mono"}, all.map(x => h("li", {class:x.exists ? "here" : "muted"}, x.path,
         x.exists ? h("span", {class:"tag"}, T.builtInHere) : null)))),

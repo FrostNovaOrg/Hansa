@@ -14,7 +14,7 @@ from pathlib import Path
 from . import account, after
 from .desk import (
     DEFAULT_COOL_MINUTES, Desk, _above, account_home, claude_bin, desks_list_problem, key_name,
-    now, old_codex_provider, provider_entry, read_json, work_lane_problem,
+    adapter_kind, now, old_codex_provider, provider_entry, read_json, server_home_overlap, work_lane_problem,
 )
 from .rests import rest_kind
 from .run_checks import busy_lanes, slots_taken
@@ -574,7 +574,11 @@ def adapter_label(p: dict) -> str:
 def adapter_problem(p: dict) -> str:
     """Why the adapter of the provider's kind (ADAPTERS) cannot run here; '' when it can, or for a built-in kind."""
     adapter = adapter_of(p)
-    return adapter["problem"](p) if adapter else ""
+    why = adapter["problem"](p) if adapter else ""
+    if not why and (kind := adapter_kind(p)) and (home := p.get(kind["home_field"])):  # HOME can change since save.
+        if entry := server_home_overlap(home):
+            return f"{kind['home_label']} {home} overlaps {entry}, which workers may not read"
+    return why
 
 
 def provider_problem(desk: Desk, s: dict, name: str) -> str:

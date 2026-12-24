@@ -29,7 +29,7 @@ from .desk import (EFFORTS, HELPERS, HELPER_EFFORT_LINE, LANE_TIMEOUT_MIN, model
                    lane_targets, merge_targets_problem, shared_release_files, lane_place, listed_key, listed_mismatch, merge_message, message_fallback, MESSAGE_FIELDS, message_problem, now, own_title, title_forms, program, read_json, refused_rule, resolved, write_json,
                    argv_rules_problem, rules_problem, path_rule_problem, desk_paths_problem, lane_repos, other_desks, holding_desks_parts, listed_overlaps, _above, path_spellings, pattern_path_problem, run_homes,
                    PROJECT_INTRO, NAME, answer_name, refuse_inner_desk, compact_settings, desks_file, work_lane_problem, write_text, mkdir_private,
-                   account_web_token, listed_desks, server_desks_file, session_or_run)
+                   account_web_token, listed_desks, server_desks_file, session_or_run, state_link_check)
 from .run import (GIT_REVIEW_CONFIG, GIT_REVIEW_DIFF, GIT_REVIEW_NO_PROGRAMS, NO_SUBMODULES,
                   HOLDING_VERDICTS, repo_gone_text, VERIFY_END, VERIFY_TASK, Dispatcher, blocked_held, blocked_line, blocked_next, branch_holds, busy_lanes, check_provider, close_verification, conflict_advice,
                   conflict_places, conflicted_files, finish_merge_check, rounds_of, git, identity_env, keys_in_change, lane_holder,
@@ -521,7 +521,7 @@ def launch_rules(desk: Desk, home: str) -> list:
     return [*no_publish_rules(), *desk_read_denials(desk, state_paths),
             *(f"Edit(//{r}/{n}{end})" for n in names for end in ("", "/**")), *account_state_rules("Edit", state_paths),
             *other_desk_rules(desk, "Edit"),
-            *no_read_rules([os.path.join(home, f) for f in home_secrets(shell_startup=False)])]
+            *no_read_rules([os.path.join(home, f) for f in home_secrets(shell_startup=False, hansa_state=False)])]
 
 
 # What the coordinator may not run from its own shell, whoever is at the session and whatever its mode: pushing
@@ -770,6 +770,7 @@ def _text_warning(desk: Desk, s: dict, text: str, lane: str | None, place: str, 
           f"if the task is about that word (removing it, say), go on. {see_more('forbidden-words')}")
 
 
+@state_link_check()
 def cmd_add(a):
     desk = Desk.find(a.desk)
     text = _text(a)
@@ -1346,6 +1347,7 @@ def _mergeable(desk: Desk, a):
     return m, v, chk, repo, base, lane
 
 
+@state_link_check()
 def cmd_retry(a):
     desk = Desk.find(a.desk)
     with desk.lock():  # the task cannot start, end or be sent back twice meanwhile
@@ -2724,7 +2726,7 @@ def cmd_coordinator(a):
     # and the built-in logins and keys under the home folder of whoever runs the session. Not the Claude Code
     # folders, as for workers: its own memory lives in one (own_folder_rules closes the login in it)
     home = env.get("HOME") or os.path.expanduser("~")
-    no_read = no_read_rules([*kept, *(os.path.join(home, f) for f in home_secrets(shell_startup=False))])
+    no_read = no_read_rules([*kept, *(os.path.join(home, f) for f in home_secrets(shell_startup=False, hansa_state=False))])
     dirs = repos
     no_edit = [f"Edit(//{str(d).lstrip('/')}/**)" for d in [*repos, desk.worktrees_dir]]
     no_builtin = [f"Agent({n})" for n in BUILTIN_HELPERS]
