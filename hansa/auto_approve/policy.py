@@ -4063,27 +4063,58 @@ def canonical_hansa_mcp_tool(tool_name: str, args: dict[str, Any] | None) -> str
     """Return the eager name only for an unambiguous lazy call to one of Hansa's own tools."""
     if tool_name != "call_mcp_tool" or not isinstance(args, dict):
         return tool_name
+    if any(not isinstance(key, str) or key not in ("ServerName", "ToolName", "Arguments") for key in args):
+        return tool_name
     server, tool = args.get("ServerName"), args.get("ToolName")
     if not isinstance(server, str) or not isinstance(tool, str):
         return tool_name
     if args.get("Arguments") is not None and not isinstance(args["Arguments"], dict):
         return tool_name
-    for key in args:
-        if isinstance(key, str) and key not in ("ServerName", "ToolName"):
-            if key.replace("_", "").lower() in ("servername", "toolname"):
-                return tool_name
     return _LAZY_HANSA_TOOLS.get((server, tool), tool_name)
+
+
+def _candidate_hansa_mcp_tools(tool_name: str, args: dict[str, Any] | None) -> set[str]:
+    """Collect possible Hansa targets for denials and always-ask rules only. Never grant access from this set."""
+    if tool_name in _LAZY_HANSA_TOOLS.values():
+        return {tool_name}
+    if (tool_name or "").strip().lower() != "call_mcp_tool" or not isinstance(args, dict):
+        return set()
+
+    servers: set[str] = set()
+    tools: set[str] = set()
+    non_string_tool = False
+    for key, value in args.items():
+        if not isinstance(key, str):
+            continue
+        name = re.sub(r"[^a-z0-9]", "", key.lower())
+        if name == "servername" and isinstance(value, str):
+            servers.add(value.strip().lower())
+        elif name == "toolname":
+            if isinstance(value, str):
+                tools.add(value.strip().lower())
+            else:
+                non_string_tool = True
+
+    candidates: set[str] = set()
+    if "hansa_helper" in servers:
+        candidates.add(MCP_HANSA_HELPER)
+    if "hansa_memory" in servers:
+        if "memory_search" in tools:
+            candidates.add(MCP_MEMORY_SEARCH)
+        # Only an unambiguous search rules out a save, including when several keys name a tool.
+        if non_string_tool or tools != {"memory_search"}:
+            candidates.add(MCP_MEMORY_SAVE)
+    return candidates
 
 
 def _matches_always_ask(tool_name: str, args: dict[str, Any], patterns: list[str]) -> str:
     if not patterns:
         return ""
-    canonical = canonical_hansa_mcp_tool(tool_name, args)
-    # Keep both names at the start for patterns anchored to the tool name.
+    # Give each possible target its own prefix for patterns anchored to the tool name.
+    candidates = _candidate_hansa_mcp_tools(tool_name, args)
     suffix = f" {_extract_command(args)} {json.dumps(args, ensure_ascii=False)}"
     texts = [f"{tool_name}{suffix}"]
-    if canonical != tool_name:
-        texts.append(canonical + suffix)
+    texts.extend(name + suffix for name in sorted(candidates) if name != tool_name)
     for pat in patterns:
         if not pat:
             continue
@@ -4127,24 +4158,26 @@ def _memory_flush_verdict(
 def _mcp_verdict(
     tool_name: str, role: str, turn_origin: str, args: dict[str, Any] | None = None,
 ) -> Tier0Verdict | None:
-    """Hansa's own MCP tools, matched by exact name only."""
-    tool_name = canonical_hansa_mcp_tool(tool_name, args)
-    if tool_name == MCP_HANSA_HELPER:
-        if role != "coordinator":
-            return Tier0Verdict("deny", f"Only the coordinator may call `{tool_name}`; helpers cannot recurse.")
-        return Tier0Verdict("auto_approve", "Hansa helper broker MCP tool.")
-    if tool_name == MCP_MEMORY_SEARCH:
-        if role != "coordinator":
+    """Enforce restrictions on every possible target, but approve only exact matches."""
+    canonical = canonical_hansa_mcp_tool(tool_name, args)
+    candidates = _candidate_hansa_mcp_tools(canonical, args)
+    if role != "coordinator":
+        if MCP_HANSA_HELPER in candidates:
+            return Tier0Verdict("deny", f"Only the coordinator may call `{MCP_HANSA_HELPER}`; helpers cannot recurse.")
+        if MCP_MEMORY_SEARCH in candidates:
             return Tier0Verdict("deny", f"Helpers ({role}) do not use the coordinator's project memory.")
-        return Tier0Verdict("auto_approve", "Read-only vendored project-memory search.")
-    if tool_name == MCP_MEMORY_SAVE:
-        if role != "coordinator":
+        if MCP_MEMORY_SAVE in candidates:
             return Tier0Verdict("deny", f"Helpers ({role}) have read-only project memory access.")
-        if (turn_origin or "").strip().lower() not in MEMORY_SAVE_ORIGINS:
-            return Tier0Verdict(
-                "deny",
-                "Project memory is not saved from an automated [hansa] turn; save it in a principal turn.",
-            )
+    if MCP_MEMORY_SAVE in candidates and (turn_origin or "").strip().lower() not in MEMORY_SAVE_ORIGINS:
+        return Tier0Verdict(
+            "deny",
+            "Project memory is not saved from an automated [hansa] turn; save it in a principal turn.",
+        )
+    if canonical == MCP_HANSA_HELPER:
+        return Tier0Verdict("auto_approve", "Hansa helper broker MCP tool.")
+    if canonical == MCP_MEMORY_SEARCH:
+        return Tier0Verdict("auto_approve", "Read-only vendored project-memory search.")
+    if canonical == MCP_MEMORY_SAVE:
         return Tier0Verdict("auto_approve", "Vendored project-memory checkpoint save.")
     return None
 
@@ -4250,8 +4283,7 @@ def _evaluate_tier0(
     if flush is not None:
         return flush
 
-    # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only. Their denials are hard; an
-    # approval is held until the always_ask check (7) has run.
+    # 2. Hard denials cover ambiguous Hansa MCP calls. Exact approvals wait for the always_ask check (7).
     fast: Tier0Verdict | None = None
     mcp = _mcp_verdict(tool_name or "", norm_role, turn_origin, args)
     if mcp is not None:

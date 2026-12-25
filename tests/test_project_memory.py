@@ -212,6 +212,7 @@ class VendoredMemoryTest(unittest.TestCase):
         record_tool_use(conv, "write_file", {"Path": "plan.md"}, data_root=self.data_root)
         pair = {"ServerName": "hansa_memory", "ToolName": "memory_save"}
         for change in ({"ServerName": "other"}, {"ToolName": "MEMORY_SAVE"}, {"server_name": "other"},
+                       {"server-name": "other"}, {"arguments": "raw"}, {"extra": 1},
                        {"toolname": "other"}, {"ServerName": []}, {"ToolName": 1}, {"Arguments": "raw"}):
             state = record_tool_use(conv, "call_mcp_tool", {**pair, **change}, data_root=self.data_root)
             self.assertGreater(state["score"], 0, change)

@@ -874,6 +874,10 @@ class AutoApproveDeterministicTest(DeskCase):
             res = await self._ask(again, "run_command", {"CommandLine": "make docs"}, sid="coord-new", call_id="n1")
             self.assertEqual((res["decision"], reviewer.calls), ("deny", 0))
             self.assertIn("Lockdown cause: repeated safety denials", res["reason"])
+            lazy = {"ServerName": "hansa_helper", "ToolName": "hansa_helper"}
+            res = await self._ask(again, "call_mcp_tool", lazy, sid="coord-new", call_id="n2")
+            row = json.loads(again.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((res["decision"], row["source"]), ("deny", "lockdown"))
             self.assertTrue(again.clear_lockdown())
             self.assertFalse(self._lockdown_file.exists())
             self.assertFalse(self._svc(reviewer).is_locked_down())
@@ -1845,6 +1849,8 @@ class Tier0PolicyPhase2Test(DeskCase):
             *({**pair, "ServerName": value} for value in ("HANSA_MEMORY", "hansa_memory ", "evil", "hansa_helper", [])),
             *({**pair, "ToolName": value} for value in ("MEMORY_SAVE", " memory_save", "delete_all", 1)),
             *({**pair, key: "other"} for key in ("server_name", "servername", "tool_name", "toolname", "TOOL__NAME")),
+            *({**pair, key: "other"} for key in ("server-name", " ServerName ", "tool-name", " ToolName ", 1)),
+            {**pair, "arguments": "raw"}, {**pair, "extra": 1},
             {**pair, "Arguments": "raw"}, {**pair, "Arguments": []},
         ]
         self.assertEqual(canonical_hansa_mcp_tool("CALL_MCP_TOOL", pair), "CALL_MCP_TOOL")
@@ -1856,6 +1862,59 @@ class Tier0PolicyPhase2Test(DeskCase):
                 for kw in ({"origin": "hansa_memory_flush"}, {"role": "scout"}, {"role": "reviewer"}):
                     v = self.tier0("call_mcp_tool", args, **kw)
                     self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_possible_lazy_memory_saves_keep_the_untrusted_turn_denial(self) -> None:
+        save = {"ServerName": "hansa_memory", "ToolName": "memory_save"}
+        search = {**save, "ToolName": "memory_search"}
+        calls = [
+            {**save, "server_name": "x"}, {**save, "server-name": "x"}, {**save, "extra": 1},
+            {**save, "arguments": "raw"}, {**save, "Arguments": "raw"}, {**save, "ServerName": "HANSA_MEMORY"},
+            {"serverName": "hansa_memory", "toolName": "memory_save"},
+            {"ServerName": "other", " Server-Name ": " HANSA_MEMORY ", "Tool.Name": " MEMORY_SAVE "},
+            {"ServerName": "hansa_memory"}, {**save, "ToolName": []}, {**save, "ToolName": "unknown"},
+            {**search, "tool_name": None}, {**search, "tool-name": "unknown"}, {**search, "toolName": "memory_save"},
+        ]
+        for origin in ("hansa_untrusted", "system", "unset", "", "hansa_recap"):
+            floor = self.tier0("mcp_hansa_memory_memory_save", {}, origin=origin)
+            for args in calls:
+                with self.subTest(origin=origin, args=args):
+                    v = self.tier0("call_mcp_tool", args, origin=origin, always_ask_patterns=["memory_save"])
+                    self.assertEqual((v.decision, v.challengeable, v.reason), ("deny", False, floor.reason))
+            for args in ({**save, "ServerName": "evil"}, {**save, "ServerName": "other", "Arguments": save},
+                         {**search, "extra": 1}, {**search, "tool_name": " MEMORY_SEARCH "}):
+                v = self.tier0("call_mcp_tool", args, origin=origin,
+                               always_ask_patterns=["^mcp_hansa_memory_memory_save"])
+                self.assertEqual(v.decision, "review", args)
+
+    def test_ambiguous_lazy_hansa_calls_are_hard_denied_for_every_helper(self) -> None:
+        for role in ("operator", "scout", "reviewer"):
+            for server, tool in (("hansa_helper", "hansa_helper"), ("hansa_memory", "memory_save"),
+                                 ("hansa_memory", "memory_search")):
+                pair = {"ServerName": server, "ToolName": tool}
+                for args in ({**pair, "server_name": "other"}, {**pair, "extra": 1}, {**pair, "Arguments": "raw"},
+                             {"server-name": server.upper(), "ToolName": None}, {"ServerName": server}):
+                    with self.subTest(role=role, args=args):
+                        v = self.tier0("call_mcp_tool", args, role=role, always_ask_patterns=["call_mcp_tool"])
+                        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_always_ask_checks_every_possible_lazy_hansa_tool(self) -> None:
+        save = "mcp_hansa_memory_memory_save"
+        search = "mcp_hansa_memory_memory_search"
+        helper = "mcp_hansa_helper_hansa_helper"
+        pair = {"ServerName": "hansa_memory", "ToolName": "memory_save"}
+        for wrapper, args, names in (
+            ("call_mcp_tool", {**pair, "extra": 1}, (save,)),
+            ("call_mcp_tool", {**pair, "server_name": "other"}, (save,)),
+            ("call_mcp_tool", {"serverName": "HANSA_HELPER", "toolName": "unknown"}, (helper,)),
+            (" CALL_MCP_TOOL ", {**pair, "server-name": " HANSA_HELPER ", "tool.name": " MEMORY_SEARCH "},
+             (save, search, helper)),
+        ):
+            self.assertEqual(self.tier0(wrapper, args).decision, "review", args)
+            for name in names:
+                for pattern in (name, "^" + name):
+                    with self.subTest(wrapper=wrapper, args=args, pattern=pattern):
+                        v = self.tier0(wrapper, args, always_ask_patterns=[pattern])
+                        self.assertEqual((v.decision, v.challengeable), ("deny", True))
 
     def test_memory_save_is_trusted_only_on_principal_and_memory_flush_turns(self) -> None:
         """The "system" origin is no longer trusted for anything: memory_save is denied on it as on a recap, an
