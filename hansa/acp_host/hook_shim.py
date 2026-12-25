@@ -17,6 +17,14 @@ Security invariants:
   token, and principal-only controls are not reachable over this socket at all.
 - The socket timeout (RPC_TIMEOUT_SEC, 55s) stays strictly above the Auto-Approval service's
   total per-call deadline (`timeout_ms`, 45s by default), so the service always answers first.
+- The shim's whole deadline stays below the `timeout` hooks.json gives this hook, whatever HANSA_HOOK_RPC_TIMEOUT
+  says: hooks.json passes that timeout as the argument after `pre-tool-use`, and the deadline is at most that timeout
+  less HOOK_DEADLINE_MARGIN_SEC (DEFAULT_HOOK_TIMEOUT_SEC when no usable one is given). agy lets a tool call through
+  when a hook times out, so the shim must deny before that.
+- Never fail-open: agy lets a tool call through when a hook exits non-zero, prints nothing or prints what it does not
+  know. Any exception on the pre-tool-use path (here or in `launch`) prints a deny and exits 0; what Python cannot
+  do itself (start at all, import hansa) the sh wrapper hooks.json runs it through does
+  (coord_antigravity.render_hooks_json): it prints a deny when this part exits non-zero or prints no decision.
 
 PreInvocation (`pre-invocation`, mid-turn principal steering before each model call):
 - Antigravity's PostToolUse honours only `overwriteResult` (never `injectSteps`); PreInvocation fires before
@@ -48,6 +56,10 @@ from typing import Any
 
 
 RPC_TIMEOUT_SEC = 55.0
+# the PreToolUse hook's `timeout` in hooks.json when its command gives none (coord_antigravity.render_hooks_json's
+# default), and how long before that timeout the shim's own deadline ends (Python's start and the reply's way back)
+DEFAULT_HOOK_TIMEOUT_SEC = 65.0
+HOOK_DEADLINE_MARGIN_SEC = 5.0
 VALID_DECISIONS = ("auto_approve", "deny")
 # PreInvocation steering RPC: total deadline (the hooks.json entry's own timeout is 5s too); fail-open on expiry
 PRE_INVOCATION_TIMEOUT_SEC = 5.0
@@ -65,15 +77,28 @@ def _fail_safe(reason: str) -> dict[str, Any]:
     }
 
 
-def _rpc_timeout(env: dict[str, str] | None = None) -> float:
+def _finite_positive(raw: Any) -> float | None:
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 and val != float("inf") else None  # NaN fails val > 0
+
+
+def _hook_deadline(hook_timeout: Any = None) -> float:
+    """The latest the shim may answer, for a hook agy stops after hook_timeout seconds: that timeout less
+    HOOK_DEADLINE_MARGIN_SEC (half of it when it is shorter than twice the margin). A missing or unusable value is
+    taken as DEFAULT_HOOK_TIMEOUT_SEC."""
+    timeout = _finite_positive(hook_timeout) or DEFAULT_HOOK_TIMEOUT_SEC
+    return timeout - HOOK_DEADLINE_MARGIN_SEC if timeout > 2 * HOOK_DEADLINE_MARGIN_SEC else timeout / 2
+
+
+def _rpc_timeout(env: dict[str, str] | None = None, hook_timeout: Any = None) -> float:
+    """The policy RPC's whole deadline: RPC_TIMEOUT_SEC, or a longer HANSA_HOOK_RPC_TIMEOUT (the host sets it above
+    its review deadline), and never past _hook_deadline(hook_timeout), so agy never times the hook out."""
     e = env if env is not None else os.environ
-    raw = (e.get("HANSA_HOOK_RPC_TIMEOUT") or "").strip()
-    if raw:
-        try:
-            return max(RPC_TIMEOUT_SEC, float(raw))
-        except ValueError:
-            pass
-    return RPC_TIMEOUT_SEC
+    wanted = _finite_positive(e.get("HANSA_HOOK_RPC_TIMEOUT") or "")
+    return min(max(RPC_TIMEOUT_SEC, wanted or 0.0), _hook_deadline(hook_timeout))
 
 
 def _remaining(deadline: float) -> float:
@@ -140,21 +165,24 @@ def _meta(e: Any) -> dict[str, Any]:
     }
 
 
-def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None) -> dict[str, Any]:
-    e = env if env is not None else os.environ
-    # Classifier sessions must never execute any tools.
-    if e.get("HANSA_CLASSIFIER_BYPASS") == "1":
-        return {
-            "decision": "deny",
-            "reason": "Classifier session is strictly tool-less; all tool calls are denied.",
-        }
-    sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
-    if not sock_path:
-        return _fail_safe("HANSA_HOOK_RPC_SOCKET is not set, so the Hansa policy engine cannot be reached.")
-    req = {"event": "pre_tool_use", "payload": payload, "meta": _meta(e)}
+def handle_pre_tool_use(payload: dict[str, Any], env: dict[str, str] | None = None,
+                        hook_timeout: Any = None) -> dict[str, Any]:
+    """The decision for one tool call: the host's auto_approve or deny, else a deny with the reason. hook_timeout:
+    the hook's timeout in hooks.json, which bounds the RPC's deadline (_rpc_timeout)."""
     try:
-        return _call_rpc(sock_path, req, timeout_sec=_rpc_timeout(e))
-    except Exception as exc:  # noqa: BLE001
+        e = env if env is not None else os.environ
+        # Classifier sessions must never execute any tools.
+        if e.get("HANSA_CLASSIFIER_BYPASS") == "1":
+            return {
+                "decision": "deny",
+                "reason": "Classifier session is strictly tool-less; all tool calls are denied.",
+            }
+        sock_path = (e.get("HANSA_HOOK_RPC_SOCKET") or "").strip()
+        if not sock_path:
+            return _fail_safe("HANSA_HOOK_RPC_SOCKET is not set, so the Hansa policy engine cannot be reached.")
+        req = {"event": "pre_tool_use", "payload": payload, "meta": _meta(e)}
+        return _call_rpc(sock_path, req, timeout_sec=_rpc_timeout(e, hook_timeout))
+    except BaseException as exc:  # noqa: BLE001 - never fail-open, whatever went wrong
         return _fail_safe(f"Hansa policy RPC error ({type(exc).__name__}).")
 
 
@@ -212,37 +240,65 @@ def confirm_memory_checkpoint(conversation_id: str, env: dict[str, str] | None =
         return False
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    event = args[0] if args else "pre-tool-use"
-    try:
-        raw = sys.stdin.read().strip()
-        payload = json.loads(raw) if raw else {}
-        if not isinstance(payload, dict):
-            payload = {}
-    except Exception:
-        payload = {}
-
-    if event == "pre-tool-use":
-        result = handle_pre_tool_use(payload)
-    elif event == "pre-invocation":
-        result = handle_pre_invocation(payload)
-    else:
-        result = {}
+def _answer(result: dict[str, Any]) -> int:
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0
+
+
+def deny_on_failure(exc: BaseException) -> int:
+    """The pre-tool-use hook's answer when something in it failed: a deny on stdout and status 0 (agy lets a call
+    through on a non-zero status or no answer). When even that cannot be written, a non-zero status, so the sh
+    wrapper hooks.json runs the hook through prints the deny."""
+    try:
+        return _answer(_fail_safe(f"The Hansa policy hook failed ({type(exc).__name__})."))
+    except BaseException:  # noqa: BLE001
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`pre-tool-use [HOOK_TIMEOUT]` or `pre-invocation`, with agy's JSON payload on stdin. pre-tool-use answers a
+    decision whatever goes wrong (a deny on any failure); pre-invocation answers {} on any failure."""
+    args = sys.argv[1:] if argv is None else argv
+    event = args[0] if args else "pre-tool-use"
+    if event != "pre-tool-use":
+        try:
+            raw = sys.stdin.read().strip()
+            payload = json.loads(raw) if raw else {}
+        except Exception:  # noqa: BLE001
+            payload = {}
+        result = handle_pre_invocation(payload if isinstance(payload, dict) else {}) \
+            if event == "pre-invocation" else {}
+        return _answer(result)
+    try:
+        try:
+            raw = sys.stdin.read().strip()
+            payload = json.loads(raw) if raw else {}
+        except Exception:  # noqa: BLE001 - an unreadable payload is still asked about, as an empty one
+            payload = {}
+        result = handle_pre_tool_use(payload if isinstance(payload, dict) else {},
+                                     hook_timeout=args[1] if len(args) > 1 else None)
+        if not isinstance(result, dict) or result.get("decision") not in VALID_DECISIONS:
+            result = _fail_safe("The Hansa policy hook had no decision.")
+        return _answer(result)
+    except BaseException as exc:  # noqa: BLE001 - never fail-open
+        return deny_on_failure(exc)
 
 
 def launch(argv: list[str]) -> int:
     """`hansa agy-hook KIND EVENT`, the commands in <desk>/.agents/hooks.json (coord_antigravity.render_hooks_json),
     which hansa/__main__.py runs before the CLI's imports: `policy pre-tool-use|pre-invocation` here, and
     `memory session-start|post-tool-use|stop` in hansa.project_memory.agy_hook, imported only for those (its Stop
-    hook sends the checkpoint notice, confirm_memory_checkpoint). What each hook does is as before: with no socket
-    or no answer, pre-tool-use denies. Any other KIND answers `{}`."""
+    hook sends the checkpoint notice, confirm_memory_checkpoint). pre-tool-use denies with no socket, no answer or
+    on any failure, and exits 0; the others fail open. Any other KIND answers `{}`."""
     kind, rest = (argv[0], argv[1:]) if argv else ("", [])
     if kind == "policy":
-        return main(rest)
+        try:
+            return main(rest)
+        except BaseException as exc:  # noqa: BLE001 - main answers itself; this is for what it could not catch
+            if rest[:1] in ([], ["pre-tool-use"]):
+                return deny_on_failure(exc)
+            raise
     if kind == "memory":
         from hansa.project_memory import agy_hook
 
