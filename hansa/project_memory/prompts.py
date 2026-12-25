@@ -365,6 +365,10 @@ def build_checkpoint_reason(
     return (
         base
         + f"\nCall `memory_save` ONCE with `cwd={_cwd_literal(cwd_shown)}`. "
+        "For lazy loading, use `call_mcp_tool` with `ServerName=hansa_memory`, `ToolName=memory_save` and "
+        "`Arguments` containing `cwd` (absolute path), `skip` (boolean), `episode_summary` (string), "
+        "`files` (array of paths) and `ops` (array of objects). Each op needs `action` (add/update/delete), "
+        "`section` (decisions/gotchas/preferences/active_work), `id` for update/delete and `text` for add/update. "
         "If nothing meets the durable bar (or you are uncertain), you MUST pass `skip=true` and `ops=[]`. "
         f"After the tool returns, reply ONLY with a brief 2-5 word confirmation (e.g. `{CHECKPOINT_ACKS[0]}` or "
         f"`{CHECKPOINT_ACKS[1]}`). "

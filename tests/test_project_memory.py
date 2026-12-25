@@ -173,6 +173,62 @@ class VendoredMemoryTest(unittest.TestCase):
         prompt2 = build_pre_compact_prompt(str(self.desk_dir), "conv-2", min_score=1.0, data_root=self.data_root)
         self.assertIsNone(prompt2)
 
+    def test_lazy_hansa_calls_reach_checkpoint_scoring_through_the_hook(self) -> None:
+        from hansa.project_memory.trigger import load_runtime_state, save_runtime_state
+
+        conv = "lazy-tools"
+        initial = record_tool_use(conv, "write_file", {"Path": "plan.md"}, data_root=self.data_root)
+        initial["turns_since_checkpoint"] = 2
+        save_runtime_state(initial, self.data_root)
+
+        def post(server, tool, arguments, error=None):
+            args = {"ServerName": server, "ToolName": tool, "Arguments": arguments}
+            agy_hook.handle_post_tool_use({
+                "conversationId": conv, "cwd": str(self.desk_dir), "error": error,
+                "toolCall": {"name": "call_mcp_tool", "args": args},
+            })
+            return load_runtime_state(conv, self.data_root)
+
+        search = post("hansa_memory", "memory_search", {"query": "plan"})
+        for key in ("score", "turns_since_checkpoint", "tool_calls_since_checkpoint", "last_checkpoint_ts"):
+            self.assertEqual(search[key], initial[key], key)
+        delegated = post("hansa_helper", "hansa_helper", {"role": "scout"})
+        self.assertTrue(delegated["delegated_subagent"])
+        self.assertEqual(delegated["score"], initial["score"] + 1.5)
+        self.assertEqual(delegated["tool_calls_since_checkpoint"], 2)
+        save = {"cwd": str(self.desk_dir), "skip": True, "ops": []}
+        failed = post("hansa_memory", "memory_save", save, error="save failed")
+        self.assertEqual(failed["score"], delegated["score"])
+        self.assertEqual(failed["last_checkpoint_ts"], 0)
+        saved = post("hansa_memory", "memory_save", save)
+        for key in ("score", "turns_since_checkpoint", "tool_calls_since_checkpoint"):
+            self.assertEqual(saved[key], 0, key)
+        self.assertFalse(saved["has_write_signal"])
+        self.assertEqual(saved["touched_files"], [])
+        self.assertGreater(saved["last_checkpoint_ts"], 0)
+
+    def test_unrelated_and_malformed_lazy_calls_do_not_reset_checkpoint_counters(self) -> None:
+        conv = "other-tools"
+        record_tool_use(conv, "write_file", {"Path": "plan.md"}, data_root=self.data_root)
+        pair = {"ServerName": "hansa_memory", "ToolName": "memory_save"}
+        for change in ({"ServerName": "other"}, {"ToolName": "MEMORY_SAVE"}, {"server_name": "other"},
+                       {"toolname": "other"}, {"ServerName": []}, {"ToolName": 1}, {"Arguments": "raw"}):
+            state = record_tool_use(conv, "call_mcp_tool", {**pair, **change}, data_root=self.data_root)
+            self.assertGreater(state["score"], 0, change)
+            self.assertGreater(state["tool_calls_since_checkpoint"], 1, change)
+            self.assertEqual(state["last_checkpoint_ts"], 0, change)
+            self.assertFalse(state["delegated_subagent"], change)
+
+    def test_checkpoint_explains_lazy_memory_save_without_a_schema_read(self) -> None:
+        from hansa.project_memory import build_checkpoint_reason
+
+        project = resolve_project(str(self.desk_dir), data_root=self.data_root)
+        prompt = build_checkpoint_reason(project)
+        for field in ("call_mcp_tool", "ServerName=hansa_memory", "ToolName=memory_save", "Arguments",
+                      "cwd", "skip", "episode_summary", "files", "ops", "action", "section", "id", "text"):
+            self.assertIn(f"`{field}`", prompt)
+        self.assertNotIn("call_mcp_tool", build_checkpoint_reason(project, is_fork=True))
+
     def test_untrusted_hansa_turn_skips_stop_without_write(self) -> None:
         proj = resolve_project(str(self.desk_dir), data_root=self.data_root)
         for _ in range(4):

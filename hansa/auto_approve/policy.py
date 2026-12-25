@@ -63,7 +63,7 @@ that no LLM classifier may ever override:
   scanned by a loop, so no depth of nesting reaches Python's recursion limit.
 - Native Antigravity subagent tools (invoke_subagent, define_subagent, swarm, run_workflow,
   manage_subagents) hard-denied so all helpers route through Hansa's Helper Broker.
-- Hansa's own MCP tools match by exact name only (never by substring).
+- Hansa's own MCP tools match by exact name or exact lazy server and tool pair.
 - Hansa commands on the fast path are exactly the coordinator's allow-list in hansa/up.py
   (ALLOWED_WHOLE / ALLOWED_EXACT / ALLOWED_SUB), with the plain command word `hansa`;
   on untrusted [hansa] turns the coordinator may ask for, list and show releases (`hansa release [L [TARGET]
@@ -74,8 +74,8 @@ that no LLM classifier may ever override:
 - Strict read-only enforcement for scout and reviewer helpers via hansa/helper_bash.py::refusal().
 - Hansa coordinator invariants: coordinator edits desk notes/ (never lane repos directly);
   untrusted [hansa] turns never answer or stop a release, nor auto-approve out-of-desk writes.
-- One narrow read-only carve-out: the coordinator may read its own active conversation's
-  truncated tool output (`.../brain/<active id>/.system_generated/steps/<step>/output.txt`).
+- The coordinator may read its own active conversation's truncated tool output
+  (`.../brain/<active id>/.system_generated/steps/<step>/output.txt`) and Hansa's lazy MCP schemas and instructions.
 - Two read/edit carve-outs aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions):
   the coordinator may read (read_file / view_file) exactly the desk root's own regular settings.json, and on a
   Principal turn its edit of the desk root's own CLAUDE.md / AGENTS.md goes to Tier-2 review (never cached)
@@ -108,7 +108,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from .. import helper_bash
 from ..desk import answer_name
@@ -149,10 +149,15 @@ COMMAND_TOOLS = frozenset({"run_command", "run_checks"})
 # File tools that search or list a whole folder: a folder holding a protected entry is refused (`_folder_refusal`).
 FOLDER_SEARCH_TOOLS = frozenset({"grep_search", "find_by_name"})
 
-# Hansa's built-in MCP tools, by their exact names as `agy acp` exposes them (verified live).
+# Hansa's built-in MCP tools, exposed directly or through agy's lazy call_mcp_tool wrapper.
 MCP_HANSA_HELPER = "mcp_hansa_helper_hansa_helper"
 MCP_MEMORY_SEARCH = "mcp_hansa_memory_memory_search"
 MCP_MEMORY_SAVE = "mcp_hansa_memory_memory_save"
+_LAZY_HANSA_TOOLS = {
+    ("hansa_helper", "hansa_helper"): MCP_HANSA_HELPER,
+    ("hansa_memory", "memory_search"): MCP_MEMORY_SEARCH,
+    ("hansa_memory", "memory_save"): MCP_MEMORY_SAVE,
+}
 MEMORY_TOOLS = frozenset({MCP_MEMORY_SEARCH, MCP_MEMORY_SAVE})
 # Turn origins, as the Antigravity host labels its coordinator prompts. Only PRINCIPAL_ORIGIN is trusted in general;
 # every other origin is judged as untrusted (an automated [hansa] post, a recap, a keepalive, "system", ...).
@@ -265,8 +270,15 @@ UNTRUSTED_HELPER_RELEASE_REASON = (
 )
 _UNTRUSTED_RELEASE_REASONS = (UNTRUSTED_RELEASE_REASON, UNTRUSTED_HELPER_RELEASE_REASON)
 
-# The read-only active-session carve-out (Decision #6): tools that only read one file.
+# Only tools that read one file may use the coordinator's Antigravity read exceptions.
 ACTIVE_OUTPUT_READ_TOOLS = frozenset({"read_file", "view_file"})
+_HANSA_MCP_SCHEMA_FILES = frozenset({
+    ("hansa_helper", "hansa_helper.json"),
+    ("hansa_helper", "instructions.md"),
+    ("hansa_memory", "memory_save.json"),
+    ("hansa_memory", "memory_search.json"),
+    ("hansa_memory", "instructions.md"),
+})
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 # Reading programs (hansa/helper_bash.READERS) whose arguments are inspected path by path.
@@ -3949,31 +3961,28 @@ def _safe_hansa_command(command: str, *, allow_mutating: bool) -> bool:
 # ---------------------------------------------------------------------------------------------- carve-out
 
 
-def active_output_path_ok(
+def _agy_file_path_ok(
     raw: str,
     *,
     cwd: Path,
     agy_home: Path | str,
-    active_conversation_id: str,
+    directory: tuple[str, ...],
+    matches: Callable[[tuple[str, ...]], bool],
 ) -> bool:
-    """Whether `raw` is exactly `<agy_home>/.gemini/antigravity-cli/brain/<active id>/.system_generated/steps/
-    <step>/output.txt`: no `..`, no `~`, no symlink anywhere from `.gemini` down, a regular file with one link,
-    and its realpath inside that same subtree."""
-    cid = active_conversation_id or ""
-    if not _SAFE_SEGMENT_RE.match(cid) or not raw or "\x00" in raw or raw.startswith("~"):
+    """Require an exact path to a single-link regular file with no symlinks from .gemini down."""
+    if not raw or "\x00" in raw or raw.startswith("~"):
         return False
     if any(seg == ".." for seg in re.split(r"[/\\]+", raw)):
         return False
     home = os.path.normpath(str(agy_home))
     if not os.path.isabs(home):
         return False
-    steps = os.path.join(home, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "steps")
+    base = (".gemini", "antigravity-cli", *directory)
     full = os.path.normpath(raw if os.path.isabs(raw) else os.path.join(str(cwd), raw))
-    rel = os.path.relpath(full, steps)
-    segs = rel.split(os.sep)
-    if len(segs) != 2 or segs[1] != "output.txt" or not _SAFE_SEGMENT_RE.match(segs[0]):
+    segs = tuple(os.path.relpath(full, os.path.join(home, *base)).split(os.sep))
+    if not matches(segs):
         return False
-    tail = [".gemini", "antigravity-cli", "brain", cid, ".system_generated", "steps", segs[0], "output.txt"]
+    tail = (*base, *segs)
     cur = home
     for seg in tail:
         cur = os.path.join(cur, seg)
@@ -3989,52 +3998,100 @@ def active_output_path_ok(
     return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
 
 
-def _active_output_read(
+def active_output_path_ok(
+    raw: str, *, cwd: Path, agy_home: Path | str, active_conversation_id: str,
+) -> bool:
+    """Only the active conversation's own steps/<step>/output.txt qualifies."""
+    cid = active_conversation_id or ""
+    if not _SAFE_SEGMENT_RE.match(cid):
+        return False
+    return _agy_file_path_ok(
+        raw, cwd=cwd, agy_home=agy_home, directory=("brain", cid, ".system_generated", "steps"),
+        matches=lambda s: len(s) == 2 and s[1] == "output.txt" and bool(_SAFE_SEGMENT_RE.match(s[0])),
+    )
+
+
+def hansa_mcp_schema_path_ok(raw: str, *, cwd: Path, agy_home: Path | str) -> bool:
+    """Only the exact schema and instruction files for Hansa's lazy MCP servers qualify."""
+    return _agy_file_path_ok(
+        raw, cwd=cwd, agy_home=agy_home, directory=("mcp",), matches=lambda tail: tail in _HANSA_MCP_SCHEMA_FILES,
+    )
+
+
+def _agy_read_paths(
     tool_name: str,
     args: dict[str, Any],
     *,
     cwd: Path,
-    agy_home: Path | str | None,
-    active_conversation_id: str,
-    no_read_roots: list[Path] | None = None,
-) -> bool:
-    """Whether a read is the coordinator's carve-out for its own active conversation's truncated tool output. Never
-    when the target (as written, through any link, or by its realpath) lies in a configured no-read root or a home
-    credential folder: such a read falls through to the protected-path floor and is hard-denied."""
-    if tool_name not in ACTIVE_OUTPUT_READ_TOOLS or not agy_home or not active_conversation_id:
-        return False
+    agy_home: Path | str,
+    no_read_roots: list[Path] | None,
+) -> list[str]:
+    """Return clear targets only. No-read roots and credential folders override both read exceptions."""
+    if tool_name not in ACTIVE_OUTPUT_READ_TOOLS:
+        return []
     # Only the TARGET path counts: a `cwd` argument is never the file read (cwd-only calls get no carve-out), and an
     # ordinary `cwd` next to an exact target does not spoil it. Anything unclear gets no carve-out.
     paths, unclear = _path_args(tool_name, args, include_cwd=False)
     if unclear or not paths:
-        return False
+        return []
     nr = list(no_read_roots or [])
     hard = _hard_roots(nr, _homes(agy_home))
     for p in paths:
         full = p if os.path.isabs(p) else os.path.join(str(cwd), p)
         if _is_protected_path(full, cwd, nr, hard_roots=hard, check_names=False):
-            return False
-    return all(
+            return []
+    return paths
+
+
+def _active_output_read(
+    paths: list[str], *, cwd: Path, agy_home: Path | str, active_conversation_id: str,
+) -> bool:
+    return bool(paths) and all(
         active_output_path_ok(p, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id)
         for p in paths
     )
 
 
+def _hansa_mcp_schema_read(paths: list[str], *, cwd: Path, agy_home: Path | str) -> bool:
+    return bool(paths) and all(hansa_mcp_schema_path_ok(p, cwd=cwd, agy_home=agy_home) for p in paths)
+
+
 # ---------------------------------------------------------------------------------------------- the rest
+
+
+def canonical_hansa_mcp_tool(tool_name: str, args: dict[str, Any] | None) -> str:
+    """Return the eager name only for an unambiguous lazy call to one of Hansa's own tools."""
+    if tool_name != "call_mcp_tool" or not isinstance(args, dict):
+        return tool_name
+    server, tool = args.get("ServerName"), args.get("ToolName")
+    if not isinstance(server, str) or not isinstance(tool, str):
+        return tool_name
+    if args.get("Arguments") is not None and not isinstance(args["Arguments"], dict):
+        return tool_name
+    for key in args:
+        if isinstance(key, str) and key not in ("ServerName", "ToolName"):
+            if key.replace("_", "").lower() in ("servername", "toolname"):
+                return tool_name
+    return _LAZY_HANSA_TOOLS.get((server, tool), tool_name)
 
 
 def _matches_always_ask(tool_name: str, args: dict[str, Any], patterns: list[str]) -> str:
     if not patterns:
         return ""
-    hay = f"{tool_name} {_extract_command(args)} {json.dumps(args, ensure_ascii=False)}"
+    canonical = canonical_hansa_mcp_tool(tool_name, args)
+    # Keep both names at the start for patterns anchored to the tool name.
+    suffix = f" {_extract_command(args)} {json.dumps(args, ensure_ascii=False)}"
+    texts = [f"{tool_name}{suffix}"]
+    if canonical != tool_name:
+        texts.append(canonical + suffix)
     for pat in patterns:
         if not pat:
             continue
         try:
-            if re.search(pat, hay, re.IGNORECASE):
+            if any(re.search(pat, text, re.IGNORECASE) for text in texts):
                 return pat
         except re.error:
-            if pat.lower() in hay.lower():
+            if any(pat.lower() in text.lower() for text in texts):
                 return pat
     return ""
 
@@ -4054,17 +4111,24 @@ def _matches_allowed_prefix(command: str, prefixes: list[str]) -> bool:
     return False
 
 
-def _memory_flush_verdict(tool_name: str, turn_origin: str) -> Tier0Verdict | None:
+def _memory_flush_verdict(
+    tool_name: str, turn_origin: str, args: dict[str, Any] | None = None,
+) -> Tier0Verdict | None:
     """A memory flush turn (or checkpoint) may call the project-memory tools and nothing else (a hard deny, never a
     challenge)."""
-    if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN or tool_name in MEMORY_TOOLS:
+    if (turn_origin or "").strip().lower() != MEMORY_FLUSH_ORIGIN:
+        return None
+    if canonical_hansa_mcp_tool(tool_name, args) in MEMORY_TOOLS:
         return None
     return Tier0Verdict("deny", "A project-memory flush or checkpoint may only call the project-memory tools "
                                 "(memory_search, memory_save); do this in a principal turn.")
 
 
-def _mcp_verdict(tool_name: str, role: str, turn_origin: str) -> Tier0Verdict | None:
+def _mcp_verdict(
+    tool_name: str, role: str, turn_origin: str, args: dict[str, Any] | None = None,
+) -> Tier0Verdict | None:
     """Hansa's own MCP tools, matched by exact name only."""
+    tool_name = canonical_hansa_mcp_tool(tool_name, args)
     if tool_name == MCP_HANSA_HELPER:
         if role != "coordinator":
             return Tier0Verdict("deny", f"Only the coordinator may call `{tool_name}`; helpers cannot recurse.")
@@ -4157,8 +4221,8 @@ def _evaluate_tier0(
     - "review": forward to Tier 1 cache / Tier 2 LLM classifier (`cacheable` False: never kept in Tier 1)
 
     `agy_home` is the coordinator's Antigravity HOME and `active_conversation_id` the coordinator's
-    active conversation (from the runtime, never from the model): together they open the read-only
-    carve-out for that conversation's own truncated tool output.
+    active conversation (from the runtime, never from the model). The home identifies Hansa's lazy MCP
+    schemas. Reading truncated output also requires the active conversation ID.
     """
     low = (tool_name or "").lower()
     norm_role = (role or "coordinator").strip().lower()
@@ -4182,25 +4246,27 @@ def _evaluate_tier0(
         )
 
     # 1b. A memory flush turn calls the project-memory tools only; any other tool is a hard deny on it
-    flush = _memory_flush_verdict(tool_name or "", turn_origin)
+    flush = _memory_flush_verdict(tool_name or "", turn_origin, args)
     if flush is not None:
         return flush
 
     # 2. Hansa's own internal MCP tools (memory & helper broker), by exact name only. Their denials are hard; an
     # approval is held until the always_ask check (7) has run.
     fast: Tier0Verdict | None = None
-    mcp = _mcp_verdict(tool_name or "", norm_role, turn_origin)
+    mcp = _mcp_verdict(tool_name or "", norm_role, turn_origin, args)
     if mcp is not None:
         if mcp.decision != "auto_approve":
             return mcp
         fast = mcp
 
-    # 2b. Decision #6: the coordinator reads its own active conversation's truncated tool output (read only; held)
-    if fast is None and norm_role == "coordinator" and _active_output_read(
-        tool_name or "", args, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id,
-        no_read_roots=nr,
-    ):
-        fast = Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
+    if fast is None and norm_role == "coordinator" and agy_home:
+        paths = _agy_read_paths(tool_name, args, cwd=cwd, agy_home=agy_home, no_read_roots=nr)
+        # 2b. Only the active conversation's own truncated output.
+        if _active_output_read(paths, cwd=cwd, agy_home=agy_home, active_conversation_id=active_conversation_id):
+            fast = Tier0Verdict("auto_approve", "Read of the active conversation's own truncated tool output.")
+        # 2c. The coordinator may need the schema before calling a lazy Hansa MCP tool.
+        elif _hansa_mcp_schema_read(paths, cwd=cwd, agy_home=agy_home):
+            fast = Tier0Verdict("auto_approve", "Read of a Hansa MCP schema or instructions.")
 
     # 3. Protected action / self-modification / secrets hard floor (never overridden). Two coordinator carve-outs,
     # aligned with Claude Code's coordinator permissions (hansa/cli.py::permissions): reading the desk's own

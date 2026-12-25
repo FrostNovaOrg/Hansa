@@ -836,6 +836,12 @@ class AutoApproveDeterministicTest(DeskCase):
             row = json.loads(svc.audit_path.read_text().splitlines()[-1])
             self.assertEqual((row["tool"], row["decision"], row["source"]), (MCP_HANSA_HELPER, "deny", "lockdown"))
             self.assertEqual(svc.metrics.lockdown_denials, 1)
+            lazy = {"ServerName": "hansa_helper", "ToolName": "hansa_helper", "Arguments": start}
+            res = await self._ask(svc, "call_mcp_tool", lazy, sid="coord-1", call_id="lazy")
+            self.assertEqual(res["decision"], "deny")
+            row = json.loads(svc.audit_path.read_text().splitlines()[-1])
+            self.assertEqual((row["tool"], row["source"], row["tier"]), ("call_mcp_tool", "lockdown", 0))
+            self.assertEqual(svc.metrics.lockdown_denials, 2)
             self.assertTrue(svc.clear_lockdown())
             self.assertEqual((await self._ask(svc, MCP_HANSA_HELPER, start, call_id="h2"))["decision"], "auto_approve")
 
@@ -1802,6 +1808,54 @@ class Tier0PolicyPhase2Test(DeskCase):
             self.assertNotEqual(self.tier0(spoof, {}).decision, "auto_approve", spoof)
             self.assertNotEqual(self.tier0(spoof, {}, origin="hansa_untrusted").decision, "auto_approve", spoof)
             self.assertEqual(self.tier0(spoof, {}, role="scout").decision, "deny", spoof)
+
+    def test_lazy_hansa_tools_follow_eager_role_turn_and_pattern_rules(self) -> None:
+        from hansa.auto_approve.policy import canonical_hansa_mcp_tool
+
+        for server, tool in (("hansa_helper", "hansa_helper"), ("hansa_memory", "memory_save"),
+                             ("hansa_memory", "memory_search")):
+            eager = f"mcp_{server}_{tool}"
+            args = {"ServerName": server, "ToolName": tool}
+            for call in (args, {**args, "Arguments": None}, {**args, "Arguments": {}}):
+                self.assertEqual(canonical_hansa_mcp_tool("call_mcp_tool", call), eager)
+                self.assertEqual(canonical_hansa_mcp_tool(eager, call), eager)
+            args["Arguments"] = {"text": "private payload"}
+            for origin in ("principal", "hansa_memory_flush", "hansa_untrusted", "system", "unset", "", "hansa_recap"):
+                for role in ("coordinator", "scout", "reviewer", "operator"):
+                    with self.subTest(tool=tool, origin=origin, role=role):
+                        allowed = role == "coordinator"
+                        if origin == "hansa_memory_flush":
+                            allowed &= server == "hansa_memory"
+                        elif origin != "principal":
+                            allowed &= tool != "memory_save"
+                        v = self.tier0("call_mcp_tool", args, role=role, origin=origin)
+                        self.assertEqual(v.decision, "auto_approve" if allowed else "deny")
+                        self.assertFalse(v.challengeable)
+                        self.assertNotIn("private payload", v.reason)
+            for pattern in (eager, "^" + eager, "^call_mcp_tool"):
+                v = self.tier0("call_mcp_tool", args, always_ask_patterns=[pattern])
+                self.assertEqual((v.decision, v.challengeable), ("deny", True))
+
+    def test_unrecognized_or_ambiguous_lazy_calls_get_no_hansa_permissions(self) -> None:
+        from hansa.auto_approve.policy import canonical_hansa_mcp_tool
+
+        pair = {"ServerName": "hansa_memory", "ToolName": "memory_save"}
+        calls = [
+            {}, {"server_name": "hansa_memory", "tool_name": "memory_save"},
+            *({**pair, "ServerName": value} for value in ("HANSA_MEMORY", "hansa_memory ", "evil", "hansa_helper", [])),
+            *({**pair, "ToolName": value} for value in ("MEMORY_SAVE", " memory_save", "delete_all", 1)),
+            *({**pair, key: "other"} for key in ("server_name", "servername", "tool_name", "toolname", "TOOL__NAME")),
+            {**pair, "Arguments": "raw"}, {**pair, "Arguments": []},
+        ]
+        self.assertEqual(canonical_hansa_mcp_tool("CALL_MCP_TOOL", pair), "CALL_MCP_TOOL")
+        self.assertEqual(canonical_hansa_mcp_tool("call_mcp_tool", None), "call_mcp_tool")
+        for args in calls:
+            with self.subTest(args=args):
+                self.assertEqual(canonical_hansa_mcp_tool("call_mcp_tool", args), "call_mcp_tool")
+                self.assertEqual(self.tier0("call_mcp_tool", args).decision, "review")
+                for kw in ({"origin": "hansa_memory_flush"}, {"role": "scout"}, {"role": "reviewer"}):
+                    v = self.tier0("call_mcp_tool", args, **kw)
+                    self.assertEqual((v.decision, v.challengeable), ("deny", False))
 
     def test_memory_save_is_trusted_only_on_principal_and_memory_flush_turns(self) -> None:
         """The "system" origin is no longer trusted for anything: memory_save is denied on it as on a recap, an
@@ -6499,6 +6553,72 @@ class ApprovalPolicyThirdRoundTest(ApprovalPolicyUpgradeTest):
                 asked = self.tier0("run_command", {"CommandLine": command, "Cwd": str(cwd)},
                                    always_ask_patterns=[".*"])
                 self.assertEqual((asked.decision, asked.challengeable), ("deny", True))
+
+    def test_only_the_coordinator_can_read_hansa_mcp_schemas_outside_flushes(self) -> None:
+        home = self.tmp / "agy-home"
+        mcp = home / ".gemini" / "antigravity-cli" / "mcp"
+        for tail in ("hansa_helper/hansa_helper.json", "hansa_helper/instructions.md",
+                     "hansa_memory/memory_search.json", "hansa_memory/memory_save.json", "hansa_memory/instructions.md"):
+            target = mcp / tail
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("{}", encoding="utf-8")
+            for tool in ("read_file", "view_file"):
+                args = {"AbsolutePath": str(target), "cwd": str(self.desk.root)}
+                self.assertEqual(self.tier0(tool, args, agy_home=home).decision, "auto_approve", tail)
+                v = self.tier0(tool, args, agy_home=home, always_ask_patterns=["antigravity-cli"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", True))
+
+        target = mcp / "hansa_memory/memory_save.json"
+        args = {"Path": str(target)}
+        for kw in ({"origin": "hansa_memory_flush"}, {"no_read_roots": [mcp]}, {"role": "operator"},
+                   {"role": "scout"}, {"role": "reviewer"}):
+            v = self.tier0("read_file", args, agy_home=home, always_ask_patterns=[".*"], **kw)
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), kw)
+        self.assertEqual(self.tier0("read_file", args).decision, "deny")
+        self.assertEqual(self.tier0("write_file", args, agy_home=home).decision, "deny")
+        for bad in ({"cwd": str(target)}, {**args, "Uri": "https://example.org"}):
+            self.assertNotEqual(self.tier0("read_file", bad, agy_home=home).decision, "auto_approve")
+        for tail in ("other/foo.json", "hansa_memory/secret.json", "hansa_helper/memory_save.json"):
+            other = mcp / tail
+            other.parent.mkdir(parents=True, exist_ok=True)
+            other.write_text("{}", encoding="utf-8")
+            for paths in ([str(other)], [str(target), str(other)]):
+                v = self.tier0("read_file", {"paths": paths}, agy_home=home, always_ask_patterns=[".*"])
+                self.assertEqual((v.decision, v.challengeable), ("deny", False), paths)
+        # The same directory may also be a credential root, even without an explicit no-read setting.
+        (home / ".ssh").symlink_to(mcp)
+        v = self.tier0("read_file", args, agy_home=home, always_ask_patterns=[".*"])
+        self.assertEqual((v.decision, v.challengeable), ("deny", False))
+
+    def test_hansa_mcp_schema_reads_reject_links_traversal_and_non_files(self) -> None:
+        from hansa.auto_approve.policy import hansa_mcp_schema_path_ok
+
+        home = self.tmp / "agy-home"
+        target = home / ".gemini/antigravity-cli/mcp/hansa_memory/memory_save.json"
+        target.parent.mkdir(parents=True)
+
+        def denied(path: Path) -> None:
+            v = self.tier0("read_file", {"Path": str(path)}, agy_home=home, always_ask_patterns=[".*"])
+            self.assertEqual((v.decision, v.challengeable), ("deny", False), path)
+
+        denied(target)
+        target.mkdir()
+        denied(target)
+        target.rmdir()
+        target.write_text("{}", encoding="utf-8")
+        denied(target.parent / "../hansa_memory/memory_save.json")
+        for raw in ("~/.gemini/antigravity-cli/mcp/hansa_memory/memory_save.json", str(target) + "\x00"):
+            self.assertFalse(hansa_mcp_schema_path_ok(raw, cwd=home, agy_home=home))
+        for component in (target, *target.parents[:4]):
+            with self.subTest(component=component):
+                moved = component.with_name("original")
+                component.rename(moved)
+                component.symlink_to(moved)
+                denied(target)
+                component.unlink()
+                moved.rename(component)
+        os.link(target, home / "second-name")
+        denied(target)
 
     # ------------------------------------------------------------------ no-read roots before the active-output read
 

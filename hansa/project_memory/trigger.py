@@ -301,6 +301,15 @@ def _matches_any(tool_name: str, patterns: Tuple[str, ...]) -> bool:
     return any(p in low for p in patterns)
 
 
+def _effective_tool_name(tool_name: str, args: Any) -> str:
+    """Score lazy calls by the same exact pairs as Tier 0. Keep ordinary hooks lightweight."""
+    if tool_name != "call_mcp_tool" or not isinstance(args, dict):
+        return tool_name
+    from ..auto_approve.policy import canonical_hansa_mcp_tool
+
+    return canonical_hansa_mcp_tool(tool_name, args)
+
+
 def record_tool_use(
     conversation_id: str,
     tool_name: str,
@@ -313,9 +322,9 @@ def record_tool_use(
     if readonly_mode():
         return load_runtime_state(conversation_id, data_root)  # readonly: score nothing, write nothing
     cfg = config if config is not None else load_config(data_root)
+    low = _effective_tool_name(tool_name or "", args).lower()
     with _runtime_lock(conversation_id, data_root):
         state = load_runtime_state(conversation_id, data_root)
-        low = (tool_name or "").lower()
 
         # If the agent just called memory_save (either during checkpoint or manually),
         # clear accumulated counters so we don't trigger a redundant checkpoint.

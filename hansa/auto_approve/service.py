@@ -120,7 +120,7 @@ from .evidence import (
     read_snapshot,
     tier1_cache_state,
 )
-from .policy import MCP_HANSA_HELPER, evaluate_tier0, path_is_protected
+from .policy import MCP_HANSA_HELPER, canonical_hansa_mcp_tool, evaluate_tier0, path_is_protected
 
 
 INFRA_FAILURE_COOLDOWN_SEC = 30.0
@@ -1197,7 +1197,8 @@ class AutoApprovalService:
         challengeable_deny = t0.decision == "deny" and bool(getattr(t0, "challengeable", False))
         if t0.decision != "review" and not challengeable_deny:
             decision = t0.decision if t0.decision in FINAL_DECISIONS else "deny"
-            if decision == "auto_approve" and st.lockdown and tool_name == MCP_HANSA_HELPER:
+            if (decision == "auto_approve" and st.lockdown
+                    and canonical_hansa_mcp_tool(tool_name, args) == MCP_HANSA_HELPER):
                 # Tier 0 allows starting a helper; in lockdown it is denied, or a helper would carry the work on.
                 self.metrics.lockdown_denials += 1
                 return self._audited_denial(
